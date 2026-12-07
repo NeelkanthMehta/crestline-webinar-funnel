@@ -1,6 +1,7 @@
 export interface PublicFunnelConfig {
   VIDEO_URL: string;
   CAL_COM_URL: string;
+  CAL_ID_URL: string;
   CAL_EMBED_MODE: 'inline' | 'new_tab';
   WHATSAPP_NUMBER: string;
   PREFILLED_MESSAGE: string;
@@ -10,11 +11,48 @@ export interface PublicFunnelConfig {
 export const DEFAULT_FUNNEL_CONFIG: PublicFunnelConfig = {
   VIDEO_URL: 'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz',
   CAL_COM_URL: 'https://cal.com/bopp-meeting',
+  CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
   CAL_EMBED_MODE: 'inline',
   WHATSAPP_NUMBER: '919876543210',
   PREFILLED_MESSAGE: 'Hi! I want to register for the free live training webinar.',
   UNLOCK_AT_PERCENT: 90,
 };
+
+export function extractCalIdParams(calIdUrl: string): {
+  origin: string;
+  calLink: string;
+  publicUrl: string;
+} {
+  const fallback = {
+    origin: 'https://cal.id',
+    calLink: 'rajivmehta/bizopp-meeting',
+    publicUrl: 'https://cal.id/rajivmehta/bizopp-meeting',
+  };
+  try {
+    const parsed = new URL(calIdUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'cal.id' && host !== 'www.cal.id') return fallback;
+    const cleanedPath = parsed.pathname.replace(/^\/+|\/+$/g, '');
+    if (!cleanedPath || !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(cleanedPath)) {
+      return fallback;
+    }
+    return {
+      origin: 'https://cal.id',
+      calLink: cleanedPath,
+      publicUrl: `https://cal.id/${cleanedPath}`,
+    };
+  } catch {
+    const cleaned = calIdUrl.trim().replace(/^\/+|\/+$/g, '');
+    if (!cleaned || !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(cleaned)) {
+      return fallback;
+    }
+    return {
+      origin: 'https://cal.id',
+      calLink: cleaned,
+      publicUrl: `https://cal.id/${cleaned}`,
+    };
+  }
+}
 
 export function getYouTubeVideoId(rawUrl: string): string | null {
   try {
@@ -125,6 +163,7 @@ export async function fetchPublicConfig(): Promise<PublicFunnelConfig> {
     return {
       VIDEO_URL: data.VIDEO_URL || DEFAULT_FUNNEL_CONFIG.VIDEO_URL,
       CAL_COM_URL: data.CAL_COM_URL || DEFAULT_FUNNEL_CONFIG.CAL_COM_URL,
+      CAL_ID_URL: data.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL,
       CAL_EMBED_MODE:
         data.CAL_EMBED_MODE === 'new_tab' || data.CAL_EMBED_MODE === 'inline'
           ? data.CAL_EMBED_MODE

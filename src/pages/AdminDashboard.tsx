@@ -160,8 +160,9 @@ export default function AdminDashboard({
   const [slotsSaving, setSlotsSaving] = useState(false);
   const [slotsFeedback, setSlotsFeedback] = useState('');
 
-  // Funnel & Cal.com embed settings state
+  // Funnel, Cal.com & Cal ID embed settings state
   const [calComUrl, setCalComUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_COM_URL);
+  const [calIdUrl, setCalIdUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
   const [calEmbedMode, setCalEmbedMode] = useState<'inline' | 'new_tab'>(
     DEFAULT_FUNNEL_CONFIG.CAL_EMBED_MODE
   );
@@ -276,6 +277,7 @@ export default function AdminDashboard({
         const cfgJson = (await settingsRes.json()) as { settings?: PublicFunnelConfig };
         if (cfgJson.settings) {
           setCalComUrl(cfgJson.settings.CAL_COM_URL);
+          setCalIdUrl(cfgJson.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
           setCalEmbedMode(cfgJson.settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
           setVideoUrl(cfgJson.settings.VIDEO_URL);
           setUnlockAtPercent(String(cfgJson.settings.UNLOCK_AT_PERCENT));
@@ -489,6 +491,7 @@ export default function AdminDashboard({
         headers: authHeaders(),
         body: JSON.stringify({
           CAL_COM_URL: calComUrl.trim(),
+          CAL_ID_URL: calIdUrl.trim(),
           CAL_EMBED_MODE: calEmbedMode,
           VIDEO_URL: videoUrl.trim(),
           UNLOCK_AT_PERCENT: Number(unlockAtPercent),
@@ -510,6 +513,7 @@ export default function AdminDashboard({
       }
       if (json.settings) {
         setCalComUrl(json.settings.CAL_COM_URL);
+        setCalIdUrl(json.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
         setCalEmbedMode(json.settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
         setVideoUrl(json.settings.VIDEO_URL);
         setUnlockAtPercent(String(json.settings.UNLOCK_AT_PERCENT));
@@ -519,7 +523,7 @@ export default function AdminDashboard({
       }
       setSettingsFeedback({
         type: 'success',
-        message: 'Funnel & Cal.com settings saved. Changes are now live on the prospect funnel.',
+        message: 'Funnel, Cal.com & Cal ID settings saved. Changes are now live on the prospect funnel.',
       });
     } catch {
       setSettingsFeedback({
@@ -663,7 +667,7 @@ export default function AdminDashboard({
     { id: 'audience', label: 'ASL & Browsers', icon: <Users className="w-4 h-4 shrink-0" /> },
     { id: 'downlines', label: 'Downlines (1–10) & Leads', icon: <ShieldAlert className="w-4 h-4 shrink-0" /> },
     { id: 'spend', label: 'Ad Spend Ledger (INR)', icon: <IndianRupee className="w-4 h-4 shrink-0" /> },
-    { id: 'settings', label: 'Funnel & Cal.com', icon: <Calendar className="w-4 h-4 shrink-0" /> },
+    { id: 'settings', label: 'Funnel & Schedulers', icon: <Calendar className="w-4 h-4 shrink-0" /> },
   ];
 
   const summary = analytics?.summary;
@@ -2115,29 +2119,42 @@ export default function AdminDashboard({
           {activeTab === 'settings' && (
             <div className="space-y-6">
               <form onSubmit={handleSaveSettings} className="space-y-6">
-                {/* Cal.com Booking Embed Configuration */}
+                {/* Cal.com & Cal ID Booking Embed Configuration */}
                 <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
                   <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
                     <div>
                       <h2 className="text-base font-semibold text-slate-900">
-                        Cal.com Event Link & Step 3 Embed
+                        Cal.com & Cal ID Event Links · Step 3 Embeds
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Paste your public Cal.com event link below. Step 3 automatically prefills the
-                        prospect&apos;s name, Sponsor/Ref ID, WhatsApp number, and ASL profile.
+                        Configure both the group webinar link (Cal.com) and the personal one-to-one
+                        meeting link (Cal ID). Step 3 embeds both schedulers automatically.
                       </p>
                     </div>
-                    {calComUrl.trim() && !calComUrl.includes('your-handle/free-webinar') && (
-                      <a
-                        href={calComUrl.trim()}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0"
-                      >
-                        <span>Test Cal.com URL</span>
-                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                      </a>
-                    )}
+                    <div className="flex flex-wrap items-center gap-3 shrink-0">
+                      {calComUrl.trim() && !calComUrl.includes('your-handle/free-webinar') && (
+                        <a
+                          href={calComUrl.trim()}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap"
+                        >
+                          <span>Test Cal.com URL</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+                      )}
+                      {calIdUrl.trim() && (
+                        <a
+                          href={calIdUrl.trim()}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1463E8] hover:text-[#1154C6] whitespace-nowrap"
+                        >
+                          <span>Test Cal ID URL</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+                      )}
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -2146,7 +2163,7 @@ export default function AdminDashboard({
                         htmlFor="setting-cal-url"
                         className="block text-xs font-medium text-slate-700"
                       >
-                        Cal.com Event URL
+                        Cal.com Group Webinar URL
                       </label>
                       <input
                         id="setting-cal-url"
@@ -2164,54 +2181,89 @@ export default function AdminDashboard({
                     </div>
 
                     <div className="space-y-1.5">
-                      <span className="block text-xs font-medium text-slate-700">
-                        Step 3 Reservation Mode
-                      </span>
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => setCalEmbedMode('inline')}
-                          className={`min-h-[44px] px-3 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
-                            calEmbedMode === 'inline'
-                              ? 'bg-emerald-700 border-emerald-700 text-white'
-                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                          }`}
-                        >
-                          Inline Calendar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setCalEmbedMode('new_tab')}
-                          className={`min-h-[44px] px-3 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
-                            calEmbedMode === 'new_tab'
-                              ? 'bg-emerald-700 border-emerald-700 text-white'
-                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                          }`}
-                        >
-                          Open in New Tab
-                        </button>
-                      </div>
+                      <label
+                        htmlFor="setting-cal-id-url"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Cal ID Personal 1-on-1 Meeting URL
+                      </label>
+                      <input
+                        id="setting-cal-id-url"
+                        type="url"
+                        required
+                        value={calIdUrl}
+                        onChange={(e) => setCalIdUrl(e.target.value)}
+                        placeholder="https://cal.id/rajivmehta/bizopp-meeting"
+                        className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#1463E8]/20 focus:border-[#1463E8]"
+                      />
                       <p className="text-xs text-slate-500">
-                        {calEmbedMode === 'inline'
-                          ? 'Embeds the interactive Cal.com calendar inside Step 3 (with a new-tab fallback link).'
-                          : 'Opens the prefilled Cal.com booking page directly in a new browser tab.'}
+                        Public Cal ID link for personal one-to-one meetings (e.g.
+                        https://cal.id/rajivmehta/bizopp-meeting).
                       </p>
                     </div>
                   </div>
 
+                  <div className="space-y-1.5">
+                    <span className="block text-xs font-medium text-slate-700">
+                      Step 3 Reservation Mode
+                    </span>
+                    <div className="grid grid-cols-2 gap-2.5 max-w-md">
+                      <button
+                        type="button"
+                        onClick={() => setCalEmbedMode('inline')}
+                        className={`min-h-[44px] px-3 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
+                          calEmbedMode === 'inline'
+                            ? 'bg-emerald-700 border-emerald-700 text-white'
+                            : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Inline Calendars
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCalEmbedMode('new_tab')}
+                        className={`min-h-[44px] px-3 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
+                          calEmbedMode === 'new_tab'
+                            ? 'bg-emerald-700 border-emerald-700 text-white'
+                            : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Open in New Tab
+                      </button>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      {calEmbedMode === 'inline'
+                        ? 'Embeds both the Cal.com group webinar calendar and the Cal ID personal 1-on-1 calendar inside Step 3 (with new-tab fallback links).'
+                        : 'Opens the prefilled Cal.com and Cal ID booking pages directly in a new browser tab.'}
+                    </p>
+                  </div>
+
                   {/* Live Prefill Query Preview */}
-                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-1.5">
-                    <p className="text-xs font-medium text-slate-700">
-                      Live Prefilled Step 3 URL Preview
-                    </p>
-                    <p className="text-xs font-mono text-slate-600 break-all leading-relaxed">
-                      {(calComUrl.trim() || 'https://cal.com/your-handle/free-webinar').replace(
-                        /\/+$/,
-                        ''
-                      )}
-                      ?name=Aarav%20Mehta&amp;notes=Ref%3A%20DL01%20%7C%20Phone%3A%20919876543210%20%7C%20ASL%3A%2028%2FMale%2FMumbai
-                      {calEmbedMode === 'inline' ? '&embed=true&layout=month_view&theme=light' : ''}
-                    </p>
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2">
+                    <div>
+                      <p className="text-xs font-medium text-slate-700">
+                        Live Prefilled Cal.com Webinar Preview
+                      </p>
+                      <p className="text-xs font-mono text-slate-600 break-all leading-relaxed mt-0.5">
+                        {(calComUrl.trim() || 'https://cal.com/your-handle/free-webinar').replace(
+                          /\/+$/,
+                          ''
+                        )}
+                        ?name=Aarav%20Mehta&amp;notes=Ref%3A%20DL01%20%7C%20Phone%3A%20919876543210%20%7C%20ASL%3A%2028%2FMale%2FMumbai
+                        {calEmbedMode === 'inline' ? '&embed=true&layout=month_view&theme=light' : ''}
+                      </p>
+                    </div>
+                    <div className="pt-2 border-t border-slate-200/80">
+                      <p className="text-xs font-medium text-slate-700">
+                        Live Cal ID Personal 1-on-1 Link
+                      </p>
+                      <p className="text-xs font-mono text-slate-600 break-all leading-relaxed mt-0.5">
+                        {(calIdUrl.trim() || 'https://cal.id/rajivmehta/bizopp-meeting').replace(
+                          /\/+$/,
+                          ''
+                        )}
+                      </p>
+                    </div>
                   </div>
                 </section>
 
@@ -2331,7 +2383,7 @@ export default function AdminDashboard({
                       disabled={settingsSaving}
                       className="min-h-[46px] px-6 py-2.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
                     >
-                      {settingsSaving ? 'Saving Settings…' : 'Save Funnel & Cal.com Settings'}
+                      {settingsSaving ? 'Saving Settings…' : 'Save Funnel & Scheduler Settings'}
                     </button>
                   </div>
                 </section>

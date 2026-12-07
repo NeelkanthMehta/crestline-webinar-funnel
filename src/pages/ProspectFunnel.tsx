@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Cal, { getCalApi } from '@calcom/embed-react';
-import { ArrowRight, Check, Loader2, Volume2 } from 'lucide-react';
+import { ArrowRight, Check, ExternalLink, Loader2, Volume2 } from 'lucide-react';
+import CalIdBooking from '../components/CalIdBooking';
 import YouTubePlayer, { type YouTubePlayerHandle } from '../components/YouTubePlayer';
 import {
+  extractCalIdParams,
   getYouTubeVideoId,
   getOrCreateSessionId,
   type PublicFunnelConfig,
@@ -91,6 +93,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
 
   const isPlaceholderCalUrl = config.CAL_COM_URL.includes('your-handle/free-webinar');
   const { calLink, namespace: calNamespace } = extractCalEmbedParams(config.CAL_COM_URL);
+  const { calLink: calIdLink, publicUrl: calIdPublicUrl } = extractCalIdParams(config.CAL_ID_URL);
   const videoId = getYouTubeVideoId(config.VIDEO_URL);
 
   useEffect(() => {
@@ -339,6 +342,13 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     return `${config.CAL_COM_URL}${sep}name=${encodeURIComponent(submittedLead.name)}&notes=${encodeURIComponent(notes)}`;
   };
 
+  const buildCalIdUrl = () => {
+    if (!submittedLead) return calIdPublicUrl;
+    const notes = buildCalNotes();
+    const sep = calIdPublicUrl.includes('?') ? '&' : '?';
+    return `${calIdPublicUrl}${sep}name=${encodeURIComponent(submittedLead.name)}&notes=${encodeURIComponent(notes)}`;
+  };
+
   const handleBookingClick = () => {
     if (bookingClickSentRef.current) return;
     bookingClickSentRef.current = true;
@@ -403,7 +413,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
             </ol>
 
             <div className="pt-4 border-t border-slate-200/80 text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>Direct seat confirmation via Cal.com</span>
+              <span>Group webinar via Cal.com · 1-on-1 via Cal ID</span>
               <span aria-hidden="true" className="text-slate-300">·</span>
               <span>Zero registration fee</span>
             </div>
@@ -701,13 +711,13 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
               <div className="space-y-2">
                 <p className="text-xs sm:text-sm font-semibold text-emerald-700 flex items-center gap-1.5">
                   <Check className="w-4 h-4 shrink-0" />
-                  <span>Training completed · Seat reservation unlocked</span>
+                  <span>Training completed · Booking calendars unlocked</span>
                 </p>
                 <h2 id="step-3-heading" className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight text-balance">
-                  Your Free Webinar Seat Is Ready
+                  Reserve Your Webinar Seat or 1-on-1 Call
                 </h2>
                 <p className="text-sm text-slate-600 leading-relaxed">
-                  Select your preferred date and time on the booking calendar. Your registration details have been pre-attached automatically.
+                  Book your preferred live group webinar slot on Cal.com, or schedule a personal one-to-one meeting on Cal ID. Your registration details are attached automatically.
                 </p>
               </div>
 
@@ -744,52 +754,162 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 </div>
               )}
 
-              {config.CAL_EMBED_MODE === 'inline' ? (
-                <div className="space-y-4">
-                  {isPlaceholderCalUrl ? (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 sm:p-5 space-y-2.5 text-sm text-amber-950">
-                      <p className="font-semibold">Connect your live Cal.com event link</p>
-                      <p className="text-xs text-amber-900 leading-relaxed">
-                        The inline scheduler is currently pointing to the placeholder URL (<span className="font-mono">{config.CAL_COM_URL}</span>). Paste your real Cal.com event URL in <span className="font-medium">/admin → Funnel &amp; Cal.com</span> (or set <span className="font-mono">FUNNEL_CAL_COM_URL</span>) and your live calendar will render right here with every attendee’s details prefilled.
-                      </p>
-                    </div>
-                  ) : (
-                    <div
-                      onPointerDown={handleBookingClick}
-                      className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-visible"
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href="#cal-com-scheduler"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 text-xs font-medium text-emerald-800 hover:bg-emerald-100/70 transition-colors"
+                >
+                  1. Group Webinar (Cal.com)
+                </a>
+                <a
+                  href="#cal-id-scheduler"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50/70 text-xs font-medium text-[#1463E8] hover:bg-blue-100/70 transition-colors"
+                >
+                  2. Personal 1-on-1 Meeting (Cal ID)
+                </a>
+              </div>
+
+              {/* OPTION 1: GROUP WEBINAR (CAL.COM) */}
+              <div id="cal-com-scheduler" className="space-y-3 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm sm:text-base font-semibold text-slate-900">
+                      Option 1 · Group Webinar Session (Cal.com)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Reserve your seat for the scheduled 45-minute live group briefing.
+                    </p>
+                  </div>
+                  {config.CAL_EMBED_MODE === 'inline' && !isPlaceholderCalUrl && (
+                    <a
+                      href={buildCalUrl()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={handleBookingClick}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap"
                     >
-                      <Cal
-                        key={calLink}
-                        namespace={calNamespace}
-                        calLink={calLink}
-                        style={{ width: '100%', minHeight: '640px', overflow: 'visible' }}
-                        config={{
-                          layout: 'month_view',
-                          useSlotsViewOnSmallScreen: 'true',
-                          name: submittedLead.name,
-                          notes: buildCalNotes(),
-                        }}
-                      />
-                    </div>
+                      <span>Open in new tab</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    </a>
                   )}
                 </div>
-              ) : (
-                <div className="space-y-3">
+
+                {config.CAL_EMBED_MODE === 'inline' ? (
+                  <div className="space-y-4">
+                    {isPlaceholderCalUrl ? (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 sm:p-5 space-y-2.5 text-sm text-amber-950">
+                        <p className="font-semibold">Connect your live Cal.com event link</p>
+                        <p className="text-xs text-amber-900 leading-relaxed">
+                          The inline scheduler is currently pointing to the placeholder URL (<span className="font-mono">{config.CAL_COM_URL}</span>). Paste your real Cal.com event URL in <span className="font-medium">/admin → Funnel &amp; Schedulers</span> (or set <span className="font-mono">FUNNEL_CAL_COM_URL</span>) and your live calendar will render right here with every attendee’s details prefilled.
+                        </p>
+                      </div>
+                    ) : (
+                      <div
+                        onPointerDown={handleBookingClick}
+                        className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-visible"
+                      >
+                        <Cal
+                          key={calLink}
+                          namespace={calNamespace}
+                          calLink={calLink}
+                          style={{ width: '100%', minHeight: '640px', overflow: 'visible' }}
+                          config={{
+                            layout: 'month_view',
+                            useSlotsViewOnSmallScreen: 'true',
+                            name: submittedLead.name,
+                            notes: buildCalNotes(),
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <a
+                      href={buildCalUrl()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={handleBookingClick}
+                      className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-emerald-700 whitespace-nowrap"
+                    >
+                      <span>Reserve Your Free Webinar Seat</span>
+                      <ArrowRight className="w-4 h-4 shrink-0" />
+                    </a>
+                    <p className="text-xs text-center text-slate-500">
+                      Opens the live Cal.com scheduling page in a new tab with your details prefilled.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {/* OPTION 2: PERSONAL ONE-TO-ONE MEETING (CAL ID) */}
+              <div id="cal-id-scheduler" className="space-y-3 pt-6 border-t border-slate-200/80">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm sm:text-base font-semibold text-slate-900">
+                      Option 2 · Personal One-to-One Meeting (Cal ID)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Prefer a personal 1-on-1 conversation? Pick a direct slot with Rajiv Mehta.
+                    </p>
+                  </div>
                   <a
-                    href={buildCalUrl()}
+                    href={buildCalIdUrl()}
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={handleBookingClick}
-                    className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-emerald-700 whitespace-nowrap"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#1463E8] hover:text-[#1154C6] whitespace-nowrap"
                   >
-                    <span>Reserve Your Free Webinar Seat</span>
-                    <ArrowRight className="w-4 h-4 shrink-0" />
+                    <span>Open Cal ID link</span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                   </a>
-                  <p className="text-xs text-center text-slate-500">
-                    Opens the live Cal.com scheduling page in a new tab with your details prefilled.
-                  </p>
                 </div>
-              )}
+
+                {config.CAL_EMBED_MODE === 'inline' ? (
+                  <div className="space-y-2.5">
+                    <div className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-hidden">
+                      <CalIdBooking
+                        key={calIdLink}
+                        calLink={calIdLink}
+                        height={640}
+                        name={submittedLead.name}
+                        notes={buildCalNotes()}
+                        onInteraction={handleBookingClick}
+                      />
+                    </div>
+                    <p className="text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Public link:{' '}
+                        <a
+                          href={calIdPublicUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={handleBookingClick}
+                          className="font-mono text-[#1463E8] hover:underline break-all"
+                        >
+                          {calIdPublicUrl}
+                        </a>
+                      </span>
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <a
+                      href={buildCalIdUrl()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={handleBookingClick}
+                      className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-[#1463E8] hover:bg-[#1154C6] active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#1463E8] whitespace-nowrap"
+                    >
+                      <span>Book Personal 1-on-1 Meeting</span>
+                      <ArrowRight className="w-4 h-4 shrink-0" />
+                    </a>
+                    <p className="text-xs text-center text-slate-500">
+                      Opens the live Cal ID booking page ({calIdPublicUrl}) in a new tab.
+                    </p>
+                  </div>
+                )}
+              </div>
             </section>
           )}
 

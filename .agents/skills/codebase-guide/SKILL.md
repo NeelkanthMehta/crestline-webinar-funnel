@@ -1,0 +1,48 @@
+---
+name: codebase-guide
+description: >-
+  Architectural map, routing flows, telemetry/KPI rules, and verification
+  procedures for rajivs-forever-webinar-funnel. Use when modifying API routes,
+  PostgreSQL schema/analytics, downline routing, YouTube/Cal.com funnel steps,
+  or admin dashboard behavior.
+---
+
+# Rajiv's Forever Webinar Funnel — Codebase Guide
+
+Full-stack TypeScript monolith (`server.ts` + `server/` + `src/`) backed by PostgreSQL (`pg` / NeonDB) with a React 19 + Tailwind CSS v4 + Vite SPA.
+
+## Core Flows
+
+1. **Prospect Funnel (`/`)** — `src/pages/ProspectFunnel.tsx`
+   - Parses URL context via `readUrlContext()` (`?sponsor=`, `?ref=`, `?phone=`, `?referral_phone=`, `?utm_source=`, `?utm_campaign=`, `?utm_content=`).
+   - Session ID stored in `sessionStorage` (`rajivs_forever_funnel_sid`, fallback `crestline_funnel_sid`, wrapped in `try/catch` for restricted in-app WebViews).
+   - **Step 1 (Lead Capture):** Validates name (`>=2`), age (`18–99`), gender (`Male`/`Female`/`Other`), location (`>=2`), phone (`7–15` digits); `POST /api/lead` (never blocks UX on network stall).
+   - **Step 2 (Video Gate):** `src/components/YouTubePlayer.tsx` loads `https://www.youtube.com/iframe_api` only for URLs matched by `getYouTubeVideoId()`. Muted autoplay + unmute button; unlocks Step 3 at `config.UNLOCK_AT_PERCENT`.
+   - **Step 3 (Cal.com Booking):** Renders `@calcom/embed-react` (`inline`) or prefilled link (`new_tab`) with `name` and `notes` (`Ref: ... | Phone: ... | ASL: age/sex/location`).
+
+2. **Partner Link Generator (`/?mode=partner`)** — `src/pages/PartnerGenerator.tsx`
+   - Requires exact 12-digit numeric Member ID (`isValidTwelveDigitId`), builds `https://wa.me/<WHATSAPP_NUMBER>?text=<PREFILLED_MESSAGE> [Ref:<12-digit-ID>]`, and offers a `/?ref=<ID>` funnel preview link.
+
+3. **Admin Console (`/admin`)** — `src/pages/AdminDashboard.tsx`
+   - Auth state via `/api/admin/auth/status` (`ADMIN_PASSCODE` env override or one-time `admin_auth` row `id = 1` using `crypto.scryptSync`).
+   - Holds 12h HMAC-SHA256 Bearer token in React memory (`src/App.tsx`).
+   - 6 tabs: `overview`, `retention`, `audience`, `downlines`, `spend`, `settings`.
+
+## Key Subsystems & Reference Details
+
+Read [API, Schema & Metrics Reference](./references/api-and-schema.md) when editing endpoints, SQL queries, analytics calculations, or downline routing.
+
+- **Two-Tier Downline Routing (`server/db.ts` & `server.ts`):**
+  - Priority 1 (`sponsor_lock`) runs during `POST /api/lead` via `findMatchingSponsorDownline(sponsorId, referralPhone)` matching `sponsor_code`, 12-digit `member_id`, or `whatsapp_phone` (full digits or trailing 10 digits).
+  - Priority 2 (`round_robin`, `city_match`, `post_webinar_hold`) runs on `POST /api/cal-webhook` (`BOOKING_CREATED`) when no active sponsor lock exists, via `pickCampaignFallbackDownline()`.
+  - `round_robin` locks `app_meta` key `'last_assigned_slot'` with `SELECT ... FOR UPDATE` inside `withTransaction()`.
+  - `PUT /api/admin/downline-slots` temporarily rewrites `sponsor_code` to `__TMP_<slot>_<ts>` inside a transaction before updating so slot swaps do not violate `UNIQUE(sponsor_code)`.
+
+- **NeonDB TLS Pool (`server/db.ts`):**
+  - `buildPoolConfig()` rewrites `?sslmode=require` on non-local hosts to `verify-full` to avoid `pg` v8 deprecation warnings.
+
+## Verification Checklist
+
+1. After any TypeScript/React/server edit: run `npm run lint` (`tsc --noEmit`).
+2. After Vite config, asset, or frontend bundle changes: run `npm run build` (`vite build`).
+3. After `schema.sql` / `server/db.ts` schema changes (when `DATABASE_URL` is configured): verify `npm run db:init` succeeds and matches `schema.sql`.

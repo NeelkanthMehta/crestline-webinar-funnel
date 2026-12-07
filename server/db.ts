@@ -464,6 +464,7 @@ export async function pickCampaignFallbackDownline(
 export interface SavedFunnelSettings {
   video_url?: string;
   cal_com_url?: string;
+  cal_id_url?: string;
   cal_embed_mode?: 'inline' | 'new_tab';
   whatsapp_number?: string;
   prefilled_message?: string;
@@ -473,6 +474,7 @@ export interface SavedFunnelSettings {
 const SETTINGS_KEYS = [
   'funnel_video_url',
   'funnel_cal_com_url',
+  'funnel_cal_id_url',
   'funnel_cal_embed_mode',
   'funnel_whatsapp_number',
   'funnel_prefilled_message',
@@ -493,6 +495,7 @@ export async function getSavedFunnelSettings(): Promise<SavedFunnelSettings> {
   return {
     video_url: map.get('funnel_video_url') || undefined,
     cal_com_url: map.get('funnel_cal_com_url') || undefined,
+    cal_id_url: map.get('funnel_cal_id_url') || undefined,
     cal_embed_mode: embedMode === 'inline' || embedMode === 'new_tab' ? embedMode : undefined,
     whatsapp_number: map.get('funnel_whatsapp_number') || undefined,
     prefilled_message: map.get('funnel_prefilled_message') || undefined,
@@ -513,6 +516,9 @@ export async function saveFunnelSettings(settings: SavedFunnelSettings): Promise
     }
     if (settings.cal_com_url !== undefined) {
       await client.query(upsertSql, ['funnel_cal_com_url', settings.cal_com_url]);
+    }
+    if (settings.cal_id_url !== undefined) {
+      await client.query(upsertSql, ['funnel_cal_id_url', settings.cal_id_url]);
     }
     if (settings.cal_embed_mode !== undefined) {
       await client.query(upsertSql, ['funnel_cal_embed_mode', settings.cal_embed_mode]);

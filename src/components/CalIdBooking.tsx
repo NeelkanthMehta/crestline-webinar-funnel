@@ -1,0 +1,143 @@
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ExternalLink, Loader2 } from 'lucide-react';
+
+export interface CalIdBookingProps {
+  calLink?: string;
+  height?: number;
+  theme?: 'system' | 'light' | 'dark';
+  brandColor?: string;
+  name?: string;
+  notes?: string;
+  title?: string;
+  onInteraction?: () => void;
+}
+
+/**
+ * Renders the Cal ID scheduler inside an isolated same-origin embed document so
+ * its `window.Cal` global never collides with `@calcom/embed-react`.
+ */
+export default function CalIdBooking({
+  calLink = 'rajivmehta/bizopp-meeting',
+  height = 640,
+  theme = 'system',
+  brandColor = '#1463E8',
+  name,
+  notes,
+  title = 'Personal 1-on-1 Meeting Scheduler (Cal ID)',
+  onInteraction,
+}: CalIdBookingProps) {
+  const embedId = useId();
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const onInteractionRef = useRef(onInteraction);
+  const [frameHeight, setFrameHeight] = useState(height);
+  const [ready, setReady] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+
+  useEffect(() => {
+    onInteractionRef.current = onInteraction;
+  }, [onInteraction]);
+
+  const cleanCalLink = calLink.trim().replace(/^\/+|\/+$/g, '') || 'rajivmehta/bizopp-meeting';
+  const publicUrl = `https://cal.id/${cleanCalLink}`;
+
+  const iframeSrc = useMemo(() => {
+    const qs = new URLSearchParams({
+      embedId,
+      calLink: cleanCalLink,
+      height: String(height),
+      brandColor,
+      theme,
+    });
+    if (name?.trim()) qs.set('name', name.trim());
+    if (notes?.trim()) qs.set('notes', notes.trim());
+    return `/cal-id-embed.html?${qs.toString()}`;
+  }, [embedId, cleanCalLink, height, brandColor, theme, name, notes]);
+
+  useEffect(() => {
+    setFrameHeight(height);
+    setReady(false);
+    setLoadError(false);
+  }, [iframeSrc, height]);
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as
+        | { type?: string; embedId?: string; height?: number }
+        | null
+        | undefined;
+      if (!data || data.embedId !== embedId) return;
+
+      if (data.type === 'cal_id_ready') {
+        setReady(true);
+      } else if (data.type === 'cal_id_error') {
+        setLoadError(true);
+        setReady(true);
+      } else if (
+        data.type === 'cal_id_resize' &&
+        typeof data.height === 'number' &&
+        Number.isFinite(data.height)
+      ) {
+        setFrameHeight(Math.max(height, Math.min(1600, Math.round(data.height))));
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [embedId, height]);
+
+  // Detect clicks inside the cross-origin nested Cal ID iframe via window focus transfer
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      if (document.activeElement === iframeRef.current) {
+        onInteractionRef.current?.();
+      }
+    };
+    window.addEventListener('blur', handleWindowBlur);
+    return () => window.removeEventListener('blur', handleWindowBlur);
+  }, []);
+
+  if (loadError) {
+    return (
+      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 sm:p-5 space-y-3 text-sm text-amber-950">
+        <p className="font-semibold">Open the Personal 1-on-1 Scheduler</p>
+        <p className="text-xs text-amber-900 leading-relaxed">
+          The embedded Cal ID calendar could not be loaded on your current connection. You can book
+          your personal one-to-one meeting directly using the link below.
+        </p>
+        <a
+          href={publicUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={onInteraction}
+          className="inline-flex items-center gap-2 min-h-[42px] px-4 py-2 rounded-xl bg-[#1463E8] hover:bg-[#1154C6] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+        >
+          <span>Open Cal ID Scheduler</span>
+          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+        </a>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative w-full" onPointerDown={onInteraction}>
+      {!ready && (
+        <div
+          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white/90 text-xs text-slate-500 rounded-lg"
+          aria-live="polite"
+        >
+          <Loader2 className="w-5 h-5 animate-spin text-[#1463E8]" />
+          <span>Loading personal 1-on-1 calendar…</span>
+        </div>
+      )}
+      <iframe
+        ref={iframeRef}
+        src={iframeSrc}
+        title={title}
+        style={{ width: '100%', height: `${frameHeight}px`, minHeight: `${height}px`, border: 0 }}
+        className="w-full rounded-lg bg-white"
+        allow="clipboard-write"
+      />
+    </div>
+  );
+}

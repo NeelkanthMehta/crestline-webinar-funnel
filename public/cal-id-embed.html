@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cal ID Personal Meeting Scheduler</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #cal-id-host {
+        width: 100%;
+        min-height: 640px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="cal-id-host"></div>
+    <script>
+      (function () {
+        var ORIGIN = 'https://cal.id';
+        var SCRIPT = ORIGIN + '/embed.js';
+        var params = new URLSearchParams(window.location.search);
+
+        var embedId = (params.get('embedId') || '').trim().slice(0, 64);
+        var rawLink = (params.get('calLink') || '').trim().replace(/^\/+|\/+$/g, '');
+        var calLink = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(rawLink)
+          ? rawLink
+          : 'rajivmehta/bizopp-meeting';
+
+        var rawHeight = parseInt(params.get('height') || '640', 10);
+        var height = Number.isFinite(rawHeight)
+          ? Math.max(320, Math.min(1200, rawHeight))
+          : 640;
+
+        var rawBrandColor = (params.get('brandColor') || '').trim();
+        var brandColor = /^#[0-9a-fA-F]{6}$/.test(rawBrandColor) ? rawBrandColor : '#1463E8';
+
+        var rawTheme = (params.get('theme') || '').trim();
+        var theme =
+          rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'system'
+            ? rawTheme
+            : 'system';
+
+        var name = (params.get('name') || '').trim().slice(0, 120);
+        var notes = (params.get('notes') || '').trim().slice(0, 500);
+
+        var host = document.getElementById('cal-id-host');
+        if (host) {
+          host.style.minHeight = height + 'px';
+        }
+
+        function postToParent(payload) {
+          if (window.parent && window.parent !== window) {
+            payload.embedId = embedId;
+            window.parent.postMessage(payload, window.location.origin);
+          }
+        }
+
+        function loadCal() {
+          var ready = window.Cal;
+          if (ready && ready.__calId) return Promise.resolve(ready);
+          return new Promise(function (resolve, reject) {
+            var script = document.querySelector('script[src="' + SCRIPT + '"]');
+            if (!script) {
+              script = document.createElement('script');
+              script.src = SCRIPT;
+              script.async = true;
+              document.head.appendChild(script);
+            }
+            script.addEventListener(
+              'load',
+              function () {
+                if (typeof window.Cal === 'function') {
+                  resolve(window.Cal);
+                } else {
+                  reject(new Error('Cal ID embed API unavailable'));
+                }
+              },
+              { once: true }
+            );
+            script.addEventListener('error', reject, { once: true });
+          });
+        }
+
+        loadCal()
+          .then(function (Cal) {
+            if (!host) return;
+            Cal('init', { origin: ORIGIN });
+            Cal('ui', {
+              theme: theme,
+              styles: { branding: { brandColor: brandColor } },
+            });
+
+            var inlineOptions = {
+              elementOrSelector: host,
+              calLink: calLink,
+              height: height,
+            };
+            if (name || notes) {
+              inlineOptions.config = {};
+              if (name) inlineOptions.config.name = name;
+              if (notes) inlineOptions.config.notes = notes;
+            }
+
+            Cal('inline', inlineOptions);
+            postToParent({ type: 'cal_id_ready', calLink: calLink });
+
+            if (typeof ResizeObserver === 'function') {
+              var observer = new ResizeObserver(function () {
+                var measured = Math.max(height, Math.ceil(host.getBoundingClientRect().height));
+                if (Number.isFinite(measured)) {
+                  postToParent({
+                    type: 'cal_id_resize',
+                    height: Math.min(1600, measured),
+                  });
+                }
+              });
+              observer.observe(host);
+            }
+          })
+          .catch(function () {
+            postToParent({ type: 'cal_id_error', calLink: calLink });
+          });
+      })();
+    </script>
+  </body>
+</html>

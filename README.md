@@ -9,7 +9,7 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 1. **Prospect Funnel (`/`)** — A 3-step conversion flow ([`src/pages/ProspectFunnel.tsx`](src/pages/ProspectFunnel.tsx)):
    - **Step 1 (Lead Capture):** Collects Name, Age (18–99), Gender (`Male` / `Female` / `Other`), City/Location, and WhatsApp phone number (auto-prefilled from `?phone=`). Captures UTM parameters (`utm_source`, `utm_campaign`, `utm_content`) and referral attribution (`?sponsor=`, `?ref=`, `?referral_phone=`).
    - **Step 2 (Video Gate):** Embeds the orientation video from a YouTube URL (`VIDEO_URL`) with muted autoplay and an unmute control, tracking `video_start` and watch milestones (`10%`, `25%`, `50%`, `75%`, `90%`, `100%`) plus anti-scrubbing time-to-unlock telemetry.
-   - **Step 3 (Seat Reservation):** Unlocks at `UNLOCK_AT_PERCENT` (default `75%`) and renders a prefilled Cal.com booking widget (`inline` via `@calcom/embed-react` or `new_tab`).
+   - **Step 3 (Seat Reservation & 1-on-1):** Unlocks at `UNLOCK_AT_PERCENT` (default `75%`) and renders both a prefilled Cal.com group webinar widget (`inline` via `@calcom/embed-react` or `new_tab`) and a Cal ID personal 1-on-1 scheduler (`src/components/CalIdBooking.tsx` via `public/cal-id-embed.html`).
 2. **Partner Link Generator (`/?mode=partner`)** — Allows downline partners to generate a tracked `https://wa.me/...` link tagged with `[Ref:<12-digit-ID>]` ([`src/pages/PartnerGenerator.tsx`](src/pages/PartnerGenerator.tsx)).
 3. **Admin Analytics & Operations Console (`/admin`)** — Passcode-protected dashboard ([`src/pages/AdminDashboard.tsx`](src/pages/AdminDashboard.tsx)) with 6 tabs:
    - **Overview & Acquisition:** INR spend efficiency (`CPL`, `CPU`, `CPBW`, `CPA`), micro-funnel conversion benchmarks, and campaign breakdown matrix.
@@ -17,7 +17,7 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
    - **ASL & Browsers:** In-app WebView (Instagram, Facebook `FBAN`/`FBAV`, WhatsApp) vs. standard browser split, plus Age Bracket, City Tier, Gender, and Top Cities breakdowns.
    - **Downlines (1–10) & Leads:** Configure 10 downline slots (`DL01`–`DL10`), switch Priority 2 fallback routing (`round_robin`, `city_match`, `post_webinar_hold`), and reconcile lead lifecycle statuses (`lead` → `booked` → `attended` → `closed`).
    - **Ad Spend Ledger (INR):** Log and delete daily INR ad spend entries joined against UTMs.
-   - **Funnel & Cal.com Settings:** Live runtime configuration of video URL, unlock threshold, Cal.com URL/embed mode, WhatsApp number, and prefilled message (persisted in PostgreSQL `app_meta`, overriding env defaults).
+   - **Funnel & Scheduler Settings:** Live runtime configuration of video URL, unlock threshold, Cal.com URL, Cal ID URL, embed mode, WhatsApp number, and prefilled message (persisted in PostgreSQL `app_meta`, overriding env defaults).
 
 ## Tech Stack
 
@@ -83,6 +83,7 @@ cp .env.example .env
 | `CAL_WEBHOOK_SECRET` | Optional Cal.com `x-cal-signature-256` HMAC secret | Unsigned webhooks accepted if unset |
 | `FUNNEL_VIDEO_URL` | Default Step 2 YouTube video URL | Overridden by `/admin` Settings |
 | `FUNNEL_CAL_COM_URL` | Default Step 3 Cal.com event URL | Overridden by `/admin` Settings |
+| `FUNNEL_CAL_ID_URL` | Default Step 3 Cal ID personal 1-on-1 event URL | Overridden by `/admin` Settings |
 | `FUNNEL_WHATSAPP_NUMBER` | Default WhatsApp Business digits (no `+`) | Overridden by `/admin` Settings |
 | `FUNNEL_PREFILLED_MESSAGE` | Default template for Partner Links | Overridden by `/admin` Settings |
 | `FUNNEL_UNLOCK_AT_PERCENT` | Watch percentage (`1`–`100`) to unlock Step 3 | `75` (overridden by `/admin` Settings) |

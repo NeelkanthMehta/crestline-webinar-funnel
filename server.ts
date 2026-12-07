@@ -73,6 +73,10 @@ async function getPublicFunnelConfig() {
       saved.cal_com_url || process.env.FUNNEL_CAL_COM_URL,
       'https://cal.com/bopp-meeting'
     ),
+    CAL_ID_URL: safeHttpUrl(
+      saved.cal_id_url || process.env.FUNNEL_CAL_ID_URL,
+      'https://cal.id/rajivmehta/bizopp-meeting'
+    ),
     CAL_EMBED_MODE: (saved.cal_embed_mode || 'inline') as 'inline' | 'new_tab',
     WHATSAPP_NUMBER:
       (saved.whatsapp_number || process.env.FUNNEL_WHATSAPP_NUMBER || '').replace(/\D/g, '') ||
@@ -711,6 +715,7 @@ async function startServer() {
     asyncHandler(async (req, res) => {
       const body = (req.body || {}) as Record<string, unknown>;
       const calUrlRaw = typeof body.CAL_COM_URL === 'string' ? body.CAL_COM_URL.trim() : '';
+      const calIdUrlRaw = typeof body.CAL_ID_URL === 'string' ? body.CAL_ID_URL.trim() : '';
       const videoUrlRaw = typeof body.VIDEO_URL === 'string' ? body.VIDEO_URL.trim() : '';
       const embedModeRaw =
         typeof body.CAL_EMBED_MODE === 'string' ? body.CAL_EMBED_MODE.trim() : '';
@@ -732,6 +737,34 @@ async function startServer() {
         } catch {
           res.status(400).json({
             error: 'Please enter a valid Cal.com event URL (e.g., https://cal.com/your-name/webinar).',
+          });
+          return;
+        }
+      }
+
+      let normalizedCalIdUrl: string | undefined;
+      if (calIdUrlRaw) {
+        try {
+          const parsed = new URL(calIdUrlRaw);
+          const host = parsed.hostname.toLowerCase();
+          const cleanedPath = parsed.pathname.replace(/^\/+|\/+$/g, '');
+          if (
+            (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+            (host !== 'cal.id' && host !== 'www.cal.id') ||
+            !cleanedPath ||
+            !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(cleanedPath)
+          ) {
+            res.status(400).json({
+              error:
+                'Please enter a valid Cal ID event URL (e.g., https://cal.id/rajivmehta/bizopp-meeting).',
+            });
+            return;
+          }
+          normalizedCalIdUrl = `https://cal.id/${cleanedPath}`;
+        } catch {
+          res.status(400).json({
+            error:
+              'Please enter a valid Cal ID event URL (e.g., https://cal.id/rajivmehta/bizopp-meeting).',
           });
           return;
         }
@@ -769,6 +802,7 @@ async function startServer() {
 
       await saveFunnelSettings({
         cal_com_url: calUrlRaw || undefined,
+        cal_id_url: normalizedCalIdUrl,
         video_url: videoUrlRaw || undefined,
         cal_embed_mode:
           embedModeRaw === 'inline' || embedModeRaw === 'new_tab' ? embedModeRaw : undefined,
