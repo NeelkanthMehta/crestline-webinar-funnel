@@ -1,4 +1,4 @@
-# GitHub Copilot Instructions — Crestline Webinar Funnel
+# GitHub Copilot Instructions — Rajiv's Forever Webinar Funnel
 
 ## Project Summary
 

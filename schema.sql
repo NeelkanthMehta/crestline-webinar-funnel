@@ -1,4 +1,4 @@
--- Crestline Webinar Funnel & Campaign Performance Schema (PostgreSQL / NeonDB)
+-- Rajiv's Forever Webinar Funnel & Campaign Performance Schema (PostgreSQL / NeonDB)
 -- Includes Sponsor ID & Direct Downline Override Attribution
 
 CREATE TABLE IF NOT EXISTS downlines (

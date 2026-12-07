@@ -64,7 +64,7 @@ export default function App() {
             className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded"
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            Crestline Academy
+            Rajiv's Forever
           </a>
 
           <nav className="flex items-center gap-5 sm:gap-6 text-xs sm:text-sm font-medium text-slate-600">
@@ -130,7 +130,7 @@ export default function App() {
       {!isAdminRoute && (
         <footer className="w-full border-t border-slate-200/80 bg-white mt-auto">
           <div className="max-w-5xl mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <span>© {new Date().getFullYear()} Crestline Academy. All rights reserved.</span>
+            <span>© {new Date().getFullYear()} Rajiv's Forever. All rights reserved.</span>
             <div className="flex items-center gap-3">
               <a
                 href="/"

@@ -1089,7 +1089,7 @@ async function startServer() {
   });
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Crestline Webinar Funnel server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Rajiv's Forever Webinar Funnel server listening on http://0.0.0.0:${PORT}`);
   });
 
   const shutdown = async () => {

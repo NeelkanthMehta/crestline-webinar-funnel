@@ -1,6 +1,6 @@
-# AGENTS.md — Crestline Webinar Funnel
+# AGENTS.md — Rajiv's Forever Webinar Funnel
 
-Guidance for AI coding agents working in `crestline-webinar-funnel`.
+Guidance for AI coding agents working in `rajivs-forever-webinar-funnel`.
 
 ## Architecture Overview
 

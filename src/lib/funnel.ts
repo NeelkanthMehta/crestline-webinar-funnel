@@ -68,9 +68,12 @@ let cachedSessionId: string | null = null;
 export function getOrCreateSessionId(): string {
   if (cachedSessionId) return cachedSessionId;
   try {
-    const existing = window.sessionStorage.getItem('crestline_funnel_sid');
+    const existing =
+      window.sessionStorage.getItem('rajivs_forever_funnel_sid') ||
+      window.sessionStorage.getItem('crestline_funnel_sid');
     if (existing && existing.length >= 8) {
       cachedSessionId = existing;
+      window.sessionStorage.setItem('rajivs_forever_funnel_sid', existing);
       return existing;
     }
   } catch {
@@ -83,7 +86,7 @@ export function getOrCreateSessionId(): string {
   const sid = `fs_${randomPart}`;
   cachedSessionId = sid;
   try {
-    window.sessionStorage.setItem('crestline_funnel_sid', sid);
+    window.sessionStorage.setItem('rajivs_forever_funnel_sid', sid);
   } catch {
     // ignore storage errors
   }

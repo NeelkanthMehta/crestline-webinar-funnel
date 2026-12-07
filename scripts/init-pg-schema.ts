@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { closePool, initDb, query } from '../server/db.ts';
 
 async function main() {
-  console.log('Connecting to PostgreSQL and initializing Crestline schema...');
+  console.log("Connecting to PostgreSQL and initializing Rajiv's Forever schema...");
   await initDb();
   const downlines = await query<{ count: string }>('SELECT COUNT(*) AS count FROM downlines');
   const meta = await query<{ count: string }>('SELECT COUNT(*) AS count FROM app_meta');

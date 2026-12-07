@@ -1,6 +1,6 @@
-# Crestline Webinar Funnel
+# Rajiv's Forever Webinar Funnel
 
-Mobile-first webinar lead-generation funnel, WhatsApp downline referral link generator, and campaign KPI analytics console for **Crestline Academy**.
+Mobile-first webinar lead-generation funnel, WhatsApp downline referral link generator, and campaign KPI analytics console for **Rajiv's Forever**.
 
 ## Overview
 
