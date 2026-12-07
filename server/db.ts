@@ -1,0 +1,533 @@
+import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from 'pg';
+
+let poolInstance: Pool | null = null;
+
+function buildPoolConfig(rawUrl: string) {
+  const trimmed = rawUrl.trim();
+  const parsed = new URL(trimmed);
+  const host = parsed.hostname.toLowerCase();
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const sslMode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+
+  // Normalize Neon's default ?sslmode=require to verify-full to avoid pg v8 deprecation warnings
+  if (sslMode === 'require' && !isLocal) {
+    parsed.searchParams.set('sslmode', 'verify-full');
+  }
+
+  return {
+    connectionString: parsed.toString(),
+    ssl:
+      sslMode === 'disable' || (isLocal && !sslMode)
+        ? false
+        : sslMode === 'no-verify'
+          ? { rejectUnauthorized: false }
+          : { rejectUnauthorized: true },
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  };
+}
+
+export function getPool(): Pool {
+  if (poolInstance) return poolInstance;
+  const rawUrl = (process.env.DATABASE_URL || '').trim();
+  if (!rawUrl) {
+    throw new Error(
+      'DATABASE_URL environment variable is required. Add your NeonDB PostgreSQL connection string to .env.'
+    );
+  }
+  poolInstance = new Pool(buildPoolConfig(rawUrl));
+  poolInstance.on('error', (err) => {
+    console.error('[PostgreSQL Pool] Unexpected idle client error:', err.message);
+  });
+  return poolInstance;
+}
+
+export async function query<T extends QueryResultRow = QueryResultRow>(
+  text: string,
+  params: unknown[] = []
+): Promise<QueryResult<T>> {
+  return getPool().query<T>(text, params);
+}
+
+export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // ignore rollback errors if connection is already broken
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function closePool(): Promise<void> {
+  if (poolInstance) {
+    await poolInstance.end();
+    poolInstance = null;
+  }
+}
+
+/**
+ * Idempotent PostgreSQL schema creation, safe column migrations, indexes, and initial seeding.
+ * Mirrors schema.sql.
+ */
+export async function initDb(): Promise<void> {
+  await withTransaction(async (client) => {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS downlines (
+        id INTEGER PRIMARY KEY CHECK (id BETWEEN 1 AND 10),
+        slot_number INTEGER NOT NULL UNIQUE CHECK (slot_number BETWEEN 1 AND 10),
+        sponsor_code TEXT UNIQUE,
+        member_id TEXT NOT NULL DEFAULT '',
+        member_name TEXT NOT NULL DEFAULT '',
+        whatsapp_phone TEXT NOT NULL DEFAULT '',
+        city TEXT NOT NULL DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1,
+        leads_assigned_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS funnel_sessions (
+        session_id TEXT PRIMARY KEY,
+        utm_source TEXT NOT NULL DEFAULT 'direct',
+        utm_campaign TEXT NOT NULL DEFAULT 'unassigned',
+        utm_content TEXT NOT NULL DEFAULT 'default',
+        ref_id TEXT NOT NULL DEFAULT 'DIRECT',
+        browser_env TEXT NOT NULL DEFAULT 'Other Browser',
+        browser_group TEXT NOT NULL DEFAULT 'standard',
+        user_agent TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS leads (
+        id SERIAL PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        age INTEGER NOT NULL,
+        age_bracket TEXT NOT NULL,
+        sex TEXT NOT NULL,
+        location TEXT NOT NULL,
+        city_tier TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        ref_id TEXT NOT NULL DEFAULT 'DIRECT',
+        sponsor_id TEXT DEFAULT NULL,
+        referral_phone TEXT DEFAULT NULL,
+        assigned_downline_id INTEGER REFERENCES downlines(id),
+        downline_slot INTEGER,
+        assignment_source TEXT DEFAULT NULL,
+        downline_counted INTEGER NOT NULL DEFAULT 0,
+        utm_source TEXT NOT NULL DEFAULT 'direct',
+        utm_campaign TEXT NOT NULL DEFAULT 'unassigned',
+        utm_content TEXT NOT NULL DEFAULT 'default',
+        booking_status TEXT NOT NULL DEFAULT 'lead',
+        cal_booking_uid TEXT,
+        booked_at TEXT,
+        attended_at TEXT,
+        closed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS telemetry_events (
+        id SERIAL PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        lead_id INTEGER REFERENCES leads(id),
+        event_type TEXT NOT NULL,
+        video_duration_sec DOUBLE PRECISION,
+        time_to_unlock_sec DOUBLE PRECISION,
+        is_scrubber INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        UNIQUE(session_id, event_type)
+      );
+
+      CREATE TABLE IF NOT EXISTS ad_spend_logs (
+        id SERIAL PRIMARY KEY,
+        spend_date TEXT NOT NULL,
+        utm_source TEXT NOT NULL,
+        utm_campaign TEXT NOT NULL,
+        utm_content TEXT NOT NULL DEFAULT 'default',
+        amount_inr DOUBLE PRECISION NOT NULL CHECK (amount_inr >= 0),
+        notes TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_auth (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        password_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+
+    // Safe idempotent column migrations for pre-existing tables
+    await client.query(`
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS sponsor_id TEXT DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS referral_phone TEXT DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS assigned_downline_id INTEGER REFERENCES downlines(id);
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS assignment_source TEXT DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS downline_counted INTEGER NOT NULL DEFAULT 0;
+    `);
+
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS idx_downlines_sponsor_code ON downlines(sponsor_code);
+      CREATE INDEX IF NOT EXISTS idx_downlines_member_id ON downlines(member_id);
+      CREATE INDEX IF NOT EXISTS idx_downlines_phone ON downlines(whatsapp_phone);
+      CREATE INDEX IF NOT EXISTS idx_telemetry_session ON telemetry_events(session_id);
+      CREATE INDEX IF NOT EXISTS idx_telemetry_type ON telemetry_events(event_type);
+      CREATE INDEX IF NOT EXISTS idx_telemetry_created ON telemetry_events(created_at);
+      CREATE INDEX IF NOT EXISTS idx_leads_utm ON leads(utm_source, utm_campaign, utm_content);
+      CREATE INDEX IF NOT EXISTS idx_leads_assigned_downline ON leads(assigned_downline_id);
+      CREATE INDEX IF NOT EXISTS idx_leads_sponsor_id ON leads(sponsor_id);
+      CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at);
+      CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads(phone);
+      CREATE INDEX IF NOT EXISTS idx_spend_date ON ad_spend_logs(spend_date);
+      CREATE INDEX IF NOT EXISTS idx_spend_utm ON ad_spend_logs(utm_source, utm_campaign, utm_content);
+    `);
+
+    // Seed slots 1..10 in downlines with sponsor_code 'DL01'..'DL10'
+    const nowIso = new Date().toISOString();
+    for (let slot = 1; slot <= 10; slot++) {
+      const code = `DL${String(slot).padStart(2, '0')}`;
+      await client.query(
+        `INSERT INTO downlines (
+          id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
+        ) VALUES ($1, $2, $3, '', '', '', '', 1, 0, $4)
+        ON CONFLICT (id) DO NOTHING`,
+        [slot, slot, code, nowIso]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO app_meta (key, value)
+       VALUES ('assignment_mode', 'round_robin')
+       ON CONFLICT (key) DO NOTHING`
+    );
+  });
+}
+
+// --- Domain Validators & Classifiers ---
+
+export type AssignmentMode = 'round_robin' | 'city_match' | 'post_webinar_hold';
+
+export interface DownlineRecord {
+  id: number;
+  slot_number: number;
+  sponsor_code: string;
+  member_id: string;
+  member_name: string;
+  whatsapp_phone: string;
+  city: string;
+  active: number;
+  leads_assigned_count: number;
+  updated_at: string;
+}
+
+export function isValidTwelveDigitId(raw: unknown): boolean {
+  return typeof raw === 'string' && /^\d{12}$/.test(raw.trim());
+}
+
+export function isValidSponsorCode(raw: unknown): boolean {
+  return typeof raw === 'string' && /^[A-Z0-9_-]{2,20}$/i.test(raw.trim());
+}
+
+/**
+ * Normalizes sponsor/ref ID from ?sponsor= or ?ref=:
+ * - Accepts 12-digit numeric IDs (e.g. 910000847301)
+ * - Accepts sponsor codes (e.g. DL01 - DL10)
+ * - Falls back to 'DIRECT' if missing or invalid
+ */
+export function normalizeRefId(raw: unknown): string {
+  if (typeof raw !== 'string') return 'DIRECT';
+  const cleaned = raw.trim().toUpperCase();
+  if (/^\d{12}$/.test(cleaned)) return cleaned;
+  if (/^DL\d{2}$/.test(cleaned) || /^[A-Z]{2,6}\d{1,6}$/.test(cleaned)) return cleaned;
+  return 'DIRECT';
+}
+
+export function normalizePhoneDigits(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\D/g, '');
+}
+
+export function sanitizeUtm(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.trim().slice(0, 120);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+export function classifyAgeBracket(age: number): '18-24' | '25-34' | '35-44' | '45+' {
+  if (age <= 24) return '18-24';
+  if (age <= 34) return '25-34';
+  if (age <= 44) return '35-44';
+  return '45+';
+}
+
+const TIER_1_CITIES = new Set([
+  'mumbai', 'bombay', 'delhi', 'new delhi', 'ncr', 'bengaluru', 'bangalore',
+  'hyderabad', 'chennai', 'madras', 'kolkata', 'calcutta', 'pune', 'ahmedabad',
+]);
+
+const TIER_2_CITIES = new Set([
+  'jaipur', 'surat', 'lucknow', 'kanpur', 'nagpur', 'indore', 'thane', 'bhopal',
+  'visakhapatnam', 'vizag', 'vadodara', 'baroda', 'patna', 'ludhiana', 'agra',
+  'nashik', 'faridabad', 'meerut', 'rajkot', 'varanasi', 'srinagar', 'aurangabad',
+  'dhanbad', 'amritsar', 'navi mumbai', 'prayagraj', 'allahabad', 'ranchi',
+  'coimbatore', 'jabalpur', 'gwalior', 'vijayawada', 'jodhpur', 'madurai',
+  'raipur', 'kota', 'chandigarh', 'guwahati', 'solapur', 'hubli', 'mysuru',
+  'mysore', 'tiruchirappalli', 'trichy', 'bareilly', 'aligarh', 'tiruppur',
+  'moradabad', 'jalandhar', 'bhubaneswar', 'salem', 'warangal', 'thiruvananthapuram',
+  'trivandrum', 'bhiwandi', 'saharanpur', 'guntur', 'amravati', 'bikaner',
+  'noida', 'gurugram', 'gurgaon', 'ghaziabad', 'kochi', 'cochin', 'dehradun',
+  'mangalore', 'mangaluru', 'siliguri', 'udaipur', 'jamshedpur', 'cuddalore',
+]);
+
+export function classifyCityTier(location: string): 'Tier 1' | 'Tier 2' | 'Tier 3 / Other' {
+  const normalized = location.toLowerCase().replace(/[^a-z\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normalized) return 'Tier 3 / Other';
+  for (const city of TIER_1_CITIES) {
+    if (normalized === city || normalized.includes(city)) return 'Tier 1';
+  }
+  for (const city of TIER_2_CITIES) {
+    if (normalized === city || normalized.includes(city)) return 'Tier 2';
+  }
+  return 'Tier 3 / Other';
+}
+
+export function parseBrowserEnv(userAgentRaw: string): {
+  browser_env: string;
+  browser_group: 'in_app' | 'standard';
+} {
+  const ua = userAgentRaw || '';
+  if (/Instagram/i.test(ua)) {
+    return { browser_env: 'Instagram', browser_group: 'in_app' };
+  }
+  if (/FBAN|FBAV|FB_IAB|FBIOS/i.test(ua)) {
+    return { browser_env: 'Facebook (FBAN/FBAV)', browser_group: 'in_app' };
+  }
+  if (/WhatsApp/i.test(ua)) {
+    return { browser_env: 'WhatsApp In-App', browser_group: 'in_app' };
+  }
+  if (/CriOS|Chrome/i.test(ua) && !/Edg|OPR|SamsungBrowser/i.test(ua)) {
+    return { browser_env: 'Chrome', browser_group: 'standard' };
+  }
+  if (/Safari/i.test(ua) && !/Chrome|CriOS|Android/i.test(ua)) {
+    return { browser_env: 'Safari', browser_group: 'standard' };
+  }
+  return { browser_env: 'Other Browser', browser_group: 'standard' };
+}
+
+// --- Sponsor Lookup & Assignment Mode Helpers ---
+
+type QueryRunner = Pick<PoolClient, 'query'>;
+
+export async function getAssignmentMode(runner: QueryRunner = getPool()): Promise<AssignmentMode> {
+  const res = await runner.query<{ value: string }>(
+    "SELECT value FROM app_meta WHERE key = 'assignment_mode'"
+  );
+  const val = res.rows[0]?.value;
+  if (val === 'city_match' || val === 'post_webinar_hold' || val === 'round_robin') {
+    return val;
+  }
+  return 'round_robin';
+}
+
+export async function setAssignmentMode(mode: AssignmentMode): Promise<void> {
+  await query(
+    `INSERT INTO app_meta (key, value)
+     VALUES ('assignment_mode', $1)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [mode]
+  );
+}
+
+/**
+ * Matches a sponsor in `downlines` by:
+ * 1. `sponsor_code` (e.g., 'DL01'..'DL10')
+ * 2. 12-digit `member_id` (e.g., '910000847301')
+ * 3. `whatsapp_phone` matching `referral_phone` (normalized digits or trailing 10 digits)
+ */
+export async function findMatchingSponsorDownline(
+  sponsorId: string | null,
+  referralPhone: string | null
+): Promise<DownlineRecord | null> {
+  if (sponsorId && sponsorId !== 'DIRECT') {
+    const cleanCode = sponsorId.trim().toUpperCase();
+    const res = await query<DownlineRecord>(
+      `SELECT * FROM downlines
+       WHERE upper(sponsor_code) = $1 OR (member_id <> '' AND member_id = $2)
+       LIMIT 1`,
+      [cleanCode, cleanCode]
+    );
+    if (res.rows[0]) return res.rows[0];
+  }
+
+  const refDigits = normalizePhoneDigits(referralPhone);
+  if (refDigits.length >= 7) {
+    const lastTen = refDigits.slice(-10);
+    const res = await query<DownlineRecord>(
+      "SELECT * FROM downlines WHERE whatsapp_phone <> ''"
+    );
+    const matched = res.rows.find((d) => {
+      const dDigits = normalizePhoneDigits(d.whatsapp_phone);
+      return dDigits.length >= 7 && (dDigits === refDigits || dDigits.slice(-10) === lastTen);
+    });
+    if (matched) return matched;
+  }
+
+  return null;
+}
+
+/**
+ * Priority 2 Fallback Routing on Cal.com Booking:
+ * Executes active assignment_mode ('round_robin', 'city_match', or 'post_webinar_hold')
+ */
+export async function pickCampaignFallbackDownline(
+  leadCity: string,
+  runner: QueryRunner = getPool()
+): Promise<{
+  downlineId: number | null;
+  assignmentSource: AssignmentMode;
+}> {
+  const mode = await getAssignmentMode(runner);
+
+  if (mode === 'post_webinar_hold') {
+    return { downlineId: null, assignmentSource: 'post_webinar_hold' };
+  }
+
+  const activeRes = await runner.query<DownlineRecord>(
+    'SELECT * FROM downlines WHERE active = 1 ORDER BY slot_number ASC'
+  );
+  const activeDownlines = activeRes.rows;
+
+  if (activeDownlines.length === 0) {
+    return { downlineId: null, assignmentSource: mode };
+  }
+
+  if (mode === 'city_match') {
+    const normalizedLeadCity = (leadCity || '').trim().toLowerCase();
+    if (normalizedLeadCity.length >= 2) {
+      const cityMatches = activeDownlines.filter((d) => {
+        const dCity = (d.city || '').trim().toLowerCase();
+        return (
+          dCity.length >= 2 &&
+          (dCity === normalizedLeadCity ||
+            normalizedLeadCity.includes(dCity) ||
+            dCity.includes(normalizedLeadCity))
+        );
+      });
+      if (cityMatches.length > 0) {
+        cityMatches.sort(
+          (a, b) => a.leads_assigned_count - b.leads_assigned_count || a.slot_number - b.slot_number
+        );
+        return { downlineId: cityMatches[0].id, assignmentSource: 'city_match' };
+      }
+    }
+  }
+
+  // Round-robin (also fallback if city_match had no matching city)
+  const configuredActive = activeDownlines.filter(
+    (d) => d.member_id !== '' || d.member_name !== '' || d.whatsapp_phone !== ''
+  );
+  const pool = configuredActive.length > 0 ? configuredActive : activeDownlines;
+
+  const metaRes = await runner.query<{ value: string }>(
+    "SELECT value FROM app_meta WHERE key = 'last_assigned_slot' FOR UPDATE"
+  );
+  const lastSlot = metaRes.rows[0] ? parseInt(metaRes.rows[0].value, 10) : 0;
+
+  const nextCandidate = pool.find((d) => d.slot_number > lastSlot) || pool[0];
+  await runner.query(
+    `INSERT INTO app_meta (key, value)
+     VALUES ('last_assigned_slot', $1)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [String(nextCandidate.slot_number)]
+  );
+
+  return { downlineId: nextCandidate.id, assignmentSource: 'round_robin' };
+}
+
+// --- Editable Non-Secret Funnel & Cal.com Settings (persisted in app_meta) ---
+
+export interface SavedFunnelSettings {
+  video_url?: string;
+  cal_com_url?: string;
+  cal_embed_mode?: 'inline' | 'new_tab';
+  whatsapp_number?: string;
+  prefilled_message?: string;
+  unlock_at_percent?: number;
+}
+
+const SETTINGS_KEYS = [
+  'funnel_video_url',
+  'funnel_cal_com_url',
+  'funnel_cal_embed_mode',
+  'funnel_whatsapp_number',
+  'funnel_prefilled_message',
+  'funnel_unlock_at_percent',
+] as const;
+
+export async function getSavedFunnelSettings(): Promise<SavedFunnelSettings> {
+  const res = await query<{ key: string; value: string }>(
+    'SELECT key, value FROM app_meta WHERE key = ANY($1::text[])',
+    [[...SETTINGS_KEYS]]
+  );
+
+  const map = new Map(res.rows.map((r) => [r.key, r.value]));
+  const embedMode = map.get('funnel_cal_embed_mode');
+  const unlockRaw = map.get('funnel_unlock_at_percent');
+  const unlockNum = unlockRaw ? parseInt(unlockRaw, 10) : undefined;
+
+  return {
+    video_url: map.get('funnel_video_url') || undefined,
+    cal_com_url: map.get('funnel_cal_com_url') || undefined,
+    cal_embed_mode: embedMode === 'inline' || embedMode === 'new_tab' ? embedMode : undefined,
+    whatsapp_number: map.get('funnel_whatsapp_number') || undefined,
+    prefilled_message: map.get('funnel_prefilled_message') || undefined,
+    unlock_at_percent:
+      unlockNum !== undefined && Number.isFinite(unlockNum) ? unlockNum : undefined,
+  };
+}
+
+export async function saveFunnelSettings(settings: SavedFunnelSettings): Promise<void> {
+  const upsertSql = `
+    INSERT INTO app_meta (key, value)
+    VALUES ($1, $2)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+  `;
+  await withTransaction(async (client) => {
+    if (settings.video_url !== undefined) {
+      await client.query(upsertSql, ['funnel_video_url', settings.video_url]);
+    }
+    if (settings.cal_com_url !== undefined) {
+      await client.query(upsertSql, ['funnel_cal_com_url', settings.cal_com_url]);
+    }
+    if (settings.cal_embed_mode !== undefined) {
+      await client.query(upsertSql, ['funnel_cal_embed_mode', settings.cal_embed_mode]);
+    }
+    if (settings.whatsapp_number !== undefined) {
+      await client.query(upsertSql, ['funnel_whatsapp_number', settings.whatsapp_number]);
+    }
+    if (settings.prefilled_message !== undefined) {
+      await client.query(upsertSql, ['funnel_prefilled_message', settings.prefilled_message]);
+    }
+    if (settings.unlock_at_percent !== undefined) {
+      await client.query(upsertSql, [
+        'funnel_unlock_at_percent',
+        String(settings.unlock_at_percent),
+      ]);
+    }
+  });
+}

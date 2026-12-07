@@ -1,0 +1,6 @@
+{
+  "name": "Crestline Webinar Funnel",
+  "description": "Mobile-first webinar lead-generation funnel with video gate, Cal.com booking, and WhatsApp downline referral link generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

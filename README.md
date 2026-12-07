@@ -1,0 +1,127 @@
+# Crestline Webinar Funnel
+
+Mobile-first webinar lead-generation funnel, WhatsApp downline referral link generator, and campaign KPI analytics console for **Crestline Academy**.
+
+## Overview
+
+The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonDB) monolith (`server.ts` + Vite) with three user-facing modes:
+
+1. **Prospect Funnel (`/`)** — A 3-step conversion flow ([`src/pages/ProspectFunnel.tsx`](src/pages/ProspectFunnel.tsx)):
+   - **Step 1 (Lead Capture):** Collects Name, Age (18–99), Gender (`Male` / `Female` / `Other`), City/Location, and WhatsApp phone number (auto-prefilled from `?phone=`). Captures UTM parameters (`utm_source`, `utm_campaign`, `utm_content`) and referral attribution (`?sponsor=`, `?ref=`, `?referral_phone=`).
+   - **Step 2 (Video Gate):** Plays the orientation video (`VIDEO_URL`) with mobile-friendly muted autoplay fallback, tracking `video_start` and watch milestones (`10%`, `25%`, `50%`, `75%`, `90%`, `100%`) plus anti-scrubbing time-to-unlock telemetry.
+   - **Step 3 (Seat Reservation):** Unlocks at `UNLOCK_AT_PERCENT` (default `90%`) and renders a prefilled Cal.com booking widget (`inline` via `@calcom/embed-react` or `new_tab`).
+2. **Partner Link Generator (`/?mode=partner`)** — Allows downline partners to generate a tracked `https://wa.me/...` link tagged with `[Ref:<12-digit-ID>]` ([`src/pages/PartnerGenerator.tsx`](src/pages/PartnerGenerator.tsx)).
+3. **Admin Analytics & Operations Console (`/admin`)** — Passcode-protected dashboard ([`src/pages/AdminDashboard.tsx`](src/pages/AdminDashboard.tsx)) with 6 tabs:
+   - **Overview & Acquisition:** INR spend efficiency (`CPL`, `CPU`, `CPBW`, `CPA`), micro-funnel conversion benchmarks, and campaign breakdown matrix.
+   - **Retention & Integrity:** Video retention curve (`10%`–`100%`) and flagged scrubber detection (`time_to_unlock_sec < 0.8 * threshold_seconds`).
+   - **ASL & Browsers:** In-app WebView (Instagram, Facebook `FBAN`/`FBAV`, WhatsApp) vs. standard browser split, plus Age Bracket, City Tier, Gender, and Top Cities breakdowns.
+   - **Downlines (1–10) & Leads:** Configure 10 downline slots (`DL01`–`DL10`), switch Priority 2 fallback routing (`round_robin`, `city_match`, `post_webinar_hold`), and reconcile lead lifecycle statuses (`lead` → `booked` → `attended` → `closed`).
+   - **Ad Spend Ledger (INR):** Log and delete daily INR ad spend entries joined against UTMs.
+   - **Funnel & Cal.com Settings:** Live runtime configuration of video URL, unlock threshold, Cal.com URL/embed mode, WhatsApp number, and prefilled message (persisted in PostgreSQL `app_meta`, overriding env defaults).
+
+## Tech Stack
+
+- **Frontend:** React 19, TypeScript, Tailwind CSS v4 (`@tailwindcss/vite`), Vite, `recharts`, `lucide-react`, `@calcom/embed-react`
+- **Backend:** Express 4 (`server.ts`), `tsx` (dev runner), Node.js
+- **Database:** PostgreSQL via `pg` (`DATABASE_URL`, NeonDB TLS-ready connection pool; reference DDL in [`schema.sql`](schema.sql))
+
+## Project Structure
+
+```text
+├── server.ts                   # Express API, Cal.com/Make webhooks, Vite dev middleware & prod static serving
+├── server/
+│   ├── db.ts                   # pg.Pool connection, async initDb() migrations/seeding, classifiers, downline routing
+│   ├── auth.ts                 # Admin passcode setup/login (scrypt) & HMAC-SHA256 Bearer token middleware
+│   └── analytics.ts            # Campaign KPI aggregation, retention curve, ASL demographics, downline outcomes
+├── scripts/
+│   ├── init-pg-schema.ts       # Initialize PostgreSQL schema & seed DL01-DL10 (`npm run db:init`)
+│   └── migrate-sqlite-to-pg.ts # Copy existing rows from data/funnel.db into NeonDB (`npm run db:migrate`)
+├── src/
+│   ├── main.tsx                # React root mount
+│   ├── App.tsx                 # Top-level client-side router (/, /?mode=partner, /admin) & in-memory auth token
+│   ├── index.css               # Tailwind v4 theme tokens & base styles
+│   ├── lib/
+│   │   └── funnel.ts           # URL/UTM parsing, session ID, telemetry client, formatting & shared API types
+│   └── pages/
+│       ├── ProspectFunnel.tsx  # 3-step prospect registration, video gate & Cal.com booking
+│       ├── PartnerGenerator.tsx# 12-digit downline WhatsApp referral link generator
+│       └── AdminDashboard.tsx  # Authenticated analytics, downline roster, ad spend & funnel settings UI
+├── schema.sql                  # Reference PostgreSQL DDL & indexes
+├── .env.example                # Environment variable template (including DATABASE_URL)
+├── vite.config.ts              # Vite + Tailwind v4 + unbundled src/assets copy plugin + DISABLE_HMR support
+└── tsconfig.json               # TypeScript configuration (@/* path alias to repo root)
+```
+
+## Getting Started
+
+### Prerequisites
+
+- Node.js (v20+ recommended) and npm (or Bun; `bun.lock` is included)
+
+### 1. Install dependencies
+
+```bash
+npm install
+```
+
+### 2. Configure environment variables
+
+Copy `.env.example` to `.env` (or `.env.local`) and fill in values as needed:
+
+```bash
+cp .env.example .env
+```
+
+| Variable | Purpose | Default / Notes |
+| --- | --- | --- |
+| `DATABASE_URL` | **Required.** Hosted PostgreSQL (NeonDB) connection URI | e.g., `postgresql://...?sslmode=require` |
+| `PORT` | HTTP server port | `3000` |
+| `NODE_ENV` | Set to `production` to serve `dist/` | Development uses Vite middleware |
+| `ADMIN_PASSCODE` | Passcode for `/admin` and `/api/admin/*` | If unset, `/admin` offers a one-time first-run passcode setup stored in `admin_auth` |
+| `SESSION_SECRET` | HMAC secret for admin Bearer tokens | Ephemeral random key if unset (tokens reset on restart) |
+| `MAKE_WEBHOOK_URL` | Optional Make.com webhook for async lead forwarding | Validated against loopback/private IPs |
+| `CAL_WEBHOOK_SECRET` | Optional Cal.com `x-cal-signature-256` HMAC secret | Unsigned webhooks accepted if unset |
+| `FUNNEL_VIDEO_URL` | Default Step 2 training MP4 URL | Overridden by `/admin` Settings |
+| `FUNNEL_CAL_COM_URL` | Default Step 3 Cal.com event URL | Overridden by `/admin` Settings |
+| `FUNNEL_WHATSAPP_NUMBER` | Default WhatsApp Business digits (no `+`) | Overridden by `/admin` Settings |
+| `FUNNEL_PREFILLED_MESSAGE` | Default template for Partner Links | Overridden by `/admin` Settings |
+| `FUNNEL_UNLOCK_AT_PERCENT` | Watch percentage (`1`–`100`) to unlock Step 3 | `90` (overridden by `/admin` Settings) |
+| `GEMINI_API_KEY` | Reserved for Gemini API integrations | Not currently wired into runtime routes |
+| `APP_URL` | Public deployment URL | Optional metadata |
+| `DISABLE_HMR` | Set `true` to disable Vite HMR & file watching | Used in automated environments |
+
+### 3. Initialize NeonDB & run in development
+
+```bash
+npm run db:init    # Optional: verify connection & initialize schema/seeds
+npm run db:migrate # Optional: copy existing rows from data/funnel.db into NeonDB
+npm run dev        # Starts tsx server.ts on http://localhost:3000
+```
+
+Starts `tsx server.ts` on `http://localhost:3000` (with Vite HMR middleware) and ensures the PostgreSQL schema and downline slots `DL01`–`DL10` exist in NeonDB.
+
+### 4. Type-check & production build
+
+```bash
+npm run lint     # tsc --noEmit
+npm run build    # vite build -> dist/
+NODE_ENV=production npm start
+```
+
+## API & Webhook Reference
+
+### Public Endpoints
+
+- `GET /api/config` — Returns effective public funnel settings (SQLite `app_meta` overrides env defaults).
+- `POST /api/telemetry` — Records `funnel_sessions` and idempotent `telemetry_events` (`lpv`, `form_submit`, `video_start`, `milestone_10`–`milestone_100`, `cta_unlock`, `booking_click`). Computes `is_scrubber`.
+- `POST /api/lead` (alias `POST /api/leads`) — Validates lead payload, classifies `age_bracket` and `city_tier`, resolves Priority 1 sponsor lock (`sponsor_id` / `ref` / `referral_phone` against `downlines`), saves lead, and asynchronously forwards to `MAKE_WEBHOOK_URL`.
+- `POST /api/cal-webhook` (alias `POST /api/webhooks/cal`) — Handles Cal.com `BOOKING_CREATED` events, verifies `x-cal-signature-256` when `CAL_WEBHOOK_SECRET` is set, matches lead by phone (last 10 digits) or name, and routes booking:
+  - **Priority 1 (`sponsor_lock`):** Keeps pre-linked active downline.
+  - **Priority 2 (Campaign Fallback):** Runs active `assignment_mode` (`round_robin`, `city_match`, or `post_webinar_hold`).
+
+### Protected Admin Endpoints (`Authorization: Bearer <token>`)
+
+- Auth: `GET /api/admin/auth/status`, `POST /api/admin/auth/setup`, `POST /api/admin/auth/login`
+- Analytics: `GET /api/admin/analytics` (supports `startDate`, `endDate`, `utm_source`, `utm_campaign`, `utm_content`)
+- Leads & Routing: `GET /api/admin/leads`, `PATCH /api/admin/leads/:id/outcome`, `GET|PUT /api/admin/routing-mode`, `GET|PUT /api/admin/downline-slots`
+- Ad Spend & Settings: `GET|POST /api/admin/ad-spend`, `DELETE /api/admin/ad-spend/:id`, `GET|PUT /api/admin/settings`

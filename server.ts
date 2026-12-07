@@ -1,0 +1,1108 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import {
+  type AssignmentMode,
+  classifyAgeBracket,
+  classifyCityTier,
+  closePool,
+  type DownlineRecord,
+  findMatchingSponsorDownline,
+  getAssignmentMode,
+  getSavedFunnelSettings,
+  initDb,
+  isValidSponsorCode,
+  isValidTwelveDigitId,
+  normalizeRefId,
+  parseBrowserEnv,
+  pickCampaignFallbackDownline,
+  query,
+  sanitizeUtm,
+  saveFunnelSettings,
+  setAssignmentMode,
+  withTransaction,
+} from './server/db.ts';
+import {
+  getAdminAuthStatus,
+  issueAdminToken,
+  requireAdminAuth,
+  setupInitialAdminPassword,
+  verifyAdminPassword,
+} from './server/auth.ts';
+import { getCampaignAnalytics } from './server/analytics.ts';
+
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+function safeHttpUrl(raw: string | undefined, fallback: string): string {
+  const candidate = (raw || '').trim();
+  if (!candidate) return fallback;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// Public funnel configuration (non-secret; DB admin settings override env defaults)
+async function getPublicFunnelConfig() {
+  const saved = await getSavedFunnelSettings();
+  const unlockRaw =
+    saved.unlock_at_percent ?? parseInt(process.env.FUNNEL_UNLOCK_AT_PERCENT || '90', 10);
+  const unlockAtPercent = Number.isFinite(unlockRaw)
+    ? Math.max(1, Math.min(100, unlockRaw))
+    : 90;
+
+  return {
+    VIDEO_URL: safeHttpUrl(
+      saved.video_url || process.env.FUNNEL_VIDEO_URL,
+      'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4'
+    ),
+    CAL_COM_URL: safeHttpUrl(
+      saved.cal_com_url || process.env.FUNNEL_CAL_COM_URL,
+      'https://cal.com/bopp-meeting'
+    ),
+    CAL_EMBED_MODE: (saved.cal_embed_mode || 'inline') as 'inline' | 'new_tab',
+    WHATSAPP_NUMBER:
+      (saved.whatsapp_number || process.env.FUNNEL_WHATSAPP_NUMBER || '').replace(/\D/g, '') ||
+      '919876543210',
+    PREFILLED_MESSAGE:
+      (saved.prefilled_message || process.env.FUNNEL_PREFILLED_MESSAGE || '').trim() ||
+      'Hi! I want to register for the free live training webinar.',
+    UNLOCK_AT_PERCENT: unlockAtPercent,
+  };
+}
+
+// Validate outbound webhook URL to prevent SSRF to loopback / private IP ranges
+function isSafeExternalWebhookUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host.endsWith('.internal') ||
+      host.endsWith('.local')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function forwardLeadToMake(payload: Record<string, unknown>): Promise<void> {
+  const webhookUrl = (process.env.MAKE_WEBHOOK_URL || '').trim();
+  if (!webhookUrl || !isSafeExternalWebhookUrl(webhookUrl)) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    console.warn('[Make Webhook] Forward skipped/failed gracefully:', (err as Error).message);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const VALID_TELEMETRY_EVENTS = new Set([
+  'lpv',
+  'form_submit',
+  'video_start',
+  'milestone_10',
+  'milestone_25',
+  'milestone_50',
+  'milestone_75',
+  'milestone_90',
+  'milestone_100',
+  'cta_unlock',
+  'booking_click',
+]);
+
+async function startServer() {
+  await initDb();
+
+  const app = express();
+  app.disable('x-powered-by');
+
+  // Parse JSON while retaining raw body for Cal.com HMAC verification
+  app.use(
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
+
+  // =========================================================================
+  // PUBLIC FUNNEL & TELEMETRY ENDPOINTS
+  // =========================================================================
+
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req, res) => {
+      await query('SELECT 1');
+      res.json({ ok: true, database: 'postgresql' });
+    })
+  );
+
+  app.get(
+    '/api/config',
+    asyncHandler(async (_req, res) => {
+      res.json(await getPublicFunnelConfig());
+    })
+  );
+
+  app.post(
+    '/api/telemetry',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const sessionId =
+        typeof body.session_id === 'string' ? body.session_id.trim().slice(0, 80) : '';
+      const eventType = typeof body.event_type === 'string' ? body.event_type.trim() : '';
+
+      if (!sessionId || !VALID_TELEMETRY_EVENTS.has(eventType)) {
+        res.status(400).json({ error: 'Invalid session_id or event_type.' });
+        return;
+      }
+
+      const utmSource = sanitizeUtm(body.utm_source, 'direct');
+      const utmCampaign = sanitizeUtm(body.utm_campaign, 'unassigned');
+      const utmContent = sanitizeUtm(body.utm_content, 'default');
+      const refId = normalizeRefId(body.sponsor_id ?? body.ref);
+
+      const uaHeader = String(req.headers['user-agent'] || '');
+      const uaHint = typeof body.user_agent === 'string' ? body.user_agent.slice(0, 400) : uaHeader;
+      const { browser_env, browser_group } = parseBrowserEnv(uaHint || uaHeader);
+
+      const now = new Date().toISOString();
+
+      await query(
+        `INSERT INTO funnel_sessions (
+          session_id, utm_source, utm_campaign, utm_content, ref_id,
+          browser_env, browser_group, user_agent, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (session_id) DO NOTHING`,
+        [
+          sessionId,
+          utmSource,
+          utmCampaign,
+          utmContent,
+          refId,
+          browser_env,
+          browser_group,
+          (uaHint || uaHeader).slice(0, 400),
+          now,
+        ]
+      );
+
+      const leadId =
+        typeof body.lead_id === 'number' && Number.isInteger(body.lead_id) ? body.lead_id : null;
+      const videoDuration =
+        typeof body.video_duration_sec === 'number' && Number.isFinite(body.video_duration_sec)
+          ? Math.max(0, body.video_duration_sec)
+          : null;
+      const timeToUnlock =
+        typeof body.time_to_unlock_sec === 'number' && Number.isFinite(body.time_to_unlock_sec)
+          ? Math.max(0, body.time_to_unlock_sec)
+          : null;
+
+      // Anti-scrubbing check: time_to_unlock_sec < 0.8 * threshold_seconds
+      let isScrubber = 0;
+      if (eventType === 'cta_unlock' && videoDuration && videoDuration > 0 && timeToUnlock !== null) {
+        const unlockPct = (await getPublicFunnelConfig()).UNLOCK_AT_PERCENT;
+        const thresholdSeconds = videoDuration * (unlockPct / 100);
+        if (timeToUnlock < 0.8 * thresholdSeconds) {
+          isScrubber = 1;
+        }
+      }
+
+      await query(
+        `INSERT INTO telemetry_events (
+          session_id, lead_id, event_type, video_duration_sec, time_to_unlock_sec, is_scrubber, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (session_id, event_type) DO NOTHING`,
+        [sessionId, leadId, eventType, videoDuration, timeToUnlock, isScrubber, now]
+      );
+
+      res.json({ ok: true, is_scrubber: isScrubber === 1 });
+    })
+  );
+
+  /**
+   * Lead Capture Handler (mounted on both POST /api/lead and POST /api/leads)
+   * Accepts full_name/name, age, gender/sex, city/location, whatsapp_phone/phone,
+   * sponsor_id/ref, and referral_phone.
+   * Pre-links leads.assigned_downline_id immediately if sponsor_id or referral_phone
+   * matches a valid record in `downlines` (sponsor_code, member_id, or whatsapp_phone).
+   */
+  const handleLeadCapture = asyncHandler(async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const sessionId =
+      typeof body.session_id === 'string' && body.session_id.trim().length > 0
+        ? body.session_id.trim().slice(0, 80)
+        : `sess_${crypto.randomBytes(8).toString('hex')}`;
+
+    const fullNameRaw = body.full_name ?? body.name;
+    const genderRaw = body.gender ?? body.sex;
+    const cityRaw = body.city ?? body.location;
+    const whatsappPhoneRaw = body.whatsapp_phone ?? body.phone;
+    const sponsorIdRaw = body.sponsor_id ?? body.ref;
+    const referralPhoneRaw = body.referral_phone;
+
+    const name = typeof fullNameRaw === 'string' ? fullNameRaw.trim().slice(0, 120) : '';
+    const age =
+      typeof body.age === 'number' ? Math.trunc(body.age) : parseInt(String(body.age || ''), 10);
+    const sex = typeof genderRaw === 'string' ? genderRaw.trim() : '';
+    const location = typeof cityRaw === 'string' ? cityRaw.trim().slice(0, 120) : '';
+    const phone = typeof whatsappPhoneRaw === 'string' ? whatsappPhoneRaw.trim().slice(0, 32) : '';
+    const phoneDigits = phone.replace(/\D/g, '');
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Please enter your full name.' });
+      return;
+    }
+    if (!Number.isInteger(age) || age < 18 || age > 99) {
+      res.status(400).json({ error: 'Age must be between 18 and 99.' });
+      return;
+    }
+    if (!['Male', 'Female', 'Other'].includes(sex)) {
+      res.status(400).json({ error: 'Please select a valid gender.' });
+      return;
+    }
+    if (location.length < 2) {
+      res.status(400).json({ error: 'Please enter your city or location.' });
+      return;
+    }
+    if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+      res.status(400).json({ error: 'Please enter a valid WhatsApp phone number.' });
+      return;
+    }
+
+    const normalizedRef = normalizeRefId(sponsorIdRaw);
+    const sponsorId = normalizedRef !== 'DIRECT' ? normalizedRef : null;
+    const referralPhone =
+      typeof referralPhoneRaw === 'string' && referralPhoneRaw.trim().length > 0
+        ? referralPhoneRaw.trim().slice(0, 32)
+        : null;
+
+    const utmSource = sanitizeUtm(body.utm_source, 'direct');
+    const utmCampaign = sanitizeUtm(body.utm_campaign, 'unassigned');
+    const utmContent = sanitizeUtm(body.utm_content, 'default');
+    const ageBracket = classifyAgeBracket(age);
+    const cityTier = classifyCityTier(location);
+    const now = new Date().toISOString();
+
+    // Direct Downline Override: pre-link assigned_downline_id immediately if sponsor_id or referral_phone matches `downlines`
+    const matchedSponsor = await findMatchingSponsorDownline(sponsorId, referralPhone);
+    const assignedDownlineId = matchedSponsor ? matchedSponsor.id : null;
+    const assignmentSource = matchedSponsor ? 'sponsor_lock' : null;
+
+    const uaHeader = String(req.headers['user-agent'] || '');
+    const { browser_env, browser_group } = parseBrowserEnv(uaHeader);
+
+    const leadId = await withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO funnel_sessions (
+          session_id, utm_source, utm_campaign, utm_content, ref_id,
+          browser_env, browser_group, user_agent, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (session_id) DO NOTHING`,
+        [
+          sessionId,
+          utmSource,
+          utmCampaign,
+          utmContent,
+          normalizedRef,
+          browser_env,
+          browser_group,
+          uaHeader.slice(0, 400),
+          now,
+        ]
+      );
+
+      const insertRes = await client.query<{ id: number }>(
+        `INSERT INTO leads (
+          session_id, name, age, age_bracket, sex, location, city_tier, phone,
+          ref_id, sponsor_id, referral_phone, assigned_downline_id, downline_slot,
+          assignment_source, downline_counted,
+          utm_source, utm_campaign, utm_content, booking_status, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, 'lead', $18)
+        RETURNING id`,
+        [
+          sessionId,
+          name,
+          age,
+          ageBracket,
+          sex,
+          location,
+          cityTier,
+          phone,
+          normalizedRef,
+          sponsorId,
+          referralPhone,
+          assignedDownlineId,
+          assignedDownlineId,
+          assignmentSource,
+          utmSource,
+          utmCampaign,
+          utmContent,
+          now,
+        ]
+      );
+
+      const createdId = insertRes.rows[0].id;
+
+      await client.query(
+        `INSERT INTO telemetry_events (session_id, lead_id, event_type, created_at)
+         VALUES ($1, $2, 'form_submit', $3)
+         ON CONFLICT (session_id, event_type) DO NOTHING`,
+        [sessionId, createdId, now]
+      );
+
+      return createdId;
+    });
+
+    // Forward to Make.com asynchronously (non-blocking)
+    void forwardLeadToMake({
+      lead_id: leadId,
+      full_name: name,
+      name,
+      age,
+      age_bracket: ageBracket,
+      gender: sex,
+      sex,
+      city: location,
+      location,
+      city_tier: cityTier,
+      whatsapp_phone: phone,
+      phone,
+      ref: normalizedRef,
+      sponsor_id: sponsorId,
+      referral_phone: referralPhone,
+      assigned_downline_id: assignedDownlineId,
+      assigned_sponsor_code: matchedSponsor?.sponsor_code ?? null,
+      assignment_source: assignmentSource,
+      utm_source: utmSource,
+      utm_campaign: utmCampaign,
+      utm_content: utmContent,
+      submitted_at: now,
+    });
+
+    res.status(201).json({
+      ok: true,
+      lead_id: leadId,
+      ref: normalizedRef,
+      sponsor_id: sponsorId,
+      referral_phone: referralPhone,
+      assigned_downline_id: assignedDownlineId,
+      assigned_sponsor_code: matchedSponsor?.sponsor_code ?? null,
+      assignment_source: assignmentSource,
+      submitted_at: now,
+    });
+  });
+
+  app.post('/api/lead', handleLeadCapture);
+  app.post('/api/leads', handleLeadCapture);
+
+  /**
+   * Cal.com Webhook Receiver (mounted on POST /api/cal-webhook and POST /api/webhooks/cal)
+   * Priority 1 (Sponsor Lock): Keep pre-linked assigned_downline_id if active and increment leads_assigned_count.
+   * Priority 2 (Campaign Traffic Fallback): Execute active assignment_mode (round_robin, city_match, post_webinar_hold).
+   */
+  const handleCalWebhook = asyncHandler(async (req, res) => {
+    const secret = (process.env.CAL_WEBHOOK_SECRET || '').trim();
+    if (secret) {
+      const signature = String(req.headers['x-cal-signature-256'] || '');
+      const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody || Buffer.from('');
+      const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+      const sigBuf = Buffer.from(signature, 'utf8');
+      const expBuf = Buffer.from(expected, 'utf8');
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+        res.status(401).json({ error: 'Invalid Cal.com webhook signature.' });
+        return;
+      }
+    }
+
+    const body = (req.body || {}) as {
+      triggerEvent?: string;
+      payload?: {
+        uid?: string;
+        additionalNotes?: string;
+        responses?: {
+          notes?: { value?: string };
+          name?: { value?: string };
+          phone?: { value?: string };
+        };
+      };
+    };
+
+    const trigger = String(body.triggerEvent || 'BOOKING_CREATED').toUpperCase();
+    const payload = body.payload || {};
+    const notes = String(payload.additionalNotes || payload.responses?.notes?.value || '');
+    const attendeeName = String(payload.responses?.name?.value || '').trim();
+    const uid = String(payload.uid || '').trim();
+
+    // Extract phone from "Phone: 919876543210" inside notes or direct phone field
+    const phoneMatch = notes.match(/Phone:\s*([+\d\s-]{7,20})/i);
+    const extractedPhone = (phoneMatch?.[1] || payload.responses?.phone?.value || '').replace(/\D/g, '');
+
+    interface MatchedLeadRow {
+      id: number;
+      location: string;
+      sponsor_id: string | null;
+      referral_phone: string | null;
+      assigned_downline_id: number | null;
+      assignment_source: string | null;
+      downline_counted: number;
+    }
+
+    let matchedLead: MatchedLeadRow | undefined;
+    if (extractedPhone.length >= 7) {
+      const lastTen = extractedPhone.slice(-10);
+      const phoneRes = await query<MatchedLeadRow>(
+        `SELECT id, location, sponsor_id, referral_phone, assigned_downline_id, assignment_source, downline_counted
+         FROM leads
+         WHERE regexp_replace(phone, '[^0-9]', '', 'g') LIKE $1
+         ORDER BY id DESC LIMIT 1`,
+        [`%${lastTen}`]
+      );
+      matchedLead = phoneRes.rows[0];
+    }
+    if (!matchedLead && attendeeName) {
+      const nameRes = await query<MatchedLeadRow>(
+        `SELECT id, location, sponsor_id, referral_phone, assigned_downline_id, assignment_source, downline_counted
+         FROM leads
+         WHERE lower(name) = lower($1)
+         ORDER BY id DESC LIMIT 1`,
+        [attendeeName]
+      );
+      matchedLead = nameRes.rows[0];
+    }
+
+    if (!matchedLead || trigger !== 'BOOKING_CREATED') {
+      res.json({
+        ok: true,
+        matched_lead_id: matchedLead?.id ?? null,
+        assigned_downline_id: matchedLead?.assigned_downline_id ?? null,
+        routing_priority: null,
+        assignment_source: matchedLead?.assignment_source ?? null,
+      });
+      return;
+    }
+
+    const routingResult = await withTransaction(async (client) => {
+      const now = new Date().toISOString();
+      let finalDownlineId: number | null = matchedLead!.assigned_downline_id;
+      let finalSource: string | null = matchedLead!.assignment_source;
+      let routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback' =
+        'priority_2_campaign_fallback';
+
+      // Priority 1 (Sponsor Lock): Check if pre-linked assigned_downline_id exists AND that downline is active
+      if (finalDownlineId !== null) {
+        const sponsorRes = await client.query<DownlineRecord>(
+          'SELECT * FROM downlines WHERE id = $1 AND active = 1',
+          [finalDownlineId]
+        );
+
+        if (sponsorRes.rows[0]) {
+          routingPriority = 'priority_1_sponsor_lock';
+          finalSource = 'sponsor_lock';
+        } else {
+          // Sponsor is inactive — fall back cleanly to Priority 2
+          finalDownlineId = null;
+        }
+      }
+
+      // Priority 2 (Campaign Traffic Fallback): Only run if no active sponsor lock is present
+      if (finalDownlineId === null) {
+        routingPriority = 'priority_2_campaign_fallback';
+        const fallback = await pickCampaignFallbackDownline(matchedLead!.location, client);
+        finalDownlineId = fallback.downlineId;
+        finalSource = fallback.assignmentSource;
+      }
+
+      // Increment leads_assigned_count once per booked lead when assigned to a downline
+      const shouldIncrementCount = finalDownlineId !== null && matchedLead!.downline_counted === 0;
+      if (shouldIncrementCount) {
+        await client.query(
+          'UPDATE downlines SET leads_assigned_count = leads_assigned_count + 1, updated_at = $1 WHERE id = $2',
+          [now, finalDownlineId]
+        );
+      }
+
+      await client.query(
+        `UPDATE leads
+         SET booking_status = CASE WHEN booking_status = 'lead' THEN 'booked' ELSE booking_status END,
+             cal_booking_uid = COALESCE(NULLIF($1::text, ''), cal_booking_uid),
+             booked_at = COALESCE(booked_at, $2::text),
+             assigned_downline_id = $3,
+             downline_slot = $4,
+             assignment_source = $5,
+             downline_counted = CASE WHEN $6::boolean THEN 1 ELSE downline_counted END
+         WHERE id = $7`,
+        [
+          uid,
+          now,
+          finalDownlineId,
+          finalDownlineId,
+          finalSource,
+          shouldIncrementCount,
+          matchedLead!.id,
+        ]
+      );
+
+      return { finalDownlineId, finalSource, routingPriority };
+    });
+
+    res.json({
+      ok: true,
+      matched_lead_id: matchedLead.id,
+      assigned_downline_id: routingResult.finalDownlineId,
+      routing_priority: routingResult.routingPriority,
+      assignment_source: routingResult.finalSource,
+    });
+  });
+
+  app.post('/api/cal-webhook', handleCalWebhook);
+  app.post('/api/webhooks/cal', handleCalWebhook);
+
+  // =========================================================================
+  // ADMIN AUTH ENDPOINTS
+  // =========================================================================
+
+  app.get(
+    '/api/admin/auth/status',
+    asyncHandler(async (req, res) => {
+      res.json(await getAdminAuthStatus(req));
+    })
+  );
+
+  app.post(
+    '/api/admin/auth/setup',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as { passcode?: string };
+      const result = await setupInitialAdminPassword(String(body.passcode || ''));
+      if (!result.ok) {
+        res.status(409).json({ error: result.error });
+        return;
+      }
+      res.status(201).json({ ok: true, token: result.token });
+    })
+  );
+
+  app.post(
+    '/api/admin/auth/login',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as { passcode?: string };
+      const passcode = String(body.passcode || '');
+      if (!(await verifyAdminPassword(passcode))) {
+        res.status(401).json({ error: 'Invalid admin passcode.' });
+        return;
+      }
+      res.json({ ok: true, token: issueAdminToken() });
+    })
+  );
+
+  // =========================================================================
+  // PROTECTED ADMIN ANALYTICS, AD SPEND, LEADS, ROUTING & DOWNLINE ENDPOINTS
+  // =========================================================================
+
+  app.get(
+    '/api/admin/analytics',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const startDate =
+        typeof req.query.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.startDate)
+          ? req.query.startDate
+          : undefined;
+      const endDate =
+        typeof req.query.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.endDate)
+          ? req.query.endDate
+          : undefined;
+      const utmSource =
+        typeof req.query.utm_source === 'string' && req.query.utm_source.trim()
+          ? req.query.utm_source.trim()
+          : undefined;
+      const utmCampaign =
+        typeof req.query.utm_campaign === 'string' && req.query.utm_campaign.trim()
+          ? req.query.utm_campaign.trim()
+          : undefined;
+      const utmContent =
+        typeof req.query.utm_content === 'string' && req.query.utm_content.trim()
+          ? req.query.utm_content.trim()
+          : undefined;
+
+      const data = await getCampaignAnalytics({
+        startDate,
+        endDate,
+        utmSource,
+        utmCampaign,
+        utmContent,
+      });
+      res.json(data);
+    })
+  );
+
+  // Priority 2 Fallback Routing Mode (round_robin | city_match | post_webinar_hold)
+  app.get(
+    '/api/admin/routing-mode',
+    requireAdminAuth,
+    asyncHandler(async (_req, res) => {
+      res.json({ assignment_mode: await getAssignmentMode() });
+    })
+  );
+
+  app.put(
+    '/api/admin/routing-mode',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as { assignment_mode?: string };
+      const mode = body.assignment_mode;
+      if (mode !== 'round_robin' && mode !== 'city_match' && mode !== 'post_webinar_hold') {
+        res.status(400).json({
+          error: 'assignment_mode must be round_robin, city_match, or post_webinar_hold.',
+        });
+        return;
+      }
+      await setAssignmentMode(mode as AssignmentMode);
+      res.json({ ok: true, assignment_mode: mode });
+    })
+  );
+
+  // Funnel & Cal.com Embed Settings (editable directly in /admin)
+  app.get(
+    '/api/admin/settings',
+    requireAdminAuth,
+    asyncHandler(async (_req, res) => {
+      res.json({ settings: await getPublicFunnelConfig() });
+    })
+  );
+
+  app.put(
+    '/api/admin/settings',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const calUrlRaw = typeof body.CAL_COM_URL === 'string' ? body.CAL_COM_URL.trim() : '';
+      const videoUrlRaw = typeof body.VIDEO_URL === 'string' ? body.VIDEO_URL.trim() : '';
+      const embedModeRaw =
+        typeof body.CAL_EMBED_MODE === 'string' ? body.CAL_EMBED_MODE.trim() : '';
+      const waRaw =
+        typeof body.WHATSAPP_NUMBER === 'string' ? body.WHATSAPP_NUMBER.replace(/\D/g, '') : '';
+      const msgRaw =
+        typeof body.PREFILLED_MESSAGE === 'string'
+          ? body.PREFILLED_MESSAGE.trim().slice(0, 300)
+          : '';
+      const unlockRaw = Number(body.UNLOCK_AT_PERCENT);
+
+      if (calUrlRaw) {
+        try {
+          const parsed = new URL(calUrlRaw);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            res.status(400).json({ error: 'Cal.com URL must start with https:// or http://.' });
+            return;
+          }
+        } catch {
+          res.status(400).json({
+            error: 'Please enter a valid Cal.com event URL (e.g., https://cal.com/your-name/webinar).',
+          });
+          return;
+        }
+      }
+
+      if (videoUrlRaw) {
+        try {
+          const parsed = new URL(videoUrlRaw);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            res.status(400).json({ error: 'Video URL must start with https:// or http://.' });
+            return;
+          }
+        } catch {
+          res.status(400).json({ error: 'Please enter a valid MP4 video URL.' });
+          return;
+        }
+      }
+
+      if (embedModeRaw && embedModeRaw !== 'inline' && embedModeRaw !== 'new_tab') {
+        res.status(400).json({ error: 'CAL_EMBED_MODE must be inline or new_tab.' });
+        return;
+      }
+
+      if (waRaw && (waRaw.length < 7 || waRaw.length > 15)) {
+        res
+          .status(400)
+          .json({ error: 'WhatsApp number must be 7 to 15 digits including country code.' });
+        return;
+      }
+
+      const unlockPercent =
+        Number.isFinite(unlockRaw) && unlockRaw >= 1 && unlockRaw <= 100
+          ? Math.round(unlockRaw)
+          : undefined;
+
+      await saveFunnelSettings({
+        cal_com_url: calUrlRaw || undefined,
+        video_url: videoUrlRaw || undefined,
+        cal_embed_mode:
+          embedModeRaw === 'inline' || embedModeRaw === 'new_tab' ? embedModeRaw : undefined,
+        whatsapp_number: waRaw || undefined,
+        prefilled_message: msgRaw || undefined,
+        unlock_at_percent: unlockPercent,
+      });
+
+      res.json({ ok: true, settings: await getPublicFunnelConfig() });
+    })
+  );
+
+  // Ad Spend Logs (INR)
+  app.get(
+    '/api/admin/ad-spend',
+    requireAdminAuth,
+    asyncHandler(async (_req, res) => {
+      const result = await query(
+        'SELECT * FROM ad_spend_logs ORDER BY spend_date DESC, id DESC LIMIT 250'
+      );
+      res.json({ logs: result.rows });
+    })
+  );
+
+  app.post(
+    '/api/admin/ad-spend',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const spendDate = typeof body.spend_date === 'string' ? body.spend_date.trim() : '';
+      const utmSource = sanitizeUtm(body.utm_source, '');
+      const utmCampaign = sanitizeUtm(body.utm_campaign, '');
+      const utmContent = sanitizeUtm(body.utm_content, 'default');
+      const amountInr = Number(body.amount_inr);
+      const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 240) : '';
+
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(spendDate)) {
+        res.status(400).json({ error: 'Spend date must be YYYY-MM-DD.' });
+        return;
+      }
+      if (!utmSource || !utmCampaign) {
+        res.status(400).json({ error: 'utm_source and utm_campaign are required.' });
+        return;
+      }
+      if (!Number.isFinite(amountInr) || amountInr < 0) {
+        res.status(400).json({ error: 'amount_inr must be a valid non-negative number.' });
+        return;
+      }
+
+      const result = await query<{ id: number }>(
+        `INSERT INTO ad_spend_logs (spend_date, utm_source, utm_campaign, utm_content, amount_inr, notes, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id`,
+        [
+          spendDate,
+          utmSource,
+          utmCampaign,
+          utmContent,
+          Number(amountInr.toFixed(2)),
+          notes,
+          new Date().toISOString(),
+        ]
+      );
+
+      res.status(201).json({ ok: true, id: result.rows[0].id });
+    })
+  );
+
+  app.delete(
+    '/api/admin/ad-spend/:id',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const id = parseInt(req.params.id, 10);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid ad spend log ID.' });
+        return;
+      }
+      await query('DELETE FROM ad_spend_logs WHERE id = $1', [id]);
+      res.json({ ok: true });
+    })
+  );
+
+  // Leads & Outcome Updates
+  app.get(
+    '/api/admin/leads',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const limit = Math.min(200, Math.max(1, parseInt(String(req.query.limit || '100'), 10) || 100));
+      const result = await query(
+        `SELECT l.*,
+                d.sponsor_code AS assigned_sponsor_code,
+                d.member_name AS assigned_member_name,
+                s.browser_env,
+                s.browser_group,
+                te.time_to_unlock_sec,
+                te.is_scrubber
+         FROM leads l
+         LEFT JOIN downlines d ON d.id = COALESCE(l.assigned_downline_id, l.downline_slot)
+         LEFT JOIN funnel_sessions s ON s.session_id = l.session_id
+         LEFT JOIN telemetry_events te ON te.session_id = l.session_id AND te.event_type = 'cta_unlock'
+         ORDER BY l.id DESC
+         LIMIT $1`,
+        [limit]
+      );
+      res.json({ leads: result.rows });
+    })
+  );
+
+  app.patch(
+    '/api/admin/leads/:id/outcome',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const id = parseInt(req.params.id, 10);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid lead ID.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        booking_status?: string;
+        downline_slot?: number | null;
+        assigned_downline_id?: number | null;
+      };
+      const now = new Date().toISOString();
+
+      if (body.booking_status !== undefined) {
+        if (!['lead', 'booked', 'attended', 'closed'].includes(body.booking_status)) {
+          res.status(400).json({ error: 'Status must be lead, booked, attended, or closed.' });
+          return;
+        }
+      }
+
+      const slotRaw =
+        body.assigned_downline_id !== undefined ? body.assigned_downline_id : body.downline_slot;
+      let parsedSlot: number | null | undefined;
+      if (slotRaw !== undefined) {
+        if (slotRaw === null || slotRaw === 0) {
+          parsedSlot = null;
+        } else {
+          const slot = parseInt(String(slotRaw), 10);
+          if (!Number.isInteger(slot) || slot < 1 || slot > 10) {
+            res.status(400).json({ error: 'assigned_downline_id must be between 1 and 10 (or null).' });
+            return;
+          }
+          parsedSlot = slot;
+        }
+      }
+
+      await withTransaction(async (client) => {
+        if (body.booking_status !== undefined) {
+          const status = body.booking_status;
+          await client.query(
+            `UPDATE leads
+             SET booking_status = $1,
+                 booked_at = CASE WHEN $1::text IN ('booked', 'attended', 'closed') THEN COALESCE(booked_at, $2::text) ELSE NULL END,
+                 attended_at = CASE WHEN $1::text IN ('attended', 'closed') THEN COALESCE(attended_at, $2::text) ELSE NULL END,
+                 closed_at = CASE WHEN $1::text = 'closed' THEN COALESCE(closed_at, $2::text) ELSE NULL END
+             WHERE id = $3`,
+            [status, now, id]
+          );
+        }
+
+        if (parsedSlot !== undefined) {
+          if (parsedSlot === null) {
+            await client.query(
+              "UPDATE leads SET assigned_downline_id = NULL, downline_slot = NULL, assignment_source = 'post_webinar_hold' WHERE id = $1",
+              [id]
+            );
+          } else {
+            await client.query(
+              "UPDATE leads SET assigned_downline_id = $1, downline_slot = $2, assignment_source = 'manual' WHERE id = $3",
+              [parsedSlot, parsedSlot, id]
+            );
+          }
+        }
+      });
+
+      res.json({ ok: true });
+    })
+  );
+
+  // Downlines Roster (Slots 1-10 with sponsor_code, 12-digit member_id, whatsapp_phone, city, active)
+  app.get(
+    '/api/admin/downline-slots',
+    requireAdminAuth,
+    asyncHandler(async (_req, res) => {
+      const [slotsRes, assignmentMode] = await Promise.all([
+        query(
+          `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
+           FROM downlines
+           ORDER BY slot_number ASC`
+        ),
+        getAssignmentMode(),
+      ]);
+      res.json({ slots: slotsRes.rows, assignment_mode: assignmentMode });
+    })
+  );
+
+  app.put(
+    '/api/admin/downline-slots',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as {
+        slots?: Array<{
+          slot_number: number;
+          sponsor_code?: string;
+          member_id: string;
+          member_name: string;
+          whatsapp_phone?: string;
+          city?: string;
+          active?: boolean;
+        }>;
+      };
+      if (!Array.isArray(body.slots)) {
+        res.status(400).json({ error: 'slots array is required.' });
+        return;
+      }
+
+      const seenCodes = new Set<string>();
+      for (const s of body.slots) {
+        if (!Number.isInteger(s.slot_number) || s.slot_number < 1 || s.slot_number > 10) {
+          res.status(400).json({ error: 'Each slot_number must be between 1 and 10.' });
+          return;
+        }
+        const code = String(s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`)
+          .trim()
+          .toUpperCase();
+        if (!isValidSponsorCode(code)) {
+          res.status(400).json({
+            error: `Slot ${s.slot_number} sponsor_code must be alphanumeric (e.g. DL01).`,
+          });
+          return;
+        }
+        if (seenCodes.has(code)) {
+          res.status(400).json({ error: `Duplicate sponsor_code "${code}" across downline slots.` });
+          return;
+        }
+        seenCodes.add(code);
+
+        const trimmedId = String(s.member_id || '').trim();
+        if (trimmedId !== '' && !isValidTwelveDigitId(trimmedId)) {
+          res.status(400).json({
+            error: `Slot ${s.slot_number} Member ID must be exactly 12 digits (e.g. 910000847301) or blank.`,
+          });
+          return;
+        }
+      }
+
+      const now = new Date().toISOString();
+
+      await withTransaction(async (client) => {
+        // Avoid transient UNIQUE constraint collision if two slots swap sponsor_codes
+        for (const s of body.slots!) {
+          await client.query('UPDATE downlines SET sponsor_code = $1 WHERE slot_number = $2', [
+            `__TMP_${s.slot_number}_${Date.now()}`,
+            s.slot_number,
+          ]);
+        }
+        for (const s of body.slots!) {
+          const code = String(s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`)
+            .trim()
+            .toUpperCase();
+          await client.query(
+            `UPDATE downlines
+             SET sponsor_code = $1, member_id = $2, member_name = $3, whatsapp_phone = $4, city = $5, active = $6, updated_at = $7
+             WHERE slot_number = $8`,
+            [
+              code,
+              String(s.member_id || '').trim(),
+              String(s.member_name || '').trim().slice(0, 100),
+              String(s.whatsapp_phone || '').trim().slice(0, 32),
+              String(s.city || '').trim().slice(0, 80),
+              s.active === false ? 0 : 1,
+              now,
+              s.slot_number,
+            ]
+          );
+        }
+      });
+
+      res.json({ ok: true });
+    })
+  );
+
+  // =========================================================================
+  // FRONTEND SERVING (Vite dev middleware or production dist)
+  // =========================================================================
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found.');
+      }
+    });
+  }
+
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[Server Error]', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error.' });
+    }
+  });
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Crestline Webinar Funnel server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  const shutdown = async () => {
+    server.close(async () => {
+      await closePool();
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
