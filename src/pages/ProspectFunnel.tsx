@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Cal, { getCalApi } from '@calcom/embed-react';
 import { ArrowRight, Check, Loader2, Volume2 } from 'lucide-react';
+import YouTubePlayer, { type YouTubePlayerHandle } from '../components/YouTubePlayer';
 import {
+  getYouTubeVideoId,
   getOrCreateSessionId,
   type PublicFunnelConfig,
   sendTelemetryEvent,
@@ -75,7 +77,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [videoLoadError, setVideoLoadError] = useState(false);
   const [bookingConfirmed, setBookingConfirmed] = useState(false);
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoPlayerRef = useRef<YouTubePlayerHandle | null>(null);
   const step2Ref = useRef<HTMLElement | null>(null);
   const step3Ref = useRef<HTMLElement | null>(null);
 
@@ -89,6 +91,11 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
 
   const isPlaceholderCalUrl = config.CAL_COM_URL.includes('your-handle/free-webinar');
   const { calLink, namespace: calNamespace } = extractCalEmbedParams(config.CAL_COM_URL);
+  const videoId = getYouTubeVideoId(config.VIDEO_URL);
+
+  useEffect(() => {
+    if (step >= 2 && !videoId) setVideoLoadError(true);
+  }, [step, videoId]);
 
   // Sync prefilled phone if URL query changes
   useEffect(() => {
@@ -166,25 +173,6 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     requestAnimationFrame(() => {
       step3Ref.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
-  };
-
-  const startAutoPlayback = async () => {
-    const videoEl = videoRef.current;
-    if (!videoEl) return;
-    try {
-      videoEl.muted = false;
-      await videoEl.play();
-      setShowUnmuteBtn(false);
-    } catch {
-      // Mobile in-app browsers often require muted autoplay after async fetch
-      try {
-        videoEl.muted = true;
-        await videoEl.play();
-        setShowUnmuteBtn(true);
-      } catch {
-        // User taps native play button
-      }
-    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -269,7 +257,6 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     setStep(2);
     requestAnimationFrame(() => {
       step2Ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      void startAutoPlayback();
     });
   };
 
@@ -289,13 +276,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     }
   };
 
-  const handleVideoTimeUpdate = () => {
-    const videoEl = videoRef.current;
-    if (!videoEl || !videoEl.duration || !Number.isFinite(videoEl.duration) || videoEl.duration <= 0) {
-      return;
-    }
+  const handleVideoTimeUpdate = (currentTime: number, duration: number) => {
+    if (!Number.isFinite(duration) || duration <= 0) return;
 
-    const currentPct = Math.min(100, (videoEl.currentTime / videoEl.duration) * 100);
+    const currentPct = Math.min(100, (currentTime / duration) * 100);
     setMaxWatchedPct((prev) => Math.max(prev, currentPct));
 
     // Fire deduplicated watch retention milestones (10, 25, 50, 75, 90, 100%)
@@ -310,18 +294,17 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           utm_content: urlContext.utm_content,
           ref: urlContext.ref,
           lead_id: submittedLead?.leadId,
-          video_duration_sec: Number(videoEl.duration.toFixed(2)),
+          video_duration_sec: Number(duration.toFixed(2)),
         });
       }
     }
 
     if (currentPct >= config.UNLOCK_AT_PERCENT && !unlockedRef.current) {
-      unlockStep3(videoEl.duration);
+      unlockStep3(duration);
     }
   };
 
-  const handleVideoEnded = () => {
-    const videoEl = videoRef.current;
+  const handleVideoEnded = (duration: number) => {
     setMaxWatchedPct(100);
     if (!sentMilestonesRef.current.has('milestone_100')) {
       sentMilestonesRef.current.add('milestone_100');
@@ -333,16 +316,14 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         utm_content: urlContext.utm_content,
         ref: urlContext.ref,
         lead_id: submittedLead?.leadId,
-        video_duration_sec: videoEl?.duration ? Number(videoEl.duration.toFixed(2)) : undefined,
+        video_duration_sec: duration > 0 ? Number(duration.toFixed(2)) : undefined,
       });
     }
-    unlockStep3(videoEl?.duration);
+    unlockStep3(duration);
   };
 
   const handleUnmute = () => {
-    if (!videoRef.current) return;
-    videoRef.current.muted = false;
-    videoRef.current.volume = 1;
+    videoPlayerRef.current?.unmute();
     setShowUnmuteBtn(false);
   };
 
@@ -645,25 +626,22 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
               </div>
 
               <div className="relative rounded-xl overflow-hidden bg-slate-950 aspect-video">
-                <video
-                  ref={videoRef}
-                  src={config.VIDEO_URL}
-                  className="w-full h-full object-contain bg-black"
-                  playsInline
-                  controls
-                  preload="metadata"
+                {videoId ? (
+                  <YouTubePlayer
+                    ref={videoPlayerRef}
+                    videoId={videoId}
+                    title="Watch the Short Orientation Video"
                   onPlay={handleVideoPlay}
-                  onTimeUpdate={handleVideoTimeUpdate}
+                    onProgress={handleVideoTimeUpdate}
                   onEnded={handleVideoEnded}
-                  onVolumeChange={() => {
-                    if (videoRef.current && !videoRef.current.muted) {
-                      setShowUnmuteBtn(false);
-                    }
-                  }}
+                    onMutedChange={setShowUnmuteBtn}
                   onError={() => setVideoLoadError(true)}
-                >
-                  Your browser does not support HTML5 video playback.
-                </video>
+                  />
+                ) : (
+                  <div className="flex h-full items-center justify-center bg-black px-4 text-center text-sm text-white">
+                    The configured video URL is not a valid YouTube link.
+                  </div>
+                )}
 
                 {showUnmuteBtn && (
                   <button

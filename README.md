@@ -8,7 +8,7 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 
 1. **Prospect Funnel (`/`)** — A 3-step conversion flow ([`src/pages/ProspectFunnel.tsx`](src/pages/ProspectFunnel.tsx)):
    - **Step 1 (Lead Capture):** Collects Name, Age (18–99), Gender (`Male` / `Female` / `Other`), City/Location, and WhatsApp phone number (auto-prefilled from `?phone=`). Captures UTM parameters (`utm_source`, `utm_campaign`, `utm_content`) and referral attribution (`?sponsor=`, `?ref=`, `?referral_phone=`).
-   - **Step 2 (Video Gate):** Plays the orientation video (`VIDEO_URL`) with mobile-friendly muted autoplay fallback, tracking `video_start` and watch milestones (`10%`, `25%`, `50%`, `75%`, `90%`, `100%`) plus anti-scrubbing time-to-unlock telemetry.
+   - **Step 2 (Video Gate):** Embeds the orientation video from a YouTube URL (`VIDEO_URL`) with muted autoplay and an unmute control, tracking `video_start` and watch milestones (`10%`, `25%`, `50%`, `75%`, `90%`, `100%`) plus anti-scrubbing time-to-unlock telemetry.
    - **Step 3 (Seat Reservation):** Unlocks at `UNLOCK_AT_PERCENT` (default `90%`) and renders a prefilled Cal.com booking widget (`inline` via `@calcom/embed-react` or `new_tab`).
 2. **Partner Link Generator (`/?mode=partner`)** — Allows downline partners to generate a tracked `https://wa.me/...` link tagged with `[Ref:<12-digit-ID>]` ([`src/pages/PartnerGenerator.tsx`](src/pages/PartnerGenerator.tsx)).
 3. **Admin Analytics & Operations Console (`/admin`)** — Passcode-protected dashboard ([`src/pages/AdminDashboard.tsx`](src/pages/AdminDashboard.tsx)) with 6 tabs:
@@ -81,7 +81,7 @@ cp .env.example .env
 | `SESSION_SECRET` | HMAC secret for admin Bearer tokens | Ephemeral random key if unset (tokens reset on restart) |
 | `MAKE_WEBHOOK_URL` | Optional Make.com webhook for async lead forwarding | Validated against loopback/private IPs |
 | `CAL_WEBHOOK_SECRET` | Optional Cal.com `x-cal-signature-256` HMAC secret | Unsigned webhooks accepted if unset |
-| `FUNNEL_VIDEO_URL` | Default Step 2 training MP4 URL | Overridden by `/admin` Settings |
+| `FUNNEL_VIDEO_URL` | Default Step 2 YouTube video URL | Overridden by `/admin` Settings |
 | `FUNNEL_CAL_COM_URL` | Default Step 3 Cal.com event URL | Overridden by `/admin` Settings |
 | `FUNNEL_WHATSAPP_NUMBER` | Default WhatsApp Business digits (no `+`) | Overridden by `/admin` Settings |
 | `FUNNEL_PREFILLED_MESSAGE` | Default template for Partner Links | Overridden by `/admin` Settings |

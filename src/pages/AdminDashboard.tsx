@@ -2233,7 +2233,7 @@ export default function AdminDashboard({
                         htmlFor="setting-video-url"
                         className="block text-xs font-medium text-slate-700"
                       >
-                        Training Video MP4 URL (Step 2)
+                        YouTube Video URL (Step 2)
                       </label>
                       <input
                         id="setting-video-url"
@@ -2241,7 +2241,7 @@ export default function AdminDashboard({
                         required
                         value={videoUrl}
                         onChange={(e) => setVideoUrl(e.target.value)}
-                        placeholder="https://cdn.yourdomain.com/training-video.mp4"
+                        placeholder="https://youtu.be/0GB0EbShhc8"
                         className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-700/20 focus:border-emerald-700"
                       />
                     </div>

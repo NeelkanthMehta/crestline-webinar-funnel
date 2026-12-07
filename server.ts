@@ -67,7 +67,7 @@ async function getPublicFunnelConfig() {
   return {
     VIDEO_URL: safeHttpUrl(
       saved.video_url || process.env.FUNNEL_VIDEO_URL,
-      'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4'
+      'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz'
     ),
     CAL_COM_URL: safeHttpUrl(
       saved.cal_com_url || process.env.FUNNEL_CAL_COM_URL,

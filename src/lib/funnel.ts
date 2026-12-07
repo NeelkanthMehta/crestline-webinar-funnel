@@ -8,13 +8,37 @@ export interface PublicFunnelConfig {
 }
 
 export const DEFAULT_FUNNEL_CONFIG: PublicFunnelConfig = {
-  VIDEO_URL: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
+  VIDEO_URL: 'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz',
   CAL_COM_URL: 'https://cal.com/bopp-meeting',
   CAL_EMBED_MODE: 'inline',
   WHATSAPP_NUMBER: '919876543210',
   PREFILLED_MESSAGE: 'Hi! I want to register for the free live training webinar.',
   UNLOCK_AT_PERCENT: 90,
 };
+
+export function getYouTubeVideoId(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl);
+    const hostname = url.hostname.toLowerCase().replace(/^www\./, '');
+    let videoId: string | null = null;
+
+    if (hostname === 'youtu.be') {
+      videoId = url.pathname.split('/').filter(Boolean)[0] || null;
+    } else if (
+      ['youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com'].includes(hostname)
+    ) {
+      if (url.pathname === '/watch') {
+        videoId = url.searchParams.get('v');
+      } else {
+        videoId = url.pathname.match(/^\/(?:embed|shorts|live)\/([^/]+)/)?.[1] || null;
+      }
+    }
+
+    return videoId && /^[\w-]{11}$/.test(videoId) ? videoId : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface UrlContext {
   phone: string;
