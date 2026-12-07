@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: crestline-webinar-funnel
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_PASSCODE
+        sync: false
+      - key: FUNNEL_UNLOCK_AT_PERCENT
+        value: "75"

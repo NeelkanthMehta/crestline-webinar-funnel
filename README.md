@@ -9,7 +9,7 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 1. **Prospect Funnel (`/`)** — A 3-step conversion flow ([`src/pages/ProspectFunnel.tsx`](src/pages/ProspectFunnel.tsx)):
    - **Step 1 (Lead Capture):** Collects Name, Age (18–99), Gender (`Male` / `Female` / `Other`), City/Location, and WhatsApp phone number (auto-prefilled from `?phone=`). Captures UTM parameters (`utm_source`, `utm_campaign`, `utm_content`) and referral attribution (`?sponsor=`, `?ref=`, `?referral_phone=`).
    - **Step 2 (Video Gate):** Embeds the orientation video from a YouTube URL (`VIDEO_URL`) with muted autoplay and an unmute control, tracking `video_start` and watch milestones (`10%`, `25%`, `50%`, `75%`, `90%`, `100%`) plus anti-scrubbing time-to-unlock telemetry.
-   - **Step 3 (Seat Reservation):** Unlocks at `UNLOCK_AT_PERCENT` (default `90%`) and renders a prefilled Cal.com booking widget (`inline` via `@calcom/embed-react` or `new_tab`).
+   - **Step 3 (Seat Reservation):** Unlocks at `UNLOCK_AT_PERCENT` (default `75%`) and renders a prefilled Cal.com booking widget (`inline` via `@calcom/embed-react` or `new_tab`).
 2. **Partner Link Generator (`/?mode=partner`)** — Allows downline partners to generate a tracked `https://wa.me/...` link tagged with `[Ref:<12-digit-ID>]` ([`src/pages/PartnerGenerator.tsx`](src/pages/PartnerGenerator.tsx)).
 3. **Admin Analytics & Operations Console (`/admin`)** — Passcode-protected dashboard ([`src/pages/AdminDashboard.tsx`](src/pages/AdminDashboard.tsx)) with 6 tabs:
    - **Overview & Acquisition:** INR spend efficiency (`CPL`, `CPU`, `CPBW`, `CPA`), micro-funnel conversion benchmarks, and campaign breakdown matrix.
@@ -85,7 +85,7 @@ cp .env.example .env
 | `FUNNEL_CAL_COM_URL` | Default Step 3 Cal.com event URL | Overridden by `/admin` Settings |
 | `FUNNEL_WHATSAPP_NUMBER` | Default WhatsApp Business digits (no `+`) | Overridden by `/admin` Settings |
 | `FUNNEL_PREFILLED_MESSAGE` | Default template for Partner Links | Overridden by `/admin` Settings |
-| `FUNNEL_UNLOCK_AT_PERCENT` | Watch percentage (`1`–`100`) to unlock Step 3 | `90` (overridden by `/admin` Settings) |
+| `FUNNEL_UNLOCK_AT_PERCENT` | Watch percentage (`1`–`100`) to unlock Step 3 | `75` (overridden by `/admin` Settings) |
 | `GEMINI_API_KEY` | Reserved for Gemini API integrations | Not currently wired into runtime routes |
 | `APP_URL` | Public deployment URL | Optional metadata |
 | `DISABLE_HMR` | Set `true` to disable Vite HMR & file watching | Used in automated environments |
@@ -107,6 +107,12 @@ npm run lint     # tsc --noEmit
 npm run build    # vite build -> dist/
 NODE_ENV=production npm start
 ```
+
+### 5. Deploy on Render
+
+The root `render.yaml` defines a free Node web service that builds the frontend and runs the Express server, so the site and `/api/*` routes share one origin. In Render, create a **Blueprint** from this repository and provide `DATABASE_URL` (your Neon connection string) and `ADMIN_PASSCODE` when prompted. Render generates `SESSION_SECRET` and sets `FUNNEL_UNLOCK_AT_PERCENT` to `75`.
+
+After the first deploy, verify `https://<your-service>.onrender.com/api/health` returns JSON. The free web service spins down after inactivity, so its first request after a quiet period can take about a minute. A threshold saved in `/admin` overrides the environment default; set **Funnel & Cal.com** to `75` if the deployed config still reports `90`.
 
 ## API & Webhook Reference
 
