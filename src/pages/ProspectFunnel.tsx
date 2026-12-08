@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import Cal, { getCalApi } from '@calcom/embed-react';
 import { ArrowRight, Check, ExternalLink, Loader2, Volume2 } from 'lucide-react';
 import CalIdBooking from '../components/CalIdBooking';
 import YouTubePlayer, { type YouTubePlayerHandle } from '../components/YouTubePlayer';
@@ -11,24 +10,6 @@ import {
   sendTelemetryEvent,
   type UrlContext,
 } from '../lib/funnel';
-
-function extractCalEmbedParams(calUrl: string): { calLink: string; namespace: string } {
-  const fallback = { calLink: 'bopp-meeting', namespace: 'bopp-meeting' };
-  try {
-    const parsed = new URL(calUrl);
-    const cleanedPath = parsed.pathname.replace(/^\/+|\/+$/g, '');
-    if (!cleanedPath) return fallback;
-    const namespace = cleanedPath.replace(/[^a-zA-Z0-9_-]/g, '-') || 'bopp-meeting';
-    return { calLink: cleanedPath, namespace };
-  } catch {
-    const cleaned = calUrl.replace(/^\/+|\/+$/g, '');
-    if (!cleaned) return fallback;
-    return {
-      calLink: cleaned,
-      namespace: cleaned.replace(/[^a-zA-Z0-9_-]/g, '-') || 'bopp-meeting',
-    };
-  }
-}
 
 interface ProspectFunnelProps {
   config: PublicFunnelConfig;
@@ -77,7 +58,6 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [maxWatchedPct, setMaxWatchedPct] = useState(0);
   const [showUnmuteBtn, setShowUnmuteBtn] = useState(false);
   const [videoLoadError, setVideoLoadError] = useState(false);
-  const [bookingConfirmed, setBookingConfirmed] = useState(false);
 
   const videoPlayerRef = useRef<YouTubePlayerHandle | null>(null);
   const step2Ref = useRef<HTMLElement | null>(null);
@@ -91,8 +71,6 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const unlockedRef = useRef(false);
   const bookingClickSentRef = useRef(false);
 
-  const isPlaceholderCalUrl = config.CAL_COM_URL.includes('your-handle/free-webinar');
-  const { calLink, namespace: calNamespace } = extractCalEmbedParams(config.CAL_COM_URL);
   const { calLink: calIdLink, publicUrl: calIdPublicUrl } = extractCalIdParams(config.CAL_ID_URL);
   const videoId = getYouTubeVideoId(config.VIDEO_URL);
 
@@ -120,34 +98,6 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       ref: urlContext.ref,
     });
   }, [urlContext]);
-
-  // Initialize official @calcom/embed-react API when Step 3 unlocks in inline mode
-  useEffect(() => {
-    if (step !== 3 || config.CAL_EMBED_MODE !== 'inline' || isPlaceholderCalUrl) return;
-    let cancelled = false;
-
-    (async () => {
-      try {
-        const cal = await getCalApi({ namespace: calNamespace });
-        if (cancelled) return;
-        cal('ui', { hideEventTypeDetails: false, layout: 'month_view' });
-        cal('on', {
-          action: 'bookingSuccessful',
-          callback: () => {
-            if (!cancelled) {
-              setBookingConfirmed(true);
-            }
-          },
-        });
-      } catch {
-        // Fallback new-tab link remains available if embed script is blocked
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [step, config.CAL_EMBED_MODE, isPlaceholderCalUrl, calNamespace]);
 
   const unlockStep3 = (durationSec?: number) => {
     if (unlockedRef.current) return;
@@ -335,13 +285,6 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     return `Ref: ${submittedLead.ref} | Phone: ${submittedLead.phone} | ASL: ${submittedLead.age}/${submittedLead.sex}/${submittedLead.location}`;
   };
 
-  const buildCalUrl = () => {
-    if (!submittedLead) return config.CAL_COM_URL;
-    const notes = buildCalNotes();
-    const sep = config.CAL_COM_URL.includes('?') ? '&' : '?';
-    return `${config.CAL_COM_URL}${sep}name=${encodeURIComponent(submittedLead.name)}&notes=${encodeURIComponent(notes)}`;
-  };
-
   const buildCalIdUrl = () => {
     if (!submittedLead) return calIdPublicUrl;
     const notes = buildCalNotes();
@@ -413,7 +356,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
             </ol>
 
             <div className="pt-4 border-t border-slate-200/80 text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>Group webinar via Cal.com · 1-on-1 via Cal ID</span>
+              <span>Personal 1-on-1 meeting via Cal ID</span>
               <span aria-hidden="true" className="text-slate-300">·</span>
               <span>Zero registration fee</span>
             </div>
@@ -714,10 +657,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   <span>Training completed · Booking calendars unlocked</span>
                 </p>
                 <h2 id="step-3-heading" className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight text-balance">
-                  Reserve Your Webinar Seat or 1-on-1 Call
+                  Schedule Your 1-on-1 Call
                 </h2>
                 <p className="text-sm text-slate-600 leading-relaxed">
-                  Book your preferred live group webinar slot on Cal.com, or schedule a personal one-to-one meeting on Cal ID. Your registration details are attached automatically.
+                  Schedule a personal one-to-one meeting on Cal ID. Your registration details are attached automatically.
                 </p>
               </div>
 
@@ -742,112 +685,12 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 </div>
               </dl>
 
-              {bookingConfirmed && (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3.5 text-sm text-emerald-900 flex items-start gap-2.5">
-                  <Check className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="font-semibold">Your free webinar seat is confirmed.</p>
-                    <p className="text-xs text-emerald-800 mt-0.5">
-                      Check your calendar invite and WhatsApp for the live joining link.
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-2">
-                <a
-                  href="#cal-com-scheduler"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 text-xs font-medium text-emerald-800 hover:bg-emerald-100/70 transition-colors"
-                >
-                  1. Group Webinar (Cal.com)
-                </a>
-                <a
-                  href="#cal-id-scheduler"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50/70 text-xs font-medium text-[#1463E8] hover:bg-blue-100/70 transition-colors"
-                >
-                  2. Personal 1-on-1 Meeting (Cal ID)
-                </a>
-              </div>
-
-              {/* OPTION 1: GROUP WEBINAR (CAL.COM) */}
-              <div id="cal-com-scheduler" className="space-y-3 pt-1">
+              {/* PERSONAL ONE-TO-ONE MEETING (CAL ID) */}
+              <div id="cal-id-scheduler" className="space-y-3 pt-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm sm:text-base font-semibold text-slate-900">
-                      Option 1 · Group Webinar Session (Cal.com)
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Reserve your seat for the scheduled 45-minute live group briefing.
-                    </p>
-                  </div>
-                  {config.CAL_EMBED_MODE === 'inline' && !isPlaceholderCalUrl && (
-                    <a
-                      href={buildCalUrl()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={handleBookingClick}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap"
-                    >
-                      <span>Open in new tab</span>
-                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    </a>
-                  )}
-                </div>
-
-                {config.CAL_EMBED_MODE === 'inline' ? (
-                  <div className="space-y-4">
-                    {isPlaceholderCalUrl ? (
-                      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 sm:p-5 space-y-2.5 text-sm text-amber-950">
-                        <p className="font-semibold">Connect your live Cal.com event link</p>
-                        <p className="text-xs text-amber-900 leading-relaxed">
-                          The inline scheduler is currently pointing to the placeholder URL (<span className="font-mono">{config.CAL_COM_URL}</span>). Paste your real Cal.com event URL in <span className="font-medium">/admin → Funnel &amp; Schedulers</span> (or set <span className="font-mono">FUNNEL_CAL_COM_URL</span>) and your live calendar will render right here with every attendee’s details prefilled.
-                        </p>
-                      </div>
-                    ) : (
-                      <div
-                        onPointerDown={handleBookingClick}
-                        className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-visible"
-                      >
-                        <Cal
-                          key={calLink}
-                          namespace={calNamespace}
-                          calLink={calLink}
-                          style={{ width: '100%', minHeight: '640px', overflow: 'visible' }}
-                          config={{
-                            layout: 'month_view',
-                            useSlotsViewOnSmallScreen: 'true',
-                            name: submittedLead.name,
-                            notes: buildCalNotes(),
-                          }}
-                        />
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <a
-                      href={buildCalUrl()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={handleBookingClick}
-                      className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-emerald-700 whitespace-nowrap"
-                    >
-                      <span>Reserve Your Free Webinar Seat</span>
-                      <ArrowRight className="w-4 h-4 shrink-0" />
-                    </a>
-                    <p className="text-xs text-center text-slate-500">
-                      Opens the live Cal.com scheduling page in a new tab with your details prefilled.
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              {/* OPTION 2: PERSONAL ONE-TO-ONE MEETING (CAL ID) */}
-              <div id="cal-id-scheduler" className="space-y-3 pt-6 border-t border-slate-200/80">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm sm:text-base font-semibold text-slate-900">
-                      Option 2 · Personal One-to-One Meeting (Cal ID)
+                      Personal One-to-One Meeting (Cal ID)
                     </h3>
                     <p className="text-xs text-slate-500">
                       Prefer a personal 1-on-1 conversation? Pick a direct slot with Rajiv Mehta.
