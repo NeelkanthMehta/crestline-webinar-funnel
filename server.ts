@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import type { PoolClient } from 'pg';
 import {
   type AssignmentMode,
   classifyAgeBracket,
@@ -81,6 +82,22 @@ async function getPublicFunnelConfig() {
       saved.webinar_gg_url || process.env.FUNNEL_WEBINAR_GG_URL,
       'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto'
     ),
+    WEBINAR_GG_SLOT_1_ID: (
+      saved.webinar_gg_slot_1_id ||
+      process.env.WEBINAR_GG_SLOT_1_ID ||
+      ''
+    ).trim(),
+    WEBINAR_GG_SLOT_1_LABEL:
+      (saved.webinar_gg_slot_1_label || process.env.WEBINAR_GG_SLOT_1_LABEL || '').trim() ||
+      'Today at 7:00 PM IST',
+    WEBINAR_GG_SLOT_2_ID: (
+      saved.webinar_gg_slot_2_id ||
+      process.env.WEBINAR_GG_SLOT_2_ID ||
+      ''
+    ).trim(),
+    WEBINAR_GG_SLOT_2_LABEL:
+      (saved.webinar_gg_slot_2_label || process.env.WEBINAR_GG_SLOT_2_LABEL || '').trim() ||
+      'Tomorrow at 11:00 AM IST',
     CAL_EMBED_MODE: (saved.cal_embed_mode || 'inline') as 'inline' | 'new_tab',
     WHATSAPP_NUMBER:
       (saved.whatsapp_number || process.env.FUNNEL_WHATSAPP_NUMBER || '').replace(/\D/g, '') ||
@@ -136,6 +153,130 @@ async function forwardLeadToMake(payload: Record<string, unknown>): Promise<void
   } finally {
     clearTimeout(timer);
   }
+}
+
+function normalizeWebinarGgSlotId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let pathPart = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      if (host !== 'webinar.gg' && host !== 'www.webinar.gg') return null;
+      pathPart = parsed.pathname;
+    } catch {
+      return null;
+    }
+  }
+  pathPart = pathPart.replace(/\/+$/, '');
+  if (!pathPart.startsWith('/')) pathPart = `/${pathPart}`;
+  if (
+    pathPart === '/' ||
+    pathPart.includes('..') ||
+    !/^\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/.test(pathPart)
+  ) {
+    return null;
+  }
+  return pathPart;
+}
+
+interface MatchedLeadBookingRow {
+  id: number;
+  session_id: string;
+  name: string;
+  phone: string;
+  location: string;
+  sponsor_id: string | null;
+  referral_phone: string | null;
+  assigned_downline_id: number | null;
+  assignment_source: string | null;
+  downline_counted: number;
+  utm_source: string;
+  utm_campaign: string;
+  utm_content: string;
+  ref_id: string;
+}
+
+async function resolveLeadBookingRouting(
+  client: PoolClient,
+  matchedLead: MatchedLeadBookingRow,
+  now: string
+): Promise<{
+  finalDownlineId: number | null;
+  finalSource: string | null;
+  routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback';
+  shouldIncrementCount: boolean;
+}> {
+  let finalDownlineId: number | null = matchedLead.assigned_downline_id;
+  let finalSource: string | null = matchedLead.assignment_source;
+  let routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback' =
+    'priority_2_campaign_fallback';
+
+  // Priority 1 (Sponsor Lock): Check if pre-linked assigned_downline_id exists AND that downline is active
+  if (finalDownlineId !== null) {
+    const sponsorRes = await client.query<DownlineRecord>(
+      'SELECT * FROM downlines WHERE id = $1 AND active = 1',
+      [finalDownlineId]
+    );
+
+    if (sponsorRes.rows[0]) {
+      routingPriority = 'priority_1_sponsor_lock';
+      finalSource = 'sponsor_lock';
+    } else {
+      // Sponsor is inactive — fall back cleanly to Priority 2
+      finalDownlineId = null;
+    }
+  }
+
+  // Priority 2 (Campaign Traffic Fallback): Only run if no active sponsor lock is present
+  if (finalDownlineId === null) {
+    routingPriority = 'priority_2_campaign_fallback';
+    const fallback = await pickCampaignFallbackDownline(matchedLead.location, client);
+    finalDownlineId = fallback.downlineId;
+    finalSource = fallback.assignmentSource;
+  }
+
+  // Increment leads_assigned_count once per booked lead when assigned to a downline
+  const shouldIncrementCount = finalDownlineId !== null && matchedLead.downline_counted === 0;
+  if (shouldIncrementCount) {
+    await client.query(
+      'UPDATE downlines SET leads_assigned_count = leads_assigned_count + 1, updated_at = $1 WHERE id = $2',
+      [now, finalDownlineId]
+    );
+  }
+
+  return { finalDownlineId, finalSource, routingPriority, shouldIncrementCount };
+}
+
+function extractWebinarGgJoinUrl(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  const nestedData =
+    obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : null;
+  const nestedAttendee =
+    obj.attendee && typeof obj.attendee === 'object'
+      ? (obj.attendee as Record<string, unknown>)
+      : null;
+
+  const candidates = [
+    obj.joinUrl,
+    obj.join_url,
+    obj.url,
+    obj.link,
+    nestedData?.joinUrl,
+    nestedData?.join_url,
+    nestedData?.url,
+    nestedData?.link,
+    nestedAttendee?.joinUrl,
+    nestedAttendee?.join_url,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && /^https?:\/\//i.test(candidate.trim())) {
+      return candidate.trim();
+    }
+  }
+  return null;
 }
 
 const VALID_TELEMETRY_EVENTS = new Set([
@@ -491,11 +632,13 @@ async function startServer() {
       downline_counted: number;
     }
 
-    let matchedLead: MatchedLeadRow | undefined;
+    let matchedLead: MatchedLeadBookingRow | undefined;
     if (extractedPhone.length >= 7) {
       const lastTen = extractedPhone.slice(-10);
-      const phoneRes = await query<MatchedLeadRow>(
-        `SELECT id, location, sponsor_id, referral_phone, assigned_downline_id, assignment_source, downline_counted
+      const phoneRes = await query<MatchedLeadBookingRow>(
+        `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+                assigned_downline_id, assignment_source, downline_counted,
+                utm_source, utm_campaign, utm_content, ref_id
          FROM leads
          WHERE regexp_replace(phone, '[^0-9]', '', 'g') LIKE $1
          ORDER BY id DESC LIMIT 1`,
@@ -504,8 +647,10 @@ async function startServer() {
       matchedLead = phoneRes.rows[0];
     }
     if (!matchedLead && attendeeName) {
-      const nameRes = await query<MatchedLeadRow>(
-        `SELECT id, location, sponsor_id, referral_phone, assigned_downline_id, assignment_source, downline_counted
+      const nameRes = await query<MatchedLeadBookingRow>(
+        `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+                assigned_downline_id, assignment_source, downline_counted,
+                utm_source, utm_campaign, utm_content, ref_id
          FROM leads
          WHERE lower(name) = lower($1)
          ORDER BY id DESC LIMIT 1`,
@@ -527,43 +672,7 @@ async function startServer() {
 
     const routingResult = await withTransaction(async (client) => {
       const now = new Date().toISOString();
-      let finalDownlineId: number | null = matchedLead!.assigned_downline_id;
-      let finalSource: string | null = matchedLead!.assignment_source;
-      let routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback' =
-        'priority_2_campaign_fallback';
-
-      // Priority 1 (Sponsor Lock): Check if pre-linked assigned_downline_id exists AND that downline is active
-      if (finalDownlineId !== null) {
-        const sponsorRes = await client.query<DownlineRecord>(
-          'SELECT * FROM downlines WHERE id = $1 AND active = 1',
-          [finalDownlineId]
-        );
-
-        if (sponsorRes.rows[0]) {
-          routingPriority = 'priority_1_sponsor_lock';
-          finalSource = 'sponsor_lock';
-        } else {
-          // Sponsor is inactive — fall back cleanly to Priority 2
-          finalDownlineId = null;
-        }
-      }
-
-      // Priority 2 (Campaign Traffic Fallback): Only run if no active sponsor lock is present
-      if (finalDownlineId === null) {
-        routingPriority = 'priority_2_campaign_fallback';
-        const fallback = await pickCampaignFallbackDownline(matchedLead!.location, client);
-        finalDownlineId = fallback.downlineId;
-        finalSource = fallback.assignmentSource;
-      }
-
-      // Increment leads_assigned_count once per booked lead when assigned to a downline
-      const shouldIncrementCount = finalDownlineId !== null && matchedLead!.downline_counted === 0;
-      if (shouldIncrementCount) {
-        await client.query(
-          'UPDATE downlines SET leads_assigned_count = leads_assigned_count + 1, updated_at = $1 WHERE id = $2',
-          [now, finalDownlineId]
-        );
-      }
+      const routing = await resolveLeadBookingRouting(client, matchedLead!, now);
 
       await client.query(
         `UPDATE leads
@@ -578,15 +687,15 @@ async function startServer() {
         [
           uid,
           now,
-          finalDownlineId,
-          finalDownlineId,
-          finalSource,
-          shouldIncrementCount,
+          routing.finalDownlineId,
+          routing.finalDownlineId,
+          routing.finalSource,
+          routing.shouldIncrementCount,
           matchedLead!.id,
         ]
       );
 
-      return { finalDownlineId, finalSource, routingPriority };
+      return routing;
     });
 
     res.json({
@@ -600,6 +709,233 @@ async function startServer() {
 
   app.post('/api/cal-webhook', handleCalWebhook);
   app.post('/api/webhooks/cal', handleCalWebhook);
+
+  /**
+   * One-Click Webinar.gg Two-Slot Registration (POST /api/webinar-register)
+   * Registers the prospect into the selected Webinar.gg slot via Webinar.gg invite API,
+   * updates lead tracking (preserving Priority 1 sponsor lock), and logs `booking_click`.
+   */
+  app.post(
+    '/api/webinar-register',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const slot = typeof body.slot === 'string' ? body.slot.trim() : '';
+      if (slot !== 'slot_1' && slot !== 'slot_2') {
+        res.status(400).json({ error: 'slot must be slot_1 or slot_2.' });
+        return;
+      }
+
+      const rawLeadId =
+        typeof body.leadId === 'number'
+          ? body.leadId
+          : typeof body.leadId === 'string'
+            ? parseInt(body.leadId, 10)
+            : NaN;
+      const leadIdInput = Number.isInteger(rawLeadId) && rawLeadId > 0 ? rawLeadId : null;
+      const sessionIdInput =
+        typeof body.sessionId === 'string' ? body.sessionId.trim().slice(0, 80) : '';
+      const rawName = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+      const rawPhone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 32) : '';
+      const rawEmail = typeof body.email === 'string' ? body.email.trim().slice(0, 180) : '';
+
+      if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+
+      const config = await getPublicFunnelConfig();
+      const rawWebinarId =
+        slot === 'slot_1' ? config.WEBINAR_GG_SLOT_1_ID : config.WEBINAR_GG_SLOT_2_ID;
+      const slotLabel =
+        slot === 'slot_1' ? config.WEBINAR_GG_SLOT_1_LABEL : config.WEBINAR_GG_SLOT_2_LABEL;
+
+      const webinarPath = normalizeWebinarGgSlotId(rawWebinarId);
+      if (!webinarPath) {
+        res.status(400).json({
+          error: 'This webinar time slot is not configured yet. Please try another option.',
+        });
+        return;
+      }
+
+      const apiToken = (process.env.WEBINAR_GG_API_TOKEN || '').trim();
+      if (!apiToken) {
+        res.status(503).json({
+          error: 'Webinar registration is temporarily unavailable (missing API token).',
+        });
+        return;
+      }
+
+      let matchedLead: MatchedLeadBookingRow | undefined;
+      if (leadIdInput !== null) {
+        const idRes = await query<MatchedLeadBookingRow>(
+          `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+                  assigned_downline_id, assignment_source, downline_counted,
+                  utm_source, utm_campaign, utm_content, ref_id
+           FROM leads
+           WHERE id = $1
+           LIMIT 1`,
+          [leadIdInput]
+        );
+        matchedLead = idRes.rows[0];
+      }
+
+      const inputPhoneDigits = rawPhone.replace(/\D/g, '');
+      if (!matchedLead && inputPhoneDigits.length >= 7) {
+        const lastTen = inputPhoneDigits.slice(-10);
+        const phoneRes = await query<MatchedLeadBookingRow>(
+          `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+                  assigned_downline_id, assignment_source, downline_counted,
+                  utm_source, utm_campaign, utm_content, ref_id
+           FROM leads
+           WHERE regexp_replace(phone, '[^0-9]', '', 'g') LIKE $1
+           ORDER BY id DESC LIMIT 1`,
+          [`%${lastTen}`]
+        );
+        matchedLead = phoneRes.rows[0];
+      }
+
+      if (!matchedLead && sessionIdInput) {
+        const sessRes = await query<MatchedLeadBookingRow>(
+          `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+                  assigned_downline_id, assignment_source, downline_counted,
+                  utm_source, utm_campaign, utm_content, ref_id
+           FROM leads
+           WHERE session_id = $1
+           ORDER BY id DESC LIMIT 1`,
+          [sessionIdInput]
+        );
+        matchedLead = sessRes.rows[0];
+      }
+
+      const effectiveName = rawName || matchedLead?.name || '';
+      if (!effectiveName) {
+        res.status(400).json({ error: 'Prospect name is required to reserve a webinar seat.' });
+        return;
+      }
+
+      const nameParts = effectiveName.split(/\s+/).filter(Boolean);
+      const firstName = nameParts[0];
+      const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : 'Attendee';
+
+      const phoneDigits = inputPhoneDigits || (matchedLead?.phone || '').replace(/\D/g, '');
+      const resolvedEmail = rawEmail || `${phoneDigits || 'prospect'}@crestline-lead.local`;
+
+      const inviteUrl = `https://webinar.gg${webinarPath}/invite`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      let invitePayload: unknown = null;
+
+      try {
+        const inviteRes = await fetch(inviteUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            firstName,
+            lastName,
+            email: resolvedEmail,
+          }),
+          signal: controller.signal,
+        });
+
+        const rawText = await inviteRes.text();
+        try {
+          invitePayload = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          invitePayload = null;
+        }
+
+        if (!inviteRes.ok) {
+          console.warn(
+            `[Webinar.gg Invite] HTTP ${inviteRes.status} for ${webinarPath}:`,
+            rawText.slice(0, 300)
+          );
+          res.status(502).json({
+            error: 'Could not complete Webinar.gg registration. Please try again shortly.',
+          });
+          return;
+        }
+      } catch (err) {
+        console.warn('[Webinar.gg Invite] Request failed:', (err as Error).message);
+        res.status(502).json({
+          error: 'Could not reach Webinar.gg to reserve your seat. Please try again.',
+        });
+        return;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const joinUrl = extractWebinarGgJoinUrl(invitePayload);
+      const now = new Date().toISOString();
+      const effectiveSessionId = sessionIdInput || matchedLead?.session_id || '';
+      const uaHeader = String(req.headers['user-agent'] || '');
+      const { browser_env, browser_group } = parseBrowserEnv(uaHeader);
+
+      await withTransaction(async (client) => {
+        if (matchedLead) {
+          const routing = await resolveLeadBookingRouting(client, matchedLead, now);
+          await client.query(
+            `UPDATE leads
+             SET booking_status = CASE WHEN booking_status = 'lead' THEN 'booked' ELSE booking_status END,
+                 booked_at = COALESCE(booked_at, $1::text),
+                 webinar_slot = $2,
+                 webinar_id = $3,
+                 assigned_downline_id = $4,
+                 downline_slot = $5,
+                 assignment_source = $6,
+                 downline_counted = CASE WHEN $7::boolean THEN 1 ELSE downline_counted END
+             WHERE id = $8`,
+            [
+              now,
+              slot,
+              webinarPath,
+              routing.finalDownlineId,
+              routing.finalDownlineId,
+              routing.finalSource,
+              routing.shouldIncrementCount,
+              matchedLead.id,
+            ]
+          );
+        }
+
+        if (effectiveSessionId) {
+          await client.query(
+            `INSERT INTO funnel_sessions (
+              session_id, utm_source, utm_campaign, utm_content, ref_id,
+              browser_env, browser_group, user_agent, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (session_id) DO NOTHING`,
+            [
+              effectiveSessionId,
+              matchedLead?.utm_source || 'direct',
+              matchedLead?.utm_campaign || 'unassigned',
+              matchedLead?.utm_content || 'default',
+              matchedLead?.ref_id || 'DIRECT',
+              browser_env,
+              browser_group,
+              uaHeader.slice(0, 400),
+              now,
+            ]
+          );
+
+          await client.query(
+            `INSERT INTO telemetry_events (session_id, lead_id, event_type, created_at)
+             VALUES ($1, $2, 'booking_click', $3)
+             ON CONFLICT (session_id, event_type) DO NOTHING`,
+            [effectiveSessionId, matchedLead?.id ?? null, now]
+          );
+        }
+      });
+
+      res.json({
+        success: true,
+        slotLabel,
+        joinUrl,
+      });
+    })
+  );
 
   // =========================================================================
   // ADMIN AUTH ENDPOINTS
@@ -722,6 +1058,18 @@ async function startServer() {
       const calIdUrlRaw = typeof body.CAL_ID_URL === 'string' ? body.CAL_ID_URL.trim() : '';
       const webinarGgUrlRaw =
         typeof body.WEBINAR_GG_URL === 'string' ? body.WEBINAR_GG_URL.trim() : '';
+      const slot1IdProvided = typeof body.WEBINAR_GG_SLOT_1_ID === 'string';
+      const slot1IdRaw = slot1IdProvided ? (body.WEBINAR_GG_SLOT_1_ID as string).trim() : '';
+      const slot1LabelProvided = typeof body.WEBINAR_GG_SLOT_1_LABEL === 'string';
+      const slot1LabelRaw = slot1LabelProvided
+        ? (body.WEBINAR_GG_SLOT_1_LABEL as string).trim().slice(0, 120)
+        : '';
+      const slot2IdProvided = typeof body.WEBINAR_GG_SLOT_2_ID === 'string';
+      const slot2IdRaw = slot2IdProvided ? (body.WEBINAR_GG_SLOT_2_ID as string).trim() : '';
+      const slot2LabelProvided = typeof body.WEBINAR_GG_SLOT_2_LABEL === 'string';
+      const slot2LabelRaw = slot2LabelProvided
+        ? (body.WEBINAR_GG_SLOT_2_LABEL as string).trim().slice(0, 120)
+        : '';
       const videoUrlRaw = typeof body.VIDEO_URL === 'string' ? body.VIDEO_URL.trim() : '';
       const embedModeRaw =
         typeof body.CAL_EMBED_MODE === 'string' ? body.CAL_EMBED_MODE.trim() : '';
@@ -828,10 +1176,40 @@ async function startServer() {
           ? Math.round(unlockRaw)
           : undefined;
 
+      let normalizedSlot1Id: string | undefined;
+      if (slot1IdProvided) {
+        const parsedSlot1 = normalizeWebinarGgSlotId(slot1IdRaw);
+        if (parsedSlot1 === null) {
+          res.status(400).json({
+            error:
+              'Please enter a valid Webinar.gg Slot 1 ID/path (e.g. /api/v1/webinars/your-id or webinar.gg URL).',
+          });
+          return;
+        }
+        normalizedSlot1Id = parsedSlot1;
+      }
+
+      let normalizedSlot2Id: string | undefined;
+      if (slot2IdProvided) {
+        const parsedSlot2 = normalizeWebinarGgSlotId(slot2IdRaw);
+        if (parsedSlot2 === null) {
+          res.status(400).json({
+            error:
+              'Please enter a valid Webinar.gg Slot 2 ID/path (e.g. /api/v1/webinars/your-id or webinar.gg URL).',
+          });
+          return;
+        }
+        normalizedSlot2Id = parsedSlot2;
+      }
+
       await saveFunnelSettings({
         cal_com_url: calUrlRaw || undefined,
         cal_id_url: normalizedCalIdUrl,
         webinar_gg_url: webinarGgUrlRaw || undefined,
+        webinar_gg_slot_1_id: normalizedSlot1Id,
+        webinar_gg_slot_1_label: slot1LabelProvided ? slot1LabelRaw : undefined,
+        webinar_gg_slot_2_id: normalizedSlot2Id,
+        webinar_gg_slot_2_label: slot2LabelProvided ? slot2LabelRaw : undefined,
         video_url: videoUrlRaw || undefined,
         cal_embed_mode:
           embedModeRaw === 'inline' || embedModeRaw === 'new_tab' ? embedModeRaw : undefined,

@@ -10,13 +10,13 @@
 | `telemetry_events` | `id` (`SERIAL PK`), `session_id`, `lead_id` (`FK leads`), `event_type`, `video_duration_sec`, `time_to_unlock_sec`, `is_scrubber`, `created_at`, `UNIQUE(session_id, event_type)` | Deduplicated per session + event |
 | `ad_spend_logs` | `id` (`SERIAL PK`), `spend_date` (`YYYY-MM-DD`), `utm_source`, `utm_campaign`, `utm_content`, `amount_inr` (`>= 0`), `notes`, `created_at` | Joined with sessions/leads on `(utm_source, utm_campaign, utm_content)` |
 | `admin_auth` | `id` (`PK CHECK (id = 1)`), `password_hash`, `salt`, `updated_at` | Single-row `scryptSync` fallback when `ADMIN_PASSCODE` env is empty |
-| `app_meta` | `key` (`PK`), `value` | Stores `assignment_mode`, `last_assigned_slot`, `funnel_video_url`, `funnel_cal_com_url`, `funnel_cal_id_url`, `funnel_cal_embed_mode`, `funnel_whatsapp_number`, `funnel_prefilled_message`, `funnel_unlock_at_percent` |
+| `app_meta` | `key` (`PK`), `value` | Stores `assignment_mode`, `last_assigned_slot`, `funnel_video_url`, `funnel_cal_com_url`, `funnel_cal_id_url`, `funnel_webinar_gg_url`, `funnel_cal_embed_mode`, `funnel_whatsapp_number`, `funnel_prefilled_message`, `funnel_unlock_at_percent` |
 
 ## Endpoints (`server.ts`)
 
 ### Public & Webhooks
 - `GET /api/health` — Runs `SELECT 1`, returns `{ ok: true, database: 'postgresql' }`.
-- `GET /api/config` — Resolves `getPublicFunnelConfig()` (`app_meta` overrides `FUNNEL_*` env; `UNLOCK_AT_PERCENT` defaults to `90` if unset).
+- `GET /api/config` — Resolves `getPublicFunnelConfig()` (`VIDEO_URL`, `CAL_COM_URL`, `CAL_ID_URL`, `WEBINAR_GG_URL`, `CAL_EMBED_MODE`, `WHATSAPP_NUMBER`, `PREFILLED_MESSAGE`, `UNLOCK_AT_PERCENT`; `app_meta` overrides `FUNNEL_*` env; `UNLOCK_AT_PERCENT` defaults to `90` if unset).
 - `POST /api/telemetry` — Accepts `lpv`, `form_submit`, `video_start`, `milestone_10|25|50|75|90|100`, `cta_unlock`, `booking_click`. Sets `is_scrubber = 1` on `cta_unlock` when `time_to_unlock_sec < 0.8 * (video_duration_sec * (UNLOCK_AT_PERCENT / 100))`.
 - `POST /api/lead` & `POST /api/leads` — Validates lead, classifies `age_bracket` (`18-24`, `25-34`, `35-44`, `45+`) & `city_tier` (`Tier 1`, `Tier 2`, `Tier 3 / Other`), applies Priority 1 `sponsor_lock`, inserts session + lead + `form_submit` telemetry in a transaction, and fires non-blocking `MAKE_WEBHOOK_URL` POST (4.5s timeout, SSRF-checked via `isSafeExternalWebhookUrl()`).
 - `POST /api/cal-webhook` & `POST /api/webhooks/cal` — Optional `x-cal-signature-256` HMAC-SHA256 verification against `rawBody` (`CAL_WEBHOOK_SECRET`). On `BOOKING_CREATED`, matches latest lead by trailing 10 digits of phone (from `Phone: ...` in notes or `responses.phone`) or case-insensitive name; runs Priority 1 / Priority 2 routing and sets `booking_status = 'booked'`.
@@ -26,7 +26,7 @@
 - Protected (`requireAdminAuth` Bearer token):
   - `GET /api/admin/analytics` (`startDate`, `endDate`, `utm_source`, `utm_campaign`, `utm_content`)
   - `GET|PUT /api/admin/routing-mode` (`round_robin` | `city_match` | `post_webinar_hold`)
-  - `GET|PUT /api/admin/settings`
+  - `GET|PUT /api/admin/settings` (validates `CAL_ID_URL` on `cal.id`/`www.cal.id` and normalizes to `https://cal.id/<path>`, `WEBINAR_GG_URL` on `webinar.gg`/`www.webinar.gg` with `/embed/<id>` path, `CAL_COM_URL`/`VIDEO_URL` as `http(s)://`, `CAL_EMBED_MODE` in `inline|new_tab`, `WHATSAPP_NUMBER` 7–15 digits, `UNLOCK_AT_PERCENT` 1–100)
   - `GET|POST /api/admin/ad-spend`, `DELETE /api/admin/ad-spend/:id`
   - `GET /api/admin/leads` (`limit` 1..200, default 100), `PATCH /api/admin/leads/:id/outcome`
   - `GET|PUT /api/admin/downline-slots`

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, ExternalLink, Loader2, Volume2 } from 'lucide-react';
+import { ArrowRight, Check, Download, ExternalLink, Loader2, Volume2 } from 'lucide-react';
 import CalIdBooking from '../components/CalIdBooking';
 import YouTubePlayer, { type YouTubePlayerHandle } from '../components/YouTubePlayer';
 import {
@@ -24,6 +24,113 @@ interface SubmittedLead {
   location: string;
   phone: string;
   ref: string;
+}
+
+interface WebinarConfirmation {
+  slot: 'slot_1' | 'slot_2';
+  slotLabel: string;
+  joinUrl: string | null;
+}
+
+function escapeIcsText(raw: string): string {
+  return raw
+    .replace(/\\/g, '\\\\')
+    .replace(/\r?\n/g, '\\n')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,');
+}
+
+function formatIcsUtc(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${date.getUTCFullYear()}` +
+    `${pad(date.getUTCMonth() + 1)}` +
+    `${pad(date.getUTCDate())}T` +
+    `${pad(date.getUTCHours())}` +
+    `${pad(date.getUTCMinutes())}` +
+    `${pad(date.getUTCSeconds())}Z`
+  );
+}
+
+function inferWebinarStartDate(slotLabel: string): Date {
+  const now = new Date();
+  const isTomorrow = /\btomorrow\b/i.test(slotLabel);
+  const isIst = /\bist\b/i.test(slotLabel);
+  const timeMatch = slotLabel.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+
+  if (timeMatch) {
+    let hour = parseInt(timeMatch[1], 10) % 12;
+    const minute = timeMatch[2] ? parseInt(timeMatch[2], 10) : 0;
+    if (timeMatch[3].toLowerCase() === 'pm') hour += 12;
+
+    if (isIst) {
+      // Compute target date in IST (UTC+05:30) and convert back to UTC epoch
+      const istOffsetMs = 330 * 60 * 1000;
+      const istNow = new Date(now.getTime() + istOffsetMs);
+      const targetUtcMs =
+        Date.UTC(
+          istNow.getUTCFullYear(),
+          istNow.getUTCMonth(),
+          istNow.getUTCDate() + (isTomorrow ? 1 : 0),
+          hour,
+          minute,
+          0
+        ) - istOffsetMs;
+      return new Date(targetUtcMs);
+    }
+
+    const localTarget = new Date(now);
+    if (isTomorrow) localTarget.setDate(localTarget.getDate() + 1);
+    localTarget.setHours(hour, minute, 0, 0);
+    return localTarget;
+  }
+
+  const fallback = new Date(now.getTime() + (isTomorrow ? 24 : 1) * 60 * 60 * 1000);
+  fallback.setMinutes(0, 0, 0);
+  return fallback;
+}
+
+function downloadWebinarIcs(slotLabel: string, joinUrl: string | null, attendeeName: string): void {
+  const start = inferWebinarStartDate(slotLabel);
+  const end = new Date(start.getTime() + 45 * 60 * 1000);
+  const now = new Date();
+  const uid = `webinar-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}@rajivs-forever`;
+
+  const descParts = [
+    `Reserved seat for ${attendeeName}`,
+    `Session: ${slotLabel}`,
+    joinUrl ? `Join link: ${joinUrl}` : '',
+  ].filter(Boolean);
+
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Rajivs Forever Webinar Funnel//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:${uid}`,
+    `DTSTAMP:${formatIcsUtc(now)}`,
+    `DTSTART:${formatIcsUtc(start)}`,
+    `DTEND:${formatIcsUtc(end)}`,
+    `SUMMARY:${escapeIcsText(`Live Training Webinar (${slotLabel})`)}`,
+    `DESCRIPTION:${escapeIcsText(descParts.join('\n'))}`,
+    ...(joinUrl ? [`URL:${joinUrl}`, `LOCATION:${escapeIcsText(joinUrl)}`] : []),
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ];
+
+  const blob = new Blob([`${lines.join('\r\n')}\r\n`], {
+    type: 'text/calendar;charset=utf-8',
+  });
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = 'webinar-reservation.ics';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 }
 
 const WATCH_MILESTONES: Array<{
@@ -59,6 +166,12 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [showUnmuteBtn, setShowUnmuteBtn] = useState(false);
   const [videoLoadError, setVideoLoadError] = useState(false);
 
+  const [selectedSlot, setSelectedSlot] = useState<'slot_1' | 'slot_2'>('slot_1');
+  const [webinarEmail, setWebinarEmail] = useState(urlContext.email);
+  const [webinarSubmitting, setWebinarSubmitting] = useState(false);
+  const [webinarError, setWebinarError] = useState('');
+  const [webinarConfirmation, setWebinarConfirmation] = useState<WebinarConfirmation | null>(null);
+
   const videoPlayerRef = useRef<YouTubePlayerHandle | null>(null);
   const step2Ref = useRef<HTMLElement | null>(null);
   const step3Ref = useRef<HTMLElement | null>(null);
@@ -78,12 +191,21 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     if (step >= 2 && !videoId) setVideoLoadError(true);
   }, [step, videoId]);
 
-  // Sync prefilled phone if URL query changes
+  // Sync prefilled phone & email if URL query changes
   useEffect(() => {
     if (urlContext.phone && !phone) {
       setPhone(urlContext.phone);
     }
-  }, [urlContext.phone]);
+    if (urlContext.email && !webinarEmail) {
+      setWebinarEmail(urlContext.email);
+    }
+  }, [urlContext.phone, urlContext.email]);
+
+  useEffect(() => {
+    if (!config.WEBINAR_GG_SLOT_1_ID && config.WEBINAR_GG_SLOT_2_ID) {
+      setSelectedSlot('slot_2');
+    }
+  }, [config.WEBINAR_GG_SLOT_1_ID, config.WEBINAR_GG_SLOT_2_ID]);
 
   // Fire LPV (Landing Page View) telemetry once on load
   useEffect(() => {
@@ -304,6 +426,59 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       ref: urlContext.ref,
       lead_id: submittedLead?.leadId,
     });
+  };
+
+  const handleWebinarRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!submittedLead || webinarSubmitting) return;
+    setWebinarError('');
+
+    const cleanEmail = webinarEmail.trim();
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setWebinarError('Please enter a valid email address or leave it blank.');
+      return;
+    }
+
+    setWebinarSubmitting(true);
+    try {
+      const res = await fetch('/api/webinar-register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          leadId: submittedLead.leadId,
+          sessionId: sessionIdRef.current,
+          name: submittedLead.name,
+          phone: submittedLead.phone,
+          email: cleanEmail || undefined,
+          slot: selectedSlot,
+        }),
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        slotLabel?: string;
+        joinUrl?: string | null;
+        error?: string;
+      };
+      if (!res.ok || !data.success) {
+        setWebinarError(data.error || 'Could not reserve your webinar seat. Please try again.');
+        return;
+      }
+
+      bookingClickSentRef.current = true;
+      setWebinarConfirmation({
+        slot: selectedSlot,
+        slotLabel:
+          data.slotLabel ||
+          (selectedSlot === 'slot_1'
+            ? config.WEBINAR_GG_SLOT_1_LABEL
+            : config.WEBINAR_GG_SLOT_2_LABEL),
+        joinUrl: data.joinUrl || null,
+      });
+    } catch {
+      setWebinarError('Network error while reserving your webinar seat. Please try again.');
+    } finally {
+      setWebinarSubmitting(false);
+    }
   };
 
   const stepHeaderCopy =
@@ -758,53 +933,194 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 </div>
               </details>
 
-              {/* OPTION 2: WEBINAR.GG · I AM OUT OF MUMBAI */}
+              {/* OPTION 2: WEBINAR.GG · GROUP WEBINAR TWO-SLOT REGISTRATION */}
               <details id="webinar-gg-scheduler" className="group rounded-xl border border-slate-200 bg-white overflow-hidden">
                 <summary className="cursor-pointer list-none px-4 py-4 sm:px-5 flex items-start justify-between gap-3 [&::-webkit-details-marker]:hidden">
                   <div>
-                    <p className="text-xs font-medium text-violet-700 mb-1">Option 2 · webinar.gg</p>
+                    <p className="text-xs font-medium text-violet-700 mb-1">Option 2 · Group Webinar</p>
                     <h3 className="text-base sm:text-lg font-semibold text-slate-900">I am out of Mumbai</h3>
-                    <p className="mt-1 text-xs text-slate-500">Join the live webinar room when the scheduled session opens.</p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Pick a convenient Webinar.gg time slot and reserve your seat in one click.
+                    </p>
                   </div>
                   <span className="mt-1 text-xs font-medium text-slate-500 group-open:hidden shrink-0">Expand</span>
                   <span className="mt-1 text-xs font-medium text-slate-500 hidden group-open:inline shrink-0">Collapse</span>
                 </summary>
 
-                <div className="space-y-3 px-4 pb-4 sm:px-5 sm:pb-5 border-t border-slate-100 pt-4">
-                  <div className="flex justify-end">
-                    <a
-                      href={config.WEBINAR_GG_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={handleBookingClick}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-violet-700 hover:text-violet-800 whitespace-nowrap"
+                <div className="space-y-4 px-4 pb-4 sm:px-5 sm:pb-5 border-t border-slate-100 pt-4">
+                  {webinarConfirmation ? (
+                    <div
+                      role="status"
+                      className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 sm:p-5 space-y-4"
                     >
-                      <span>Open webinar.gg</span>
-                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    </a>
-                  </div>
+                      <div className="flex items-start gap-3">
+                        <div className="w-8 h-8 rounded-full bg-emerald-700 text-white flex items-center justify-center shrink-0">
+                          <Check className="w-4 h-4" />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-sm font-semibold text-emerald-950">
+                            Webinar Seat Reserved
+                          </p>
+                          <p className="text-xs text-emerald-900">
+                            Confirmed for <span className="font-semibold">{webinarConfirmation.slotLabel}</span> · {submittedLead.name}
+                          </p>
+                        </div>
+                      </div>
 
-                  {config.CAL_EMBED_MODE === 'inline' ? (
-                    <div className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-hidden">
-                      <iframe
-                        src={config.WEBINAR_GG_URL}
-                        title="webinar.gg Live Webinar"
-                        style={{ width: '100%', height: '600px', border: 0 }}
-                        allow="camera; microphone; autoplay; picture-in-picture; fullscreen"
-                        allowFullScreen
-                      />
+                      <div className="flex flex-col sm:flex-row gap-2.5">
+                        {webinarConfirmation.joinUrl && (
+                          <a
+                            href={webinarConfirmation.joinUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                          >
+                            <span>Open Webinar Join Link</span>
+                            <ExternalLink className="w-4 h-4 shrink-0" />
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadWebinarIcs(
+                              webinarConfirmation.slotLabel,
+                              webinarConfirmation.joinUrl,
+                              submittedLead.name
+                            )
+                          }
+                          className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl border border-emerald-700/30 bg-white hover:bg-emerald-50 text-emerald-950 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                        >
+                          <Download className="w-4 h-4 shrink-0" />
+                          <span>Add to Calendar (.ics)</span>
+                        </button>
+                      </div>
+
+                      {!webinarConfirmation.joinUrl && (
+                        <p className="text-xs text-emerald-900/90">
+                          Your seat is confirmed. Watch your WhatsApp or calendar reminder for your session entry details.
+                        </p>
+                      )}
                     </div>
                   ) : (
-                    <a
-                      href={config.WEBINAR_GG_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={handleBookingClick}
-                      className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-violet-700 hover:bg-violet-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-violet-700 whitespace-nowrap"
-                    >
-                      <span>Join Live Webinar</span>
-                      <ArrowRight className="w-4 h-4 shrink-0" />
-                    </a>
+                    <form onSubmit={handleWebinarRegister} noValidate className="space-y-4">
+                      <fieldset className="space-y-2.5">
+                        <legend className="text-xs font-medium text-slate-700 mb-1.5">
+                          Choose Your Webinar Time Slot
+                        </legend>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {(
+                            [
+                              {
+                                id: 'slot_1' as const,
+                                title: 'Slot 1',
+                                label: config.WEBINAR_GG_SLOT_1_LABEL,
+                                configured: Boolean(config.WEBINAR_GG_SLOT_1_ID),
+                                otherConfigured: Boolean(config.WEBINAR_GG_SLOT_2_ID),
+                              },
+                              {
+                                id: 'slot_2' as const,
+                                title: 'Slot 2',
+                                label: config.WEBINAR_GG_SLOT_2_LABEL,
+                                configured: Boolean(config.WEBINAR_GG_SLOT_2_ID),
+                                otherConfigured: Boolean(config.WEBINAR_GG_SLOT_1_ID),
+                              },
+                            ]
+                          ).map((option) => {
+                            const isSelected = selectedSlot === option.id;
+                            const isDisabled = !option.configured && option.otherConfigured;
+                            return (
+                              <label
+                                key={option.id}
+                                className={`relative flex items-start gap-3 rounded-xl border p-3.5 transition-colors ${
+                                  isDisabled
+                                    ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
+                                    : isSelected
+                                      ? 'border-violet-700 bg-violet-50/60 ring-1 ring-violet-700/20 cursor-pointer'
+                                      : 'border-slate-200 bg-white hover:border-slate-300 cursor-pointer'
+                                }`}
+                              >
+                                <input
+                                  type="radio"
+                                  name="webinar-slot"
+                                  value={option.id}
+                                  checked={isSelected}
+                                  disabled={isDisabled}
+                                  onChange={() => {
+                                    setSelectedSlot(option.id);
+                                    setWebinarError('');
+                                  }}
+                                  className="sr-only"
+                                />
+                                <span
+                                  aria-hidden="true"
+                                  className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                                    isSelected
+                                      ? 'border-violet-700 bg-violet-700'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
+                                >
+                                  {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                </span>
+                                <span className="min-w-0 space-y-0.5">
+                                  <span className="block text-[11px] font-medium uppercase tracking-wide text-violet-700">
+                                    {option.title}
+                                  </span>
+                                  <span className="block text-sm font-semibold text-slate-900">
+                                    {option.label}
+                                  </span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </fieldset>
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="webinar-email"
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          Email Address <span className="text-slate-400 font-normal">(Optional)</span>
+                        </label>
+                        <input
+                          id="webinar-email"
+                          name="email"
+                          type="email"
+                          autoComplete="email"
+                          value={webinarEmail}
+                          onChange={(e) => {
+                            setWebinarEmail(e.target.value);
+                            setWebinarError('');
+                          }}
+                          placeholder="you@example.com"
+                          className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-violet-700 focus:ring-2 focus:ring-violet-700/15 transition-colors"
+                        />
+                        <p className="text-xs text-slate-500">
+                          Optional — if left blank, we reserve your seat directly with your registered WhatsApp profile.
+                        </p>
+                      </div>
+
+                      {webinarError && (
+                        <div
+                          role="alert"
+                          className="rounded-xl border border-red-200 bg-red-50/70 px-4 py-3 text-xs sm:text-sm text-red-800"
+                        >
+                          {webinarError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={webinarSubmitting}
+                        className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-violet-700 hover:bg-violet-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-violet-700 disabled:opacity-70 disabled:cursor-not-allowed whitespace-nowrap"
+                      >
+                        {webinarSubmitting && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
+                        <span>
+                          {webinarSubmitting ? 'Reserving Your Seat...' : 'Reserve My Webinar Seat'}
+                        </span>
+                        {!webinarSubmitting && <ArrowRight className="w-4 h-4 shrink-0" />}
+                      </button>
+                    </form>
                   )}
                 </div>
               </details>

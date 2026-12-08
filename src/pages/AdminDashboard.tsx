@@ -164,6 +164,14 @@ export default function AdminDashboard({
   const [calComUrl, setCalComUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_COM_URL);
   const [calIdUrl, setCalIdUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
   const [webinarGgUrl, setWebinarGgUrl] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
+  const [webinarSlot1Id, setWebinarSlot1Id] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_ID);
+  const [webinarSlot1Label, setWebinarSlot1Label] = useState(
+    DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
+  );
+  const [webinarSlot2Id, setWebinarSlot2Id] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_ID);
+  const [webinarSlot2Label, setWebinarSlot2Label] = useState(
+    DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL
+  );
   const [calEmbedMode, setCalEmbedMode] = useState<'inline' | 'new_tab'>(
     DEFAULT_FUNNEL_CONFIG.CAL_EMBED_MODE
   );
@@ -280,6 +288,16 @@ export default function AdminDashboard({
           setCalComUrl(cfgJson.settings.CAL_COM_URL);
           setCalIdUrl(cfgJson.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
           setWebinarGgUrl(cfgJson.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
+          setWebinarSlot1Id(cfgJson.settings.WEBINAR_GG_SLOT_1_ID || '');
+          setWebinarSlot1Label(
+            cfgJson.settings.WEBINAR_GG_SLOT_1_LABEL ||
+              DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
+          );
+          setWebinarSlot2Id(cfgJson.settings.WEBINAR_GG_SLOT_2_ID || '');
+          setWebinarSlot2Label(
+            cfgJson.settings.WEBINAR_GG_SLOT_2_LABEL ||
+              DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL
+          );
           setCalEmbedMode(cfgJson.settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
           setVideoUrl(cfgJson.settings.VIDEO_URL);
           setUnlockAtPercent(String(cfgJson.settings.UNLOCK_AT_PERCENT));
@@ -495,6 +513,10 @@ export default function AdminDashboard({
           CAL_COM_URL: calComUrl.trim(),
           CAL_ID_URL: calIdUrl.trim(),
           WEBINAR_GG_URL: webinarGgUrl.trim(),
+          WEBINAR_GG_SLOT_1_ID: webinarSlot1Id.trim(),
+          WEBINAR_GG_SLOT_1_LABEL: webinarSlot1Label.trim(),
+          WEBINAR_GG_SLOT_2_ID: webinarSlot2Id.trim(),
+          WEBINAR_GG_SLOT_2_LABEL: webinarSlot2Label.trim(),
           CAL_EMBED_MODE: calEmbedMode,
           VIDEO_URL: videoUrl.trim(),
           UNLOCK_AT_PERCENT: Number(unlockAtPercent),
@@ -518,6 +540,16 @@ export default function AdminDashboard({
         setCalComUrl(json.settings.CAL_COM_URL);
         setCalIdUrl(json.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
         setWebinarGgUrl(json.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
+        setWebinarSlot1Id(json.settings.WEBINAR_GG_SLOT_1_ID || '');
+        setWebinarSlot1Label(
+          json.settings.WEBINAR_GG_SLOT_1_LABEL ||
+            DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
+        );
+        setWebinarSlot2Id(json.settings.WEBINAR_GG_SLOT_2_ID || '');
+        setWebinarSlot2Label(
+          json.settings.WEBINAR_GG_SLOT_2_LABEL ||
+            DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL
+        );
         setCalEmbedMode(json.settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
         setVideoUrl(json.settings.VIDEO_URL);
         setUnlockAtPercent(String(json.settings.UNLOCK_AT_PERCENT));
@@ -2235,6 +2267,91 @@ export default function AdminDashboard({
                       <p className="text-xs text-slate-500">
                         Paste the public iframe embed URL from webinar.gg.
                       </p>
+                    </div>
+                  </div>
+
+                  {/* Webinar.gg Two-Slot One-Click Registration Settings */}
+                  <div className="pt-2 border-t border-slate-200/80 space-y-4">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">
+                        Webinar.gg Two-Slot Registration (Step 3 Group Webinar)
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Configure the two pre-recorded Webinar.gg slot paths/IDs and labels shown as radio cards in Step 3. Set{' '}
+                        <span className="font-mono text-slate-700">WEBINAR_GG_API_TOKEN</span> in server environment variables.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="setting-webinar-slot-1-id"
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          Slot 1 Webinar ID / Path
+                        </label>
+                        <input
+                          id="setting-webinar-slot-1-id"
+                          type="text"
+                          value={webinarSlot1Id}
+                          onChange={(e) => setWebinarSlot1Id(e.target.value)}
+                          placeholder="/api/v1/webinars/your-slot-1-id"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-700/20 focus:border-violet-700"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="setting-webinar-slot-1-label"
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          Slot 1 Display Label
+                        </label>
+                        <input
+                          id="setting-webinar-slot-1-label"
+                          type="text"
+                          maxLength={120}
+                          value={webinarSlot1Label}
+                          onChange={(e) => setWebinarSlot1Label(e.target.value)}
+                          placeholder="Today at 7:00 PM IST"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-700/20 focus:border-violet-700"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="setting-webinar-slot-2-id"
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          Slot 2 Webinar ID / Path
+                        </label>
+                        <input
+                          id="setting-webinar-slot-2-id"
+                          type="text"
+                          value={webinarSlot2Id}
+                          onChange={(e) => setWebinarSlot2Id(e.target.value)}
+                          placeholder="/api/v1/webinars/your-slot-2-id"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-700/20 focus:border-violet-700"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="setting-webinar-slot-2-label"
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          Slot 2 Display Label
+                        </label>
+                        <input
+                          id="setting-webinar-slot-2-label"
+                          type="text"
+                          maxLength={120}
+                          value={webinarSlot2Label}
+                          onChange={(e) => setWebinarSlot2Label(e.target.value)}
+                          placeholder="Tomorrow at 11:00 AM IST"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-700/20 focus:border-violet-700"
+                        />
+                      </div>
                     </div>
                   </div>
 

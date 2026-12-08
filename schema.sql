@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS leads (
   utm_content TEXT NOT NULL DEFAULT 'default',
   booking_status TEXT NOT NULL DEFAULT 'lead',
   cal_booking_uid TEXT,
+  webinar_slot TEXT DEFAULT NULL,
+  webinar_id TEXT DEFAULT NULL,
   booked_at TEXT,
   attended_at TEXT,
   closed_at TEXT,

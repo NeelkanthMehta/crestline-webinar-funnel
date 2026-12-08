@@ -18,7 +18,9 @@ Full-stack TypeScript monolith (`server.ts` + `server/` + `src/`) backed by Post
    - Session ID stored in `sessionStorage` (`rajivs_forever_funnel_sid`, fallback `crestline_funnel_sid`, wrapped in `try/catch` for restricted in-app WebViews).
    - **Step 1 (Lead Capture):** Validates name (`>=2`), age (`18–99`), gender (`Male`/`Female`/`Other`), location (`>=2`), phone (`7–15` digits); `POST /api/lead` (never blocks UX on network stall).
    - **Step 2 (Video Gate):** `src/components/YouTubePlayer.tsx` loads `https://www.youtube.com/iframe_api` only for URLs matched by `getYouTubeVideoId()`. Muted autoplay + unmute button; unlocks Step 3 at `config.UNLOCK_AT_PERCENT`.
-   - **Step 3 (Cal.com Booking):** Renders `@calcom/embed-react` (`inline`) or prefilled link (`new_tab`) with `name` and `notes` (`Ref: ... | Phone: ... | ASL: age/sex/location`).
+   - **Step 3 (Location-Based Booking):** Renders two collapsible `<details>` options governed by `config.CAL_EMBED_MODE` (`inline` vs `new_tab`), both firing `booking_click` telemetry once per session:
+     - **Option 1 · Cal ID ("I am in Mumbai"):** Uses `src/components/CalIdBooking.tsx` + `public/cal-id-embed.html` (`inline`) or a prefilled `https://cal.id/...` link (`new_tab`) with `name` and `notes` (`Ref: ... | Phone: ... | ASL: age/sex/location`).
+     - **Option 2 · webinar.gg ("I am out of Mumbai"):** Uses an `<iframe>` pointing to `config.WEBINAR_GG_URL` (`inline`) or a "Join Live Webinar" new-tab link (`new_tab`).
 
 2. **Partner Link Generator (`/?mode=partner`)** — `src/pages/PartnerGenerator.tsx`
    - Requires exact 12-digit numeric Member ID (`isValidTwelveDigitId`), builds `https://wa.me/<WHATSAPP_NUMBER>?text=<PREFILLED_MESSAGE> [Ref:<12-digit-ID>]`, and offers a `/?ref=<ID>` funnel preview link.

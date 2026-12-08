@@ -3,6 +3,10 @@ export interface PublicFunnelConfig {
   CAL_COM_URL: string;
   CAL_ID_URL: string;
   WEBINAR_GG_URL: string;
+  WEBINAR_GG_SLOT_1_ID: string;
+  WEBINAR_GG_SLOT_1_LABEL: string;
+  WEBINAR_GG_SLOT_2_ID: string;
+  WEBINAR_GG_SLOT_2_LABEL: string;
   CAL_EMBED_MODE: 'inline' | 'new_tab';
   WHATSAPP_NUMBER: string;
   PREFILLED_MESSAGE: string;
@@ -14,6 +18,10 @@ export const DEFAULT_FUNNEL_CONFIG: PublicFunnelConfig = {
   CAL_COM_URL: 'https://cal.com/bopp-meeting',
   CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
   WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
+  WEBINAR_GG_SLOT_1_ID: '',
+  WEBINAR_GG_SLOT_1_LABEL: 'Today at 7:00 PM IST',
+  WEBINAR_GG_SLOT_2_ID: '',
+  WEBINAR_GG_SLOT_2_LABEL: 'Tomorrow at 11:00 AM IST',
   CAL_EMBED_MODE: 'inline',
   WHATSAPP_NUMBER: '919876543210',
   PREFILLED_MESSAGE: 'Hi! I want to register for the free live training webinar.',
@@ -82,6 +90,7 @@ export function getYouTubeVideoId(rawUrl: string): string | null {
 
 export interface UrlContext {
   phone: string;
+  email: string;
   referral_phone: string;
   ref: string;
   sponsor_id: string | null;
@@ -116,6 +125,7 @@ export function readUrlContext(search: string): UrlContext {
   const referralPhoneParam = (params.get('referral_phone') || phoneParam).trim();
   return {
     phone: phoneParam,
+    email: (params.get('email') || '').trim(),
     referral_phone: referralPhoneParam,
     rawRef: rawSponsor,
     ref: normalizedRef,
@@ -167,6 +177,18 @@ export async function fetchPublicConfig(): Promise<PublicFunnelConfig> {
       CAL_COM_URL: data.CAL_COM_URL || DEFAULT_FUNNEL_CONFIG.CAL_COM_URL,
       CAL_ID_URL: data.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL,
       WEBINAR_GG_URL: data.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL,
+      WEBINAR_GG_SLOT_1_ID:
+        typeof data.WEBINAR_GG_SLOT_1_ID === 'string'
+          ? data.WEBINAR_GG_SLOT_1_ID
+          : DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_ID,
+      WEBINAR_GG_SLOT_1_LABEL:
+        data.WEBINAR_GG_SLOT_1_LABEL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL,
+      WEBINAR_GG_SLOT_2_ID:
+        typeof data.WEBINAR_GG_SLOT_2_ID === 'string'
+          ? data.WEBINAR_GG_SLOT_2_ID
+          : DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_ID,
+      WEBINAR_GG_SLOT_2_LABEL:
+        data.WEBINAR_GG_SLOT_2_LABEL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL,
       CAL_EMBED_MODE:
         data.CAL_EMBED_MODE === 'new_tab' || data.CAL_EMBED_MODE === 'inline'
           ? data.CAL_EMBED_MODE

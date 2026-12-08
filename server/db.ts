@@ -130,6 +130,8 @@ export async function initDb(): Promise<void> {
         utm_content TEXT NOT NULL DEFAULT 'default',
         booking_status TEXT NOT NULL DEFAULT 'lead',
         cal_booking_uid TEXT,
+        webinar_slot TEXT DEFAULT NULL,
+        webinar_id TEXT DEFAULT NULL,
         booked_at TEXT,
         attended_at TEXT,
         closed_at TEXT,
@@ -179,6 +181,8 @@ export async function initDb(): Promise<void> {
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS assigned_downline_id INTEGER REFERENCES downlines(id);
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS assignment_source TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS downline_counted INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS webinar_slot TEXT DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS webinar_id TEXT DEFAULT NULL;
     `);
 
     await client.query(`
@@ -466,6 +470,10 @@ export interface SavedFunnelSettings {
   cal_com_url?: string;
   cal_id_url?: string;
   webinar_gg_url?: string;
+  webinar_gg_slot_1_id?: string;
+  webinar_gg_slot_1_label?: string;
+  webinar_gg_slot_2_id?: string;
+  webinar_gg_slot_2_label?: string;
   cal_embed_mode?: 'inline' | 'new_tab';
   whatsapp_number?: string;
   prefilled_message?: string;
@@ -477,6 +485,10 @@ const SETTINGS_KEYS = [
   'funnel_cal_com_url',
   'funnel_cal_id_url',
   'funnel_webinar_gg_url',
+  'webinar_gg_slot_1_id',
+  'webinar_gg_slot_1_label',
+  'webinar_gg_slot_2_id',
+  'webinar_gg_slot_2_label',
   'funnel_cal_embed_mode',
   'funnel_whatsapp_number',
   'funnel_prefilled_message',
@@ -499,6 +511,10 @@ export async function getSavedFunnelSettings(): Promise<SavedFunnelSettings> {
     cal_com_url: map.get('funnel_cal_com_url') || undefined,
     cal_id_url: map.get('funnel_cal_id_url') || undefined,
     webinar_gg_url: map.get('funnel_webinar_gg_url') || undefined,
+    webinar_gg_slot_1_id: map.get('webinar_gg_slot_1_id') || undefined,
+    webinar_gg_slot_1_label: map.get('webinar_gg_slot_1_label') || undefined,
+    webinar_gg_slot_2_id: map.get('webinar_gg_slot_2_id') || undefined,
+    webinar_gg_slot_2_label: map.get('webinar_gg_slot_2_label') || undefined,
     cal_embed_mode: embedMode === 'inline' || embedMode === 'new_tab' ? embedMode : undefined,
     whatsapp_number: map.get('funnel_whatsapp_number') || undefined,
     prefilled_message: map.get('funnel_prefilled_message') || undefined,
@@ -525,6 +541,18 @@ export async function saveFunnelSettings(settings: SavedFunnelSettings): Promise
     }
     if (settings.webinar_gg_url !== undefined) {
       await client.query(upsertSql, ['funnel_webinar_gg_url', settings.webinar_gg_url]);
+    }
+    if (settings.webinar_gg_slot_1_id !== undefined) {
+      await client.query(upsertSql, ['webinar_gg_slot_1_id', settings.webinar_gg_slot_1_id]);
+    }
+    if (settings.webinar_gg_slot_1_label !== undefined) {
+      await client.query(upsertSql, ['webinar_gg_slot_1_label', settings.webinar_gg_slot_1_label]);
+    }
+    if (settings.webinar_gg_slot_2_id !== undefined) {
+      await client.query(upsertSql, ['webinar_gg_slot_2_id', settings.webinar_gg_slot_2_id]);
+    }
+    if (settings.webinar_gg_slot_2_label !== undefined) {
+      await client.query(upsertSql, ['webinar_gg_slot_2_label', settings.webinar_gg_slot_2_label]);
     }
     if (settings.cal_embed_mode !== undefined) {
       await client.query(upsertSql, ['funnel_cal_embed_mode', settings.cal_embed_mode]);

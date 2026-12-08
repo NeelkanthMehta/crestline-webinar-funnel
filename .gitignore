@@ -4,6 +4,8 @@ node_modules/
 .cache/
 .eslintcache
 .npm/
+.pnpm-store/
+.bun/
 
 # Build & TypeScript outputs
 build/
@@ -11,50 +13,81 @@ dist/
 dist-ssr/
 server.js
 server.js.map
+server/*.js
+server/*.js.map
+scripts/*.js
+scripts/*.js.map
+vite.config.ts.timestamp-*
+vite.config.js.timestamp-*
 *.tsbuildinfo
 coverage/
+.nyc_output/
 
 # Environment & secrets
 .env*
 !.env.example
 *.pem
 *.key
+*.crt
+*.p12
 *.local
+*.local.*
 
 # Local SQLite database & runtime data
 data/
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite
-*.sqlite3
 *.sqlite-shm
 *.sqlite-wal
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite3-journal
 
 # Logs & temporary files
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
+lerna-debug.log*
+*.pid
+*.seed
+*.pid.lock
 tmp/
 temp/
+*.tmp
 
-# AI Studio session artifacts
+# AI Studio & local agent session artifacts
 .aistudio/
+.antigravity/
+.claude/settings.local.json
 
 # Editor & OS files
 .vscode/*
 !.vscode/extensions.json
 .idea/
+*.iml
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
+*~
 .DS_Store
+.AppleDouble
+.LSOverride
 ._*
 Thumbs.db
+Thumbs.db:encryptable
 ehthumbs.db
+ehthumbs_vista.db
 Desktop.ini
+desktop.ini
+$RECYCLE.BIN/
 
