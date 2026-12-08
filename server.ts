@@ -77,6 +77,10 @@ async function getPublicFunnelConfig() {
       saved.cal_id_url || process.env.FUNNEL_CAL_ID_URL,
       'https://cal.id/rajivmehta/bizopp-meeting'
     ),
+    WEBINAR_GG_URL: safeHttpUrl(
+      saved.webinar_gg_url || process.env.FUNNEL_WEBINAR_GG_URL,
+      'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto'
+    ),
     CAL_EMBED_MODE: (saved.cal_embed_mode || 'inline') as 'inline' | 'new_tab',
     WHATSAPP_NUMBER:
       (saved.whatsapp_number || process.env.FUNNEL_WHATSAPP_NUMBER || '').replace(/\D/g, '') ||
@@ -716,6 +720,8 @@ async function startServer() {
       const body = (req.body || {}) as Record<string, unknown>;
       const calUrlRaw = typeof body.CAL_COM_URL === 'string' ? body.CAL_COM_URL.trim() : '';
       const calIdUrlRaw = typeof body.CAL_ID_URL === 'string' ? body.CAL_ID_URL.trim() : '';
+      const webinarGgUrlRaw =
+        typeof body.WEBINAR_GG_URL === 'string' ? body.WEBINAR_GG_URL.trim() : '';
       const videoUrlRaw = typeof body.VIDEO_URL === 'string' ? body.VIDEO_URL.trim() : '';
       const embedModeRaw =
         typeof body.CAL_EMBED_MODE === 'string' ? body.CAL_EMBED_MODE.trim() : '';
@@ -770,6 +776,28 @@ async function startServer() {
         }
       }
 
+      if (webinarGgUrlRaw) {
+        try {
+          const parsed = new URL(webinarGgUrlRaw);
+          const host = parsed.hostname.toLowerCase();
+          if (
+            (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+            (host !== 'webinar.gg' && host !== 'www.webinar.gg') ||
+            !/^\/embed\/[^/]+\/?$/.test(parsed.pathname)
+          ) {
+            res.status(400).json({
+              error: 'Please enter a valid webinar.gg public embed URL.',
+            });
+            return;
+          }
+        } catch {
+          res.status(400).json({
+            error: 'Please enter a valid webinar.gg public embed URL.',
+          });
+          return;
+        }
+      }
+
       if (videoUrlRaw) {
         try {
           const parsed = new URL(videoUrlRaw);
@@ -803,6 +831,7 @@ async function startServer() {
       await saveFunnelSettings({
         cal_com_url: calUrlRaw || undefined,
         cal_id_url: normalizedCalIdUrl,
+        webinar_gg_url: webinarGgUrlRaw || undefined,
         video_url: videoUrlRaw || undefined,
         cal_embed_mode:
           embedModeRaw === 'inline' || embedModeRaw === 'new_tab' ? embedModeRaw : undefined,

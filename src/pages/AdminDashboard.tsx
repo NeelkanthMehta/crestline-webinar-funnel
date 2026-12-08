@@ -163,6 +163,7 @@ export default function AdminDashboard({
   // Funnel, Cal.com & Cal ID embed settings state
   const [calComUrl, setCalComUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_COM_URL);
   const [calIdUrl, setCalIdUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
+  const [webinarGgUrl, setWebinarGgUrl] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
   const [calEmbedMode, setCalEmbedMode] = useState<'inline' | 'new_tab'>(
     DEFAULT_FUNNEL_CONFIG.CAL_EMBED_MODE
   );
@@ -278,6 +279,7 @@ export default function AdminDashboard({
         if (cfgJson.settings) {
           setCalComUrl(cfgJson.settings.CAL_COM_URL);
           setCalIdUrl(cfgJson.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
+          setWebinarGgUrl(cfgJson.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
           setCalEmbedMode(cfgJson.settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
           setVideoUrl(cfgJson.settings.VIDEO_URL);
           setUnlockAtPercent(String(cfgJson.settings.UNLOCK_AT_PERCENT));
@@ -492,6 +494,7 @@ export default function AdminDashboard({
         body: JSON.stringify({
           CAL_COM_URL: calComUrl.trim(),
           CAL_ID_URL: calIdUrl.trim(),
+          WEBINAR_GG_URL: webinarGgUrl.trim(),
           CAL_EMBED_MODE: calEmbedMode,
           VIDEO_URL: videoUrl.trim(),
           UNLOCK_AT_PERCENT: Number(unlockAtPercent),
@@ -514,6 +517,7 @@ export default function AdminDashboard({
       if (json.settings) {
         setCalComUrl(json.settings.CAL_COM_URL);
         setCalIdUrl(json.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
+        setWebinarGgUrl(json.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
         setCalEmbedMode(json.settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
         setVideoUrl(json.settings.VIDEO_URL);
         setUnlockAtPercent(String(json.settings.UNLOCK_AT_PERCENT));
@@ -2154,6 +2158,17 @@ export default function AdminDashboard({
                           <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                         </a>
                       )}
+                      {webinarGgUrl.trim() && (
+                        <a
+                          href={webinarGgUrl.trim()}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-700 hover:text-violet-800 whitespace-nowrap"
+                        >
+                          <span>Test webinar.gg URL</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+                      )}
                     </div>
                   </div>
 
@@ -2201,6 +2216,26 @@ export default function AdminDashboard({
                         https://cal.id/rajivmehta/bizopp-meeting).
                       </p>
                     </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="setting-webinar-gg-url"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        webinar.gg Live Webinar Embed URL
+                      </label>
+                      <input
+                        id="setting-webinar-gg-url"
+                        type="url"
+                        required
+                        value={webinarGgUrl}
+                        onChange={(e) => setWebinarGgUrl(e.target.value)}
+                        placeholder="https://webinar.gg/embed/your-webinar-id"
+                        className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-700/20 focus:border-violet-700"
+                      />
+                      <p className="text-xs text-slate-500">
+                        Paste the public iframe embed URL from webinar.gg.
+                      </p>
+                    </div>
                   </div>
 
                   <div className="space-y-1.5">
@@ -2233,8 +2268,8 @@ export default function AdminDashboard({
                     </div>
                     <p className="text-xs text-slate-500">
                       {calEmbedMode === 'inline'
-                        ? 'Embeds both the Cal.com group webinar calendar and the Cal ID personal 1-on-1 calendar inside Step 3 (with new-tab fallback links).'
-                        : 'Opens the prefilled Cal.com and Cal ID booking pages directly in a new browser tab.'}
+                        ? 'Embeds the Cal ID personal calendar and webinar.gg live room inside Step 3 (with new-tab fallback links).'
+                        : 'Opens the Cal ID personal calendar and webinar.gg live room directly in a new browser tab.'}
                     </p>
                   </div>
 

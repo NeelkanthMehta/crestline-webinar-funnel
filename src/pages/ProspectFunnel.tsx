@@ -685,8 +685,55 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 </div>
               </dl>
 
+              {/* OPTION 2: LIVE WEBINAR (WEBINAR.GG) */}
+              <div id="webinar-gg-scheduler" className="space-y-3 pt-6 border-t border-slate-200/80">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm sm:text-base font-semibold text-slate-900">
+                      Option 2 · Live Webinar (webinar.gg)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Join the live webinar room when the scheduled session opens.
+                    </p>
+                  </div>
+                  <a
+                    href={config.WEBINAR_GG_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={handleBookingClick}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-violet-700 hover:text-violet-800 whitespace-nowrap"
+                  >
+                    <span>Open webinar.gg</span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  </a>
+                </div>
+
+                {config.CAL_EMBED_MODE === 'inline' ? (
+                  <div className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-hidden">
+                    <iframe
+                      src={config.WEBINAR_GG_URL}
+                      title="webinar.gg Live Webinar"
+                      style={{ width: '100%', height: '600px', border: 0 }}
+                      allow="camera; microphone; autoplay; picture-in-picture; fullscreen"
+                      allowFullScreen
+                    />
+                  </div>
+                ) : (
+                  <a
+                    href={config.WEBINAR_GG_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={handleBookingClick}
+                    className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-violet-700 hover:bg-violet-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-violet-700 whitespace-nowrap"
+                  >
+                    <span>Join Live Webinar</span>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
+                  </a>
+                )}
+              </div>
+
               {/* PERSONAL ONE-TO-ONE MEETING (CAL ID) */}
-              <div id="cal-id-scheduler" className="space-y-3 pt-1">
+              <div id="cal-id-scheduler" className="space-y-3 pt-6 border-t border-slate-200/80">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm sm:text-base font-semibold text-slate-900">

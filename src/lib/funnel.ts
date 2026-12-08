@@ -2,6 +2,7 @@ export interface PublicFunnelConfig {
   VIDEO_URL: string;
   CAL_COM_URL: string;
   CAL_ID_URL: string;
+  WEBINAR_GG_URL: string;
   CAL_EMBED_MODE: 'inline' | 'new_tab';
   WHATSAPP_NUMBER: string;
   PREFILLED_MESSAGE: string;
@@ -12,6 +13,7 @@ export const DEFAULT_FUNNEL_CONFIG: PublicFunnelConfig = {
   VIDEO_URL: 'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz',
   CAL_COM_URL: 'https://cal.com/bopp-meeting',
   CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
+  WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
   CAL_EMBED_MODE: 'inline',
   WHATSAPP_NUMBER: '919876543210',
   PREFILLED_MESSAGE: 'Hi! I want to register for the free live training webinar.',
@@ -164,6 +166,7 @@ export async function fetchPublicConfig(): Promise<PublicFunnelConfig> {
       VIDEO_URL: data.VIDEO_URL || DEFAULT_FUNNEL_CONFIG.VIDEO_URL,
       CAL_COM_URL: data.CAL_COM_URL || DEFAULT_FUNNEL_CONFIG.CAL_COM_URL,
       CAL_ID_URL: data.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL,
+      WEBINAR_GG_URL: data.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL,
       CAL_EMBED_MODE:
         data.CAL_EMBED_MODE === 'new_tab' || data.CAL_EMBED_MODE === 'inline'
           ? data.CAL_EMBED_MODE
