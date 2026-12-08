@@ -657,10 +657,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   <span>Training completed · Booking calendars unlocked</span>
                 </p>
                 <h2 id="step-3-heading" className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight text-balance">
-                  Schedule Your 1-on-1 Call
+                  Reserve Your Next Session
                 </h2>
                 <p className="text-sm text-slate-600 leading-relaxed">
-                  Schedule a personal one-to-one meeting on Cal ID. Your registration details are attached automatically.
+                  Choose the option that matches your location. Your registration details are attached automatically.
                 </p>
               </div>
 
@@ -685,121 +685,129 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 </div>
               </dl>
 
-              {/* OPTION 2: LIVE WEBINAR (WEBINAR.GG) */}
-              <div id="webinar-gg-scheduler" className="space-y-3 pt-6 border-t border-slate-200/80">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* OPTION 1: CAL ID · I AM IN MUMBAI */}
+              <details id="cal-id-scheduler" open className="group rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <summary className="cursor-pointer list-none px-4 py-4 sm:px-5 flex items-start justify-between gap-3 [&::-webkit-details-marker]:hidden">
                   <div>
-                    <h3 className="text-sm sm:text-base font-semibold text-slate-900">
-                      Option 2 · Live Webinar (webinar.gg)
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Join the live webinar room when the scheduled session opens.
-                    </p>
+                    <p className="text-xs font-medium text-[#1463E8] mb-1">Option 1 · Cal ID</p>
+                    <h3 className="text-base sm:text-lg font-semibold text-slate-900">I am in Mumbai</h3>
+                    <p className="mt-1 text-xs text-slate-500">Book a personal 1-on-1 meeting with Rajiv Mehta.</p>
                   </div>
-                  <a
-                    href={config.WEBINAR_GG_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={handleBookingClick}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-violet-700 hover:text-violet-800 whitespace-nowrap"
-                  >
-                    <span>Open webinar.gg</span>
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                  </a>
-                </div>
+                  <span className="mt-1 text-xs font-medium text-slate-500 group-open:hidden shrink-0">Expand</span>
+                  <span className="mt-1 text-xs font-medium text-slate-500 hidden group-open:inline shrink-0">Collapse</span>
+                </summary>
 
-                {config.CAL_EMBED_MODE === 'inline' ? (
-                  <div className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-hidden">
-                    <iframe
-                      src={config.WEBINAR_GG_URL}
-                      title="webinar.gg Live Webinar"
-                      style={{ width: '100%', height: '600px', border: 0 }}
-                      allow="camera; microphone; autoplay; picture-in-picture; fullscreen"
-                      allowFullScreen
-                    />
-                  </div>
-                ) : (
-                  <a
-                    href={config.WEBINAR_GG_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={handleBookingClick}
-                    className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-violet-700 hover:bg-violet-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-violet-700 whitespace-nowrap"
-                  >
-                    <span>Join Live Webinar</span>
-                    <ArrowRight className="w-4 h-4 shrink-0" />
-                  </a>
-                )}
-              </div>
-
-              {/* PERSONAL ONE-TO-ONE MEETING (CAL ID) */}
-              <div id="cal-id-scheduler" className="space-y-3 pt-6 border-t border-slate-200/80">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm sm:text-base font-semibold text-slate-900">
-                      Personal One-to-One Meeting (Cal ID)
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Prefer a personal 1-on-1 conversation? Pick a direct slot with Rajiv Mehta.
-                    </p>
-                  </div>
-                  <a
-                    href={buildCalIdUrl()}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={handleBookingClick}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[#1463E8] hover:text-[#1154C6] whitespace-nowrap"
-                  >
-                    <span>Open Cal ID link</span>
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                  </a>
-                </div>
-
-                {config.CAL_EMBED_MODE === 'inline' ? (
-                  <div className="space-y-2.5">
-                    <div className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-hidden">
-                      <CalIdBooking
-                        key={calIdLink}
-                        calLink={calIdLink}
-                        height={640}
-                        name={submittedLead.name}
-                        notes={buildCalNotes()}
-                        onInteraction={handleBookingClick}
-                      />
-                    </div>
-                    <p className="text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        Public link:{' '}
-                        <a
-                          href={calIdPublicUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={handleBookingClick}
-                          className="font-mono text-[#1463E8] hover:underline break-all"
-                        >
-                          {calIdPublicUrl}
-                        </a>
-                      </span>
-                    </p>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
+                <div className="space-y-3 px-4 pb-4 sm:px-5 sm:pb-5 border-t border-slate-100 pt-4">
+                  <div className="flex justify-end">
                     <a
                       href={buildCalIdUrl()}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={handleBookingClick}
-                      className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-[#1463E8] hover:bg-[#1154C6] active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#1463E8] whitespace-nowrap"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#1463E8] hover:text-[#1154C6] whitespace-nowrap"
                     >
-                      <span>Book Personal 1-on-1 Meeting</span>
+                      <span>Open Cal ID link</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    </a>
+                  </div>
+
+                  {config.CAL_EMBED_MODE === 'inline' ? (
+                    <div className="space-y-2.5">
+                      <div className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-hidden">
+                        <CalIdBooking
+                          key={calIdLink}
+                          calLink={calIdLink}
+                          height={640}
+                          name={submittedLead.name}
+                          notes={buildCalNotes()}
+                          onInteraction={handleBookingClick}
+                        />
+                      </div>
+                      <p className="text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          Public link:{' '}
+                          <a
+                            href={calIdPublicUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={handleBookingClick}
+                            className="font-mono text-[#1463E8] hover:underline break-all"
+                          >
+                            {calIdPublicUrl}
+                          </a>
+                        </span>
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <a
+                        href={buildCalIdUrl()}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={handleBookingClick}
+                        className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-[#1463E8] hover:bg-[#1154C6] active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#1463E8] whitespace-nowrap"
+                      >
+                        <span>Book Personal 1-on-1 Meeting</span>
+                        <ArrowRight className="w-4 h-4 shrink-0" />
+                      </a>
+                      <p className="text-xs text-center text-slate-500">
+                        Opens the live Cal ID booking page ({calIdPublicUrl}) in a new tab.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </details>
+
+              {/* OPTION 2: WEBINAR.GG · I AM OUT OF MUMBAI */}
+              <details id="webinar-gg-scheduler" className="group rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <summary className="cursor-pointer list-none px-4 py-4 sm:px-5 flex items-start justify-between gap-3 [&::-webkit-details-marker]:hidden">
+                  <div>
+                    <p className="text-xs font-medium text-violet-700 mb-1">Option 2 · webinar.gg</p>
+                    <h3 className="text-base sm:text-lg font-semibold text-slate-900">I am out of Mumbai</h3>
+                    <p className="mt-1 text-xs text-slate-500">Join the live webinar room when the scheduled session opens.</p>
+                  </div>
+                  <span className="mt-1 text-xs font-medium text-slate-500 group-open:hidden shrink-0">Expand</span>
+                  <span className="mt-1 text-xs font-medium text-slate-500 hidden group-open:inline shrink-0">Collapse</span>
+                </summary>
+
+                <div className="space-y-3 px-4 pb-4 sm:px-5 sm:pb-5 border-t border-slate-100 pt-4">
+                  <div className="flex justify-end">
+                    <a
+                      href={config.WEBINAR_GG_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={handleBookingClick}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-violet-700 hover:text-violet-800 whitespace-nowrap"
+                    >
+                      <span>Open webinar.gg</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    </a>
+                  </div>
+
+                  {config.CAL_EMBED_MODE === 'inline' ? (
+                    <div className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-hidden">
+                      <iframe
+                        src={config.WEBINAR_GG_URL}
+                        title="webinar.gg Live Webinar"
+                        style={{ width: '100%', height: '600px', border: 0 }}
+                        allow="camera; microphone; autoplay; picture-in-picture; fullscreen"
+                        allowFullScreen
+                      />
+                    </div>
+                  ) : (
+                    <a
+                      href={config.WEBINAR_GG_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={handleBookingClick}
+                      className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-violet-700 hover:bg-violet-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-violet-700 whitespace-nowrap"
+                    >
+                      <span>Join Live Webinar</span>
                       <ArrowRight className="w-4 h-4 shrink-0" />
                     </a>
-                    <p className="text-xs text-center text-slate-500">
-                      Opens the live Cal ID booking page ({calIdPublicUrl}) in a new tab.
-                    </p>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              </details>
             </section>
           )}
 
