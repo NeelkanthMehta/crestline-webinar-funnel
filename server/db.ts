@@ -470,6 +470,7 @@ export interface SavedFunnelSettings {
   cal_com_url?: string;
   cal_id_url?: string;
   webinar_gg_url?: string;
+  webinar_gg_series_id?: string;
   webinar_gg_slot_1_id?: string;
   webinar_gg_slot_1_label?: string;
   webinar_gg_slot_2_id?: string;
@@ -485,6 +486,7 @@ const SETTINGS_KEYS = [
   'funnel_cal_com_url',
   'funnel_cal_id_url',
   'funnel_webinar_gg_url',
+  'webinar_gg_series_id',
   'webinar_gg_slot_1_id',
   'webinar_gg_slot_1_label',
   'webinar_gg_slot_2_id',
@@ -511,6 +513,7 @@ export async function getSavedFunnelSettings(): Promise<SavedFunnelSettings> {
     cal_com_url: map.get('funnel_cal_com_url') || undefined,
     cal_id_url: map.get('funnel_cal_id_url') || undefined,
     webinar_gg_url: map.get('funnel_webinar_gg_url') || undefined,
+    webinar_gg_series_id: map.get('webinar_gg_series_id') || undefined,
     webinar_gg_slot_1_id: map.get('webinar_gg_slot_1_id') || undefined,
     webinar_gg_slot_1_label: map.get('webinar_gg_slot_1_label') || undefined,
     webinar_gg_slot_2_id: map.get('webinar_gg_slot_2_id') || undefined,
@@ -541,6 +544,9 @@ export async function saveFunnelSettings(settings: SavedFunnelSettings): Promise
     }
     if (settings.webinar_gg_url !== undefined) {
       await client.query(upsertSql, ['funnel_webinar_gg_url', settings.webinar_gg_url]);
+    }
+    if (settings.webinar_gg_series_id !== undefined) {
+      await client.query(upsertSql, ['webinar_gg_series_id', settings.webinar_gg_series_id]);
     }
     if (settings.webinar_gg_slot_1_id !== undefined) {
       await client.query(upsertSql, ['webinar_gg_slot_1_id', settings.webinar_gg_slot_1_id]);

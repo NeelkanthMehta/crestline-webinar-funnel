@@ -1,6 +1,7 @@
 # Dependencies & caches
 node_modules/
 .vite/
+.vite-temp/
 .cache/
 .eslintcache
 .npm/
@@ -62,10 +63,12 @@ lerna-debug.log*
 tmp/
 temp/
 *.tmp
+*.ics
 
 # AI Studio & local agent session artifacts
 .aistudio/
 .antigravity/
+.gemini/
 .claude/settings.local.json
 
 # Editor & OS files

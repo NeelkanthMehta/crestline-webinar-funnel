@@ -164,6 +164,9 @@ export default function AdminDashboard({
   const [calComUrl, setCalComUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_COM_URL);
   const [calIdUrl, setCalIdUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
   const [webinarGgUrl, setWebinarGgUrl] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
+  const [webinarSeriesId, setWebinarSeriesId] = useState(
+    DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SERIES_ID
+  );
   const [webinarSlot1Id, setWebinarSlot1Id] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_ID);
   const [webinarSlot1Label, setWebinarSlot1Label] = useState(
     DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
@@ -288,6 +291,7 @@ export default function AdminDashboard({
           setCalComUrl(cfgJson.settings.CAL_COM_URL);
           setCalIdUrl(cfgJson.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
           setWebinarGgUrl(cfgJson.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
+          setWebinarSeriesId(cfgJson.settings.WEBINAR_GG_SERIES_ID || '');
           setWebinarSlot1Id(cfgJson.settings.WEBINAR_GG_SLOT_1_ID || '');
           setWebinarSlot1Label(
             cfgJson.settings.WEBINAR_GG_SLOT_1_LABEL ||
@@ -513,6 +517,7 @@ export default function AdminDashboard({
           CAL_COM_URL: calComUrl.trim(),
           CAL_ID_URL: calIdUrl.trim(),
           WEBINAR_GG_URL: webinarGgUrl.trim(),
+          WEBINAR_GG_SERIES_ID: webinarSeriesId.trim(),
           WEBINAR_GG_SLOT_1_ID: webinarSlot1Id.trim(),
           WEBINAR_GG_SLOT_1_LABEL: webinarSlot1Label.trim(),
           WEBINAR_GG_SLOT_2_ID: webinarSlot2Id.trim(),
@@ -540,6 +545,7 @@ export default function AdminDashboard({
         setCalComUrl(json.settings.CAL_COM_URL);
         setCalIdUrl(json.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
         setWebinarGgUrl(json.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
+        setWebinarSeriesId(json.settings.WEBINAR_GG_SERIES_ID || '');
         setWebinarSlot1Id(json.settings.WEBINAR_GG_SLOT_1_ID || '');
         setWebinarSlot1Label(
           json.settings.WEBINAR_GG_SLOT_1_LABEL ||
@@ -2270,16 +2276,33 @@ export default function AdminDashboard({
                     </div>
                   </div>
 
-                  {/* Webinar.gg Two-Slot One-Click Registration Settings */}
+                  {/* Webinar.gg Recurring Series & Two-Slot Registration Settings */}
                   <div className="pt-2 border-t border-slate-200/80 space-y-4">
                     <div>
                       <h3 className="text-sm font-semibold text-slate-900">
-                        Webinar.gg Two-Slot Registration (Step 3 Group Webinar)
+                        Webinar.gg Recurring Scheduler &amp; Two-Slot Registration (Step 3 Group Webinar)
                       </h3>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Configure the two pre-recorded Webinar.gg slot paths/IDs and labels shown as radio cards in Step 3. Set{' '}
-                        <span className="font-mono text-slate-700">WEBINAR_GG_API_TOKEN</span> in server environment variables.
+                        Enter a Webinar.gg Recurring Series ID to dynamically list the next 2 upcoming occurrences with one-time join tokens. Set{' '}
+                        <span className="font-mono text-slate-700">WEBINAR_GG_TOKEN</span> in server environment variables. Slot 1 &amp; Slot 2 below act as static fallbacks when no Series ID is set.
                       </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="setting-webinar-series-id"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Recurring Series ID (Dynamic Next-2 Scheduler)
+                      </label>
+                      <input
+                        id="setting-webinar-series-id"
+                        type="text"
+                        value={webinarSeriesId}
+                        onChange={(e) => setWebinarSeriesId(e.target.value)}
+                        placeholder="e.g. cmxehyzgn00svs60yw3xnlrto (from GET /api/v1/webinar/)"
+                        className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-700/20 focus:border-violet-700"
+                      />
                     </div>
 
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

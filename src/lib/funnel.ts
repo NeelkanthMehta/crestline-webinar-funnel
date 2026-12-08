@@ -3,6 +3,7 @@ export interface PublicFunnelConfig {
   CAL_COM_URL: string;
   CAL_ID_URL: string;
   WEBINAR_GG_URL: string;
+  WEBINAR_GG_SERIES_ID: string;
   WEBINAR_GG_SLOT_1_ID: string;
   WEBINAR_GG_SLOT_1_LABEL: string;
   WEBINAR_GG_SLOT_2_ID: string;
@@ -13,11 +14,21 @@ export interface PublicFunnelConfig {
   UNLOCK_AT_PERCENT: number;
 }
 
+export interface WebinarOptionItem {
+  webinarId: string;
+  dateTime: string | null;
+  timezone: string;
+  url: string | null;
+  label?: string;
+  slot?: 'slot_1' | 'slot_2';
+}
+
 export const DEFAULT_FUNNEL_CONFIG: PublicFunnelConfig = {
   VIDEO_URL: 'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz',
   CAL_COM_URL: 'https://cal.com/bopp-meeting',
   CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
   WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
+  WEBINAR_GG_SERIES_ID: '',
   WEBINAR_GG_SLOT_1_ID: '',
   WEBINAR_GG_SLOT_1_LABEL: 'Today at 7:00 PM IST',
   WEBINAR_GG_SLOT_2_ID: '',
@@ -177,6 +188,10 @@ export async function fetchPublicConfig(): Promise<PublicFunnelConfig> {
       CAL_COM_URL: data.CAL_COM_URL || DEFAULT_FUNNEL_CONFIG.CAL_COM_URL,
       CAL_ID_URL: data.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL,
       WEBINAR_GG_URL: data.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL,
+      WEBINAR_GG_SERIES_ID:
+        typeof data.WEBINAR_GG_SERIES_ID === 'string'
+          ? data.WEBINAR_GG_SERIES_ID
+          : DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SERIES_ID,
       WEBINAR_GG_SLOT_1_ID:
         typeof data.WEBINAR_GG_SLOT_1_ID === 'string'
           ? data.WEBINAR_GG_SLOT_1_ID

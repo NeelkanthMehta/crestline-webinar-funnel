@@ -9,6 +9,7 @@ import {
   type PublicFunnelConfig,
   sendTelemetryEvent,
   type UrlContext,
+  type WebinarOptionItem,
 } from '../lib/funnel';
 
 interface ProspectFunnelProps {
@@ -27,9 +28,23 @@ interface SubmittedLead {
 }
 
 interface WebinarConfirmation {
-  slot: 'slot_1' | 'slot_2';
+  slot: 'slot_1' | 'slot_2' | 'series';
   slotLabel: string;
   joinUrl: string | null;
+  dateTime?: string | null;
+}
+
+function formatLocalWebinarDate(dateTimeIso: string): string {
+  const parsed = new Date(dateTimeIso);
+  if (Number.isNaN(parsed.getTime())) return dateTimeIso;
+  return parsed.toLocaleString([], {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  });
 }
 
 function escapeIcsText(raw: string): string {
@@ -90,8 +105,15 @@ function inferWebinarStartDate(slotLabel: string): Date {
   return fallback;
 }
 
-function downloadWebinarIcs(slotLabel: string, joinUrl: string | null, attendeeName: string): void {
-  const start = inferWebinarStartDate(slotLabel);
+function downloadWebinarIcs(
+  slotLabel: string,
+  joinUrl: string | null,
+  attendeeName: string,
+  dateTimeIso?: string | null
+): void {
+  const parsedIso = dateTimeIso ? new Date(dateTimeIso) : null;
+  const start =
+    parsedIso && !Number.isNaN(parsedIso.getTime()) ? parsedIso : inferWebinarStartDate(slotLabel);
   const end = new Date(start.getTime() + 45 * 60 * 1000);
   const now = new Date();
   const uid = `webinar-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}@rajivs-forever`;
@@ -167,6 +189,12 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [videoLoadError, setVideoLoadError] = useState(false);
 
   const [selectedSlot, setSelectedSlot] = useState<'slot_1' | 'slot_2'>('slot_1');
+  const [webinarOptionsMode, setWebinarOptionsMode] = useState<'series' | 'static'>('static');
+  const [webinarOptions, setWebinarOptions] = useState<WebinarOptionItem[]>([]);
+  const [webinarOptionsLoading, setWebinarOptionsLoading] = useState(false);
+  const [webinarOptionsError, setWebinarOptionsError] = useState('');
+  const [selectedWebinarId, setSelectedWebinarId] = useState('');
+  const [showLiveRoomEmbed, setShowLiveRoomEmbed] = useState(false);
   const [webinarEmail, setWebinarEmail] = useState(urlContext.email);
   const [webinarSubmitting, setWebinarSubmitting] = useState(false);
   const [webinarError, setWebinarError] = useState('');
@@ -206,6 +234,69 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       setSelectedSlot('slot_2');
     }
   }, [config.WEBINAR_GG_SLOT_1_ID, config.WEBINAR_GG_SLOT_2_ID]);
+
+  // Fetch upcoming Webinar.gg recurring series options when Step 3 unlocks
+  useEffect(() => {
+    if (step !== 3) return;
+    let cancelled = false;
+
+    const loadWebinarOptions = async () => {
+      setWebinarOptionsLoading(true);
+      setWebinarOptionsError('');
+      try {
+        const res = await fetch('/api/webinar/options');
+        const data = (await res.json()) as {
+          mode?: 'series' | 'static';
+          sessions?: WebinarOptionItem[];
+          error?: string;
+        };
+        if (cancelled) return;
+        if (!res.ok) {
+          setWebinarOptionsError(data.error || 'Could not load upcoming webinar sessions.');
+          return;
+        }
+        const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+        const mode = data.mode === 'series' ? 'series' : 'static';
+        setWebinarOptionsMode(mode);
+        setWebinarOptions(sessions);
+        if (mode === 'series' && sessions.length > 0) {
+          setSelectedWebinarId((prev) =>
+            sessions.some((s) => s.webinarId === prev) ? prev : sessions[0].webinarId
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          setWebinarOptionsError('Unable to load live webinar times right now.');
+        }
+      } finally {
+        if (!cancelled) {
+          setWebinarOptionsLoading(false);
+        }
+      }
+    };
+
+    void loadWebinarOptions();
+    return () => {
+      cancelled = true;
+    };
+  }, [step, config.WEBINAR_GG_SERIES_ID]);
+
+  // Listen to parent-child postMessage events when the Webinar.gg live room iframe is open
+  useEffect(() => {
+    if (!showLiveRoomEmbed || !webinarConfirmation?.joinUrl) return;
+    const handleMessage = (event: MessageEvent) => {
+      if (!event.origin.endsWith('webinar.gg')) return;
+      if (
+        event.data &&
+        typeof event.data === 'object' &&
+        (event.data as { type?: string }).type === 'webinar:ended'
+      ) {
+        setShowLiveRoomEmbed(false);
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [showLiveRoomEmbed, webinarConfirmation?.joinUrl]);
 
   // Fire LPV (Landing Page View) telemetry once on load
   useEffect(() => {
@@ -439,24 +530,42 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       return;
     }
 
+    const isDynamicSeries = webinarOptionsMode === 'series' && webinarOptions.length > 0;
+    if (isDynamicSeries && !selectedWebinarId) {
+      setWebinarError('Please choose an upcoming webinar session.');
+      return;
+    }
+
     setWebinarSubmitting(true);
     try {
-      const res = await fetch('/api/webinar-register', {
+      const res = await fetch('/api/webinar/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          leadId: submittedLead.leadId,
-          sessionId: sessionIdRef.current,
-          name: submittedLead.name,
-          phone: submittedLead.phone,
-          email: cleanEmail || undefined,
-          slot: selectedSlot,
-        }),
+        body: JSON.stringify(
+          isDynamicSeries
+            ? {
+                leadId: submittedLead.leadId,
+                sessionId: sessionIdRef.current,
+                name: submittedLead.name,
+                phone: submittedLead.phone,
+                email: cleanEmail || undefined,
+                webinarId: selectedWebinarId,
+              }
+            : {
+                leadId: submittedLead.leadId,
+                sessionId: sessionIdRef.current,
+                name: submittedLead.name,
+                phone: submittedLead.phone,
+                email: cleanEmail || undefined,
+                slot: selectedSlot,
+              }
+        ),
       });
       const data = (await res.json()) as {
         success?: boolean;
         slotLabel?: string;
         joinUrl?: string | null;
+        dateTime?: string | null;
         error?: string;
       };
       if (!res.ok || !data.success) {
@@ -465,14 +574,23 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       }
 
       bookingClickSentRef.current = true;
-      setWebinarConfirmation({
-        slot: selectedSlot,
-        slotLabel:
-          data.slotLabel ||
+      setShowLiveRoomEmbed(false);
+      const selectedSession = isDynamicSeries
+        ? webinarOptions.find((s) => s.webinarId === selectedWebinarId)
+        : undefined;
+      const resolvedDateTime = data.dateTime || selectedSession?.dateTime || null;
+      const localizedLabel = resolvedDateTime
+        ? formatLocalWebinarDate(resolvedDateTime)
+        : data.slotLabel ||
           (selectedSlot === 'slot_1'
             ? config.WEBINAR_GG_SLOT_1_LABEL
-            : config.WEBINAR_GG_SLOT_2_LABEL),
+            : config.WEBINAR_GG_SLOT_2_LABEL);
+
+      setWebinarConfirmation({
+        slot: isDynamicSeries ? 'series' : selectedSlot,
+        slotLabel: localizedLabel,
         joinUrl: data.joinUrl || null,
+        dateTime: resolvedDateTime,
       });
     } catch {
       setWebinarError('Network error while reserving your webinar seat. Please try again.');
@@ -985,7 +1103,8 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             downloadWebinarIcs(
                               webinarConfirmation.slotLabel,
                               webinarConfirmation.joinUrl,
-                              submittedLead.name
+                              submittedLead.name,
+                              webinarConfirmation.dateTime
                             )
                           }
                           className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl border border-emerald-700/30 bg-white hover:bg-emerald-50 text-emerald-950 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
@@ -994,6 +1113,29 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           <span>Add to Calendar (.ics)</span>
                         </button>
                       </div>
+
+                      {webinarConfirmation.joinUrl && config.CAL_EMBED_MODE === 'inline' && (
+                        <div className="space-y-3">
+                          <button
+                            type="button"
+                            onClick={() => setShowLiveRoomEmbed((prev) => !prev)}
+                            className="text-xs font-semibold text-violet-700 hover:text-violet-800 underline underline-offset-2"
+                          >
+                            {showLiveRoomEmbed ? 'Hide Embedded Live Room' : 'Preview / Join Live Room Inline'}
+                          </button>
+
+                          {showLiveRoomEmbed && (
+                            <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-950">
+                              <iframe
+                                title="Webinar.gg Live Room"
+                                src={webinarConfirmation.joinUrl}
+                                className="w-full h-[460px] border-0"
+                                allow="camera; microphone; fullscreen; autoplay; clipboard-write"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {!webinarConfirmation.joinUrl && (
                         <p className="text-xs text-emerald-900/90">
@@ -1007,72 +1149,133 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                         <legend className="text-xs font-medium text-slate-700 mb-1.5">
                           Choose Your Webinar Time Slot
                         </legend>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          {(
-                            [
-                              {
-                                id: 'slot_1' as const,
-                                title: 'Slot 1',
-                                label: config.WEBINAR_GG_SLOT_1_LABEL,
-                                configured: Boolean(config.WEBINAR_GG_SLOT_1_ID),
-                                otherConfigured: Boolean(config.WEBINAR_GG_SLOT_2_ID),
-                              },
-                              {
-                                id: 'slot_2' as const,
-                                title: 'Slot 2',
-                                label: config.WEBINAR_GG_SLOT_2_LABEL,
-                                configured: Boolean(config.WEBINAR_GG_SLOT_2_ID),
-                                otherConfigured: Boolean(config.WEBINAR_GG_SLOT_1_ID),
-                              },
-                            ]
-                          ).map((option) => {
-                            const isSelected = selectedSlot === option.id;
-                            const isDisabled = !option.configured && option.otherConfigured;
-                            return (
-                              <label
-                                key={option.id}
-                                className={`relative flex items-start gap-3 rounded-xl border p-3.5 transition-colors ${
-                                  isDisabled
-                                    ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
-                                    : isSelected
-                                      ? 'border-violet-700 bg-violet-50/60 ring-1 ring-violet-700/20 cursor-pointer'
-                                      : 'border-slate-200 bg-white hover:border-slate-300 cursor-pointer'
-                                }`}
-                              >
-                                <input
-                                  type="radio"
-                                  name="webinar-slot"
-                                  value={option.id}
-                                  checked={isSelected}
-                                  disabled={isDisabled}
-                                  onChange={() => {
-                                    setSelectedSlot(option.id);
-                                    setWebinarError('');
-                                  }}
-                                  className="sr-only"
-                                />
-                                <span
-                                  aria-hidden="true"
-                                  className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                        {webinarOptionsLoading && webinarOptions.length === 0 ? (
+                          <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+                            <Loader2 className="w-4 h-4 animate-spin text-violet-700 shrink-0" />
+                            <span>Loading upcoming webinar times in your local timezone...</span>
+                          </div>
+                        ) : webinarOptionsMode === 'series' && webinarOptions.length > 0 ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            {webinarOptions.map((session, idx) => {
+                              const isSelected = selectedWebinarId === session.webinarId;
+                              const formattedTime = session.dateTime
+                                ? formatLocalWebinarDate(session.dateTime)
+                                : session.label || `Session ${idx + 1}`;
+                              return (
+                                <label
+                                  key={session.webinarId}
+                                  className={`relative flex items-start gap-3 rounded-xl border p-3.5 transition-colors cursor-pointer ${
                                     isSelected
-                                      ? 'border-violet-700 bg-violet-700'
-                                      : 'border-slate-300 bg-white'
+                                      ? 'border-violet-700 bg-violet-50/60 ring-1 ring-violet-700/20'
+                                      : 'border-slate-200 bg-white hover:border-slate-300'
                                   }`}
                                 >
-                                  {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
-                                </span>
-                                <span className="min-w-0 space-y-0.5">
-                                  <span className="block text-[11px] font-medium uppercase tracking-wide text-violet-700">
-                                    {option.title}
+                                  <input
+                                    type="radio"
+                                    name="webinar-slot"
+                                    value={session.webinarId}
+                                    checked={isSelected}
+                                    onChange={() => {
+                                      setSelectedWebinarId(session.webinarId);
+                                      setWebinarError('');
+                                    }}
+                                    className="sr-only"
+                                  />
+                                  <span
+                                    aria-hidden="true"
+                                    className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                                      isSelected
+                                        ? 'border-violet-700 bg-violet-700'
+                                        : 'border-slate-300 bg-white'
+                                    }`}
+                                  >
+                                    {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
                                   </span>
-                                  <span className="block text-sm font-semibold text-slate-900">
-                                    {option.label}
+                                  <span className="min-w-0 space-y-0.5">
+                                    <span className="block text-[11px] font-medium uppercase tracking-wide text-violet-700">
+                                      Session {idx + 1}
+                                    </span>
+                                    <span className="block text-sm font-semibold text-slate-900">
+                                      {formattedTime}
+                                    </span>
                                   </span>
-                                </span>
-                              </label>
-                            );
-                          })}
-                        </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <>
+                            {webinarOptionsError && (
+                              <p className="text-xs text-amber-700 mb-1">{webinarOptionsError}</p>
+                            )}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              {(
+                                [
+                                  {
+                                    id: 'slot_1' as const,
+                                    title: 'Slot 1',
+                                    label: config.WEBINAR_GG_SLOT_1_LABEL,
+                                    configured: Boolean(config.WEBINAR_GG_SLOT_1_ID),
+                                    otherConfigured: Boolean(config.WEBINAR_GG_SLOT_2_ID),
+                                  },
+                                  {
+                                    id: 'slot_2' as const,
+                                    title: 'Slot 2',
+                                    label: config.WEBINAR_GG_SLOT_2_LABEL,
+                                    configured: Boolean(config.WEBINAR_GG_SLOT_2_ID),
+                                    otherConfigured: Boolean(config.WEBINAR_GG_SLOT_1_ID),
+                                  },
+                                ]
+                              ).map((option) => {
+                                const isSelected = selectedSlot === option.id;
+                                const isDisabled = !option.configured && option.otherConfigured;
+                                return (
+                                  <label
+                                    key={option.id}
+                                    className={`relative flex items-start gap-3 rounded-xl border p-3.5 transition-colors ${
+                                      isDisabled
+                                        ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
+                                        : isSelected
+                                          ? 'border-violet-700 bg-violet-50/60 ring-1 ring-violet-700/20 cursor-pointer'
+                                          : 'border-slate-200 bg-white hover:border-slate-300 cursor-pointer'
+                                    }`}
+                                  >
+                                    <input
+                                      type="radio"
+                                      name="webinar-slot"
+                                      value={option.id}
+                                      checked={isSelected}
+                                      disabled={isDisabled}
+                                      onChange={() => {
+                                        setSelectedSlot(option.id);
+                                        setWebinarError('');
+                                      }}
+                                      className="sr-only"
+                                    />
+                                    <span
+                                      aria-hidden="true"
+                                      className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                                        isSelected
+                                          ? 'border-violet-700 bg-violet-700'
+                                          : 'border-slate-300 bg-white'
+                                      }`}
+                                    >
+                                      {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                    </span>
+                                    <span className="min-w-0 space-y-0.5">
+                                      <span className="block text-[11px] font-medium uppercase tracking-wide text-violet-700">
+                                        {option.title}
+                                      </span>
+                                      <span className="block text-sm font-semibold text-slate-900">
+                                        {option.label}
+                                      </span>
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </>
+                        )}
                       </fieldset>
 
                       <div className="space-y-1.5">
