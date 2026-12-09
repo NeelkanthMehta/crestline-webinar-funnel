@@ -196,18 +196,16 @@ export async function createWebinarJoinToken(params: {
   }
 }
 
-/**
- * Best-effort sync to Webinar.gg's official invited roster (/webinar/:webinarId/invite).
- * Non-fatal so one-click join-token links remain available if roster sync rejects duplicates.
- */
-export async function syncWebinarInviteRoster(params: {
+export async function inviteWebinarAttendee(params: {
   webinarId: string;
   firstName: string;
   lastName: string;
   email: string;
-}): Promise<void> {
+}): Promise<unknown> {
   const token = getWebinarGgToken();
-  if (!token) return;
+  if (!token) {
+    throw new Error('WEBINAR_GG_TOKEN is not configured on the server.');
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5_000);
@@ -225,16 +223,42 @@ export async function syncWebinarInviteRoster(params: {
         signal: controller.signal,
       }
     );
-    if (!res.ok) {
-      const bodyText = await res.text();
-      console.warn(
-        `[Webinar.gg Roster Sync] HTTP ${res.status} for ${params.webinarId}:`,
-        bodyText.slice(0, 200)
-      );
+
+    const rawBody = await res.text();
+    let payload: unknown = null;
+    try {
+      payload = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      payload = null;
     }
-  } catch (err) {
-    console.warn('[Webinar.gg Roster Sync] Skipped gracefully:', (err as Error).message);
+
+    if (!res.ok) {
+      const error =
+        payload && typeof payload === 'object' && 'error' in payload
+          ? (payload as { error?: unknown }).error
+          : null;
+      throw new Error(formatApiError(error, `Webinar.gg invite failed (HTTP ${res.status}).`));
+    }
+
+    return payload;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * Best-effort sync to Webinar.gg's official invited roster (/webinar/:webinarId/invite).
+ * Non-fatal so one-click join-token links remain available if roster sync rejects duplicates.
+ */
+export async function syncWebinarInviteRoster(params: {
+  webinarId: string;
+  firstName: string;
+  lastName: string;
+  email: string;
+}): Promise<void> {
+  try {
+    await inviteWebinarAttendee(params);
+  } catch (err) {
+    console.warn('[Webinar.gg Roster Sync] Skipped gracefully:', (err as Error).message);
   }
 }

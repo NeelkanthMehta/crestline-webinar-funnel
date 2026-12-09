@@ -38,6 +38,7 @@ import {
   createWebinarJoinToken,
   fetchSeriesFutureOccurrences,
   getWebinarGgToken,
+  inviteWebinarAttendee,
   isValidWebinarOccurrenceId,
   isValidWebinarSeriesId,
   syncWebinarInviteRoster,
@@ -1023,55 +1024,33 @@ async function startServer() {
         return;
       }
 
-      const inviteUrl = `https://webinar.gg${webinarPath}/invite`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10_000);
+      const webinarId = webinarPath.split('/').filter(Boolean).pop() || '';
+      if (!isValidWebinarOccurrenceId(webinarId)) {
+        res.status(400).json({
+          error: 'This webinar time slot has an invalid Webinar.gg ID. Please try another option.',
+        });
+        return;
+      }
+
       let invitePayload: unknown = null;
 
       try {
-        const inviteRes = await fetch(inviteUrl, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            firstName,
-            lastName,
-            email: resolvedEmail,
-          }),
-          signal: controller.signal,
+        invitePayload = await inviteWebinarAttendee({
+          webinarId,
+          firstName,
+          lastName,
+          email: resolvedEmail,
         });
-
-        const rawText = await inviteRes.text();
-        try {
-          invitePayload = rawText ? JSON.parse(rawText) : null;
-        } catch {
-          invitePayload = null;
-        }
-
-        if (!inviteRes.ok) {
-          console.warn(
-            `[Webinar.gg Invite] HTTP ${inviteRes.status} for ${webinarPath}:`,
-            rawText.slice(0, 300)
-          );
-          res.status(502).json({
-            error: 'Could not complete Webinar.gg registration. Please try again shortly.',
-          });
-          return;
-        }
       } catch (err) {
-        console.warn('[Webinar.gg Invite] Request failed:', (err as Error).message);
+        console.warn(`[Webinar.gg Invite] Request failed for ${webinarId}:`, (err as Error).message);
         res.status(502).json({
-          error: 'Could not reach Webinar.gg to reserve your seat. Please try again.',
+          error: 'Could not complete Webinar.gg registration. Please try again shortly.',
         });
         return;
-      } finally {
-        clearTimeout(timer);
       }
 
       joinUrl = extractWebinarGgJoinUrl(invitePayload);
-      storedWebinarId = webinarPath;
+      storedWebinarId = webinarId;
     }
 
     const now = new Date().toISOString();
