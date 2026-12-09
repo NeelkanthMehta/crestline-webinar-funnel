@@ -23,6 +23,19 @@ export interface WebinarOptionItem {
   slot?: 'slot_1' | 'slot_2';
 }
 
+export interface UpcomingWebinarItem {
+  id: string;
+  webinarId: string;
+  title: string;
+  label: string;
+  dateTime: string;
+  startUtc: string;
+  startIst: string;
+  timezone: string;
+  url: string;
+  status?: string;
+}
+
 export const DEFAULT_FUNNEL_CONFIG: PublicFunnelConfig = {
   VIDEO_URL: 'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz',
   CAL_COM_URL: 'https://cal.com/bopp-meeting',

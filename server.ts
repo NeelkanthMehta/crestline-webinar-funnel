@@ -3,23 +3,23 @@ import crypto from 'crypto';
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
-import type { PoolClient } from 'pg';
 import {
   type AssignmentMode,
   classifyAgeBracket,
   classifyCityTier,
   closePool,
-  type DownlineRecord,
   findMatchingSponsorDownline,
   getAssignmentMode,
   getSavedFunnelSettings,
   initDb,
   isValidSponsorCode,
   isValidTwelveDigitId,
+  type MatchedLeadBookingRow,
   normalizeRefId,
   parseBrowserEnv,
-  pickCampaignFallbackDownline,
+  postToMakeWebhook,
   query,
+  resolveLeadBookingRouting,
   sanitizeUtm,
   saveFunnelSettings,
   setAssignmentMode,
@@ -43,6 +43,12 @@ import {
   isValidWebinarSeriesId,
   syncWebinarInviteRoster,
 } from './server/webinarGg.ts';
+import {
+  handleGetUpcomingWebinars,
+  handleRegisterWebinar,
+  handleWebinarWebhook,
+  startWebinarReminderScheduler,
+} from './server/webinar.ts';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -94,6 +100,7 @@ async function getPublicFunnelConfig() {
     ),
     WEBINAR_GG_SERIES_ID: (
       saved.webinar_gg_series_id ||
+      process.env.WEBINAR_GG_SERIES_ID ||
       process.env.WEBINAR_SERIES_ID ||
       process.env.FUNNEL_WEBINAR_SERIES_ID ||
       ''
@@ -125,52 +132,6 @@ async function getPublicFunnelConfig() {
   };
 }
 
-// Validate outbound webhook URL to prevent SSRF to loopback / private IP ranges
-function isSafeExternalWebhookUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '0.0.0.0' ||
-      host.startsWith('169.254.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      host.endsWith('.internal') ||
-      host.endsWith('.local')
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function forwardLeadToMake(payload: Record<string, unknown>): Promise<void> {
-  const webhookUrl = (process.env.MAKE_WEBHOOK_URL || '').trim();
-  if (!webhookUrl || !isSafeExternalWebhookUrl(webhookUrl)) return;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
-  try {
-    await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-  } catch (err) {
-    console.warn('[Make Webhook] Forward skipped/failed gracefully:', (err as Error).message);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 function normalizeWebinarGgSlotId(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -195,74 +156,6 @@ function normalizeWebinarGgSlotId(raw: string): string | null {
     return null;
   }
   return pathPart;
-}
-
-interface MatchedLeadBookingRow {
-  id: number;
-  session_id: string;
-  name: string;
-  phone: string;
-  location: string;
-  sponsor_id: string | null;
-  referral_phone: string | null;
-  assigned_downline_id: number | null;
-  assignment_source: string | null;
-  downline_counted: number;
-  utm_source: string;
-  utm_campaign: string;
-  utm_content: string;
-  ref_id: string;
-}
-
-async function resolveLeadBookingRouting(
-  client: PoolClient,
-  matchedLead: MatchedLeadBookingRow,
-  now: string
-): Promise<{
-  finalDownlineId: number | null;
-  finalSource: string | null;
-  routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback';
-  shouldIncrementCount: boolean;
-}> {
-  let finalDownlineId: number | null = matchedLead.assigned_downline_id;
-  let finalSource: string | null = matchedLead.assignment_source;
-  let routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback' =
-    'priority_2_campaign_fallback';
-
-  // Priority 1 (Sponsor Lock): Check if pre-linked assigned_downline_id exists AND that downline is active
-  if (finalDownlineId !== null) {
-    const sponsorRes = await client.query<DownlineRecord>(
-      'SELECT * FROM downlines WHERE id = $1 AND active = 1',
-      [finalDownlineId]
-    );
-
-    if (sponsorRes.rows[0]) {
-      routingPriority = 'priority_1_sponsor_lock';
-      finalSource = 'sponsor_lock';
-    } else {
-      // Sponsor is inactive — fall back cleanly to Priority 2
-      finalDownlineId = null;
-    }
-  }
-
-  // Priority 2 (Campaign Traffic Fallback): Only run if no active sponsor lock is present
-  if (finalDownlineId === null) {
-    routingPriority = 'priority_2_campaign_fallback';
-    const fallback = await pickCampaignFallbackDownline(matchedLead.location, client);
-    finalDownlineId = fallback.downlineId;
-    finalSource = fallback.assignmentSource;
-  }
-
-  // Increment leads_assigned_count once per booked lead when assigned to a downline
-  const shouldIncrementCount = finalDownlineId !== null && matchedLead.downline_counted === 0;
-  if (shouldIncrementCount) {
-    await client.query(
-      'UPDATE downlines SET leads_assigned_count = leads_assigned_count + 1, updated_at = $1 WHERE id = $2',
-      [now, finalDownlineId]
-    );
-  }
-
-  return { finalDownlineId, finalSource, routingPriority, shouldIncrementCount };
 }
 
 function extractWebinarGgJoinUrl(payload: unknown): string | null {
@@ -314,6 +207,13 @@ async function startServer() {
 
   const app = express();
   app.disable('x-powered-by');
+
+  // Mount Webinar.gg webhook BEFORE global express.json() so raw body HMAC-SHA256 verification works
+  app.post(
+    '/api/webinar-webhook',
+    express.raw({ type: 'application/json', limit: '1mb' }),
+    asyncHandler(handleWebinarWebhook)
+  );
 
   // Parse JSON while retaining raw body for Cal.com HMAC verification
   app.use(
@@ -555,7 +455,7 @@ async function startServer() {
     });
 
     // Forward to Make.com asynchronously (non-blocking)
-    void forwardLeadToMake({
+    void postToMakeWebhook({
       lead_id: leadId,
       full_name: name,
       name,
@@ -1127,6 +1027,10 @@ async function startServer() {
 
   app.post('/api/webinar-register', handleWebinarRegister);
   app.post('/api/webinar/register', handleWebinarRegister);
+
+  // Webinar.gg Upcoming Sessions & Option A Invite Registration
+  app.get('/api/webinars/upcoming', asyncHandler(handleGetUpcomingWebinars));
+  app.post('/api/webinars/register', asyncHandler(handleRegisterWebinar));
 
   // =========================================================================
   // ADMIN AUTH ENDPOINTS
@@ -1732,11 +1636,14 @@ async function startServer() {
     }
   });
 
+  const stopReminderScheduler = startWebinarReminderScheduler();
+
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Rajiv's Forever Webinar Funnel server listening on http://0.0.0.0:${PORT}`);
   });
 
   const shutdown = async () => {
+    stopReminderScheduler();
     server.close(async () => {
       await closePool();
       process.exit(0);

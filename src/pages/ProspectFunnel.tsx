@@ -8,8 +8,8 @@ import {
   getOrCreateSessionId,
   type PublicFunnelConfig,
   sendTelemetryEvent,
+  type UpcomingWebinarItem,
   type UrlContext,
-  type WebinarOptionItem,
 } from '../lib/funnel';
 
 interface ProspectFunnelProps {
@@ -28,23 +28,26 @@ interface SubmittedLead {
 }
 
 interface WebinarConfirmation {
-  slot: 'slot_1' | 'slot_2' | 'series';
+  webinarTitle: string;
   slotLabel: string;
+  email: string;
   joinUrl: string | null;
   dateTime?: string | null;
 }
 
-function formatLocalWebinarDate(dateTimeIso: string): string {
+function formatIstWebinarDate(dateTimeIso: string): string {
   const parsed = new Date(dateTimeIso);
   if (Number.isNaN(parsed.getTime())) return dateTimeIso;
-  return parsed.toLocaleString([], {
+  const formatted = parsed.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     weekday: 'short',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
-    timeZoneName: 'short',
+    hour12: true,
   });
+  return `${formatted} IST`;
 }
 
 function escapeIcsText(raw: string): string {
@@ -188,9 +191,8 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [showUnmuteBtn, setShowUnmuteBtn] = useState(false);
   const [videoLoadError, setVideoLoadError] = useState(false);
 
-  const [selectedSlot, setSelectedSlot] = useState<'slot_1' | 'slot_2'>('slot_1');
-  const [webinarOptionsMode, setWebinarOptionsMode] = useState<'series' | 'static'>('static');
-  const [webinarOptions, setWebinarOptions] = useState<WebinarOptionItem[]>([]);
+  const [bookingOption, setBookingOption] = useState<'one_on_one' | 'webinar'>('one_on_one');
+  const [webinarOptions, setWebinarOptions] = useState<UpcomingWebinarItem[]>([]);
   const [webinarOptionsLoading, setWebinarOptionsLoading] = useState(false);
   const [webinarOptionsError, setWebinarOptionsError] = useState('');
   const [selectedWebinarId, setSelectedWebinarId] = useState('');
@@ -229,25 +231,45 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     }
   }, [urlContext.phone, urlContext.email]);
 
-  useEffect(() => {
-    if (!config.WEBINAR_GG_SLOT_1_ID && config.WEBINAR_GG_SLOT_2_ID) {
-      setSelectedSlot('slot_2');
+  // Fetch next 2 upcoming Webinar.gg sessions when Step 3 unlocks
+  const loadUpcomingWebinars = async () => {
+    setWebinarOptionsLoading(true);
+    setWebinarOptionsError('');
+    try {
+      const res = await fetch('/api/webinars/upcoming');
+      const data = (await res.json()) as {
+        webinars?: UpcomingWebinarItem[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setWebinarOptionsError(data.error || 'Could not load upcoming webinar sessions.');
+        return;
+      }
+      const sessions = Array.isArray(data.webinars) ? data.webinars.slice(0, 2) : [];
+      setWebinarOptions(sessions);
+      if (sessions.length > 0) {
+        setSelectedWebinarId((prev) =>
+          sessions.some((s) => s.webinarId === prev) ? prev : sessions[0].webinarId
+        );
+      }
+    } catch {
+      setWebinarOptionsError('Unable to load live webinar times right now.');
+    } finally {
+      setWebinarOptionsLoading(false);
     }
-  }, [config.WEBINAR_GG_SLOT_1_ID, config.WEBINAR_GG_SLOT_2_ID]);
+  };
 
-  // Fetch upcoming Webinar.gg recurring series options when Step 3 unlocks
   useEffect(() => {
     if (step !== 3) return;
     let cancelled = false;
 
-    const loadWebinarOptions = async () => {
+    const runFetch = async () => {
       setWebinarOptionsLoading(true);
       setWebinarOptionsError('');
       try {
-        const res = await fetch('/api/webinar/options');
+        const res = await fetch('/api/webinars/upcoming');
         const data = (await res.json()) as {
-          mode?: 'series' | 'static';
-          sessions?: WebinarOptionItem[];
+          webinars?: UpcomingWebinarItem[];
           error?: string;
         };
         if (cancelled) return;
@@ -255,11 +277,9 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           setWebinarOptionsError(data.error || 'Could not load upcoming webinar sessions.');
           return;
         }
-        const sessions = Array.isArray(data.sessions) ? data.sessions : [];
-        const mode = data.mode === 'series' ? 'series' : 'static';
-        setWebinarOptionsMode(mode);
+        const sessions = Array.isArray(data.webinars) ? data.webinars.slice(0, 2) : [];
         setWebinarOptions(sessions);
-        if (mode === 'series' && sessions.length > 0) {
+        if (sessions.length > 0) {
           setSelectedWebinarId((prev) =>
             sessions.some((s) => s.webinarId === prev) ? prev : sessions[0].webinarId
           );
@@ -275,11 +295,11 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       }
     };
 
-    void loadWebinarOptions();
+    void runFetch();
     return () => {
       cancelled = true;
     };
-  }, [step, config.WEBINAR_GG_SERIES_ID]);
+  }, [step]);
 
   // Listen to parent-child postMessage events when the Webinar.gg live room iframe is open
   useEffect(() => {
@@ -525,47 +545,40 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     setWebinarError('');
 
     const cleanEmail = webinarEmail.trim();
-    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setWebinarError('Please enter a valid email address or leave it blank.');
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setWebinarError('Please enter a valid email address to receive your webinar invite.');
       return;
     }
 
-    const isDynamicSeries = webinarOptionsMode === 'series' && webinarOptions.length > 0;
-    if (isDynamicSeries && !selectedWebinarId) {
-      setWebinarError('Please choose an upcoming webinar session.');
+    const selectedSession = webinarOptions.find((s) => s.webinarId === selectedWebinarId);
+    if (!selectedSession) {
+      setWebinarError('Please choose one of the upcoming webinar sessions.');
       return;
     }
 
     setWebinarSubmitting(true);
     try {
-      const res = await fetch('/api/webinar/register', {
+      const res = await fetch('/api/webinars/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          isDynamicSeries
-            ? {
-                leadId: submittedLead.leadId,
-                sessionId: sessionIdRef.current,
-                name: submittedLead.name,
-                phone: submittedLead.phone,
-                email: cleanEmail || undefined,
-                webinarId: selectedWebinarId,
-              }
-            : {
-                leadId: submittedLead.leadId,
-                sessionId: sessionIdRef.current,
-                name: submittedLead.name,
-                phone: submittedLead.phone,
-                email: cleanEmail || undefined,
-                slot: selectedSlot,
-              }
-        ),
+        body: JSON.stringify({
+          sessionId: sessionIdRef.current,
+          leadId: submittedLead.leadId,
+          webinarId: selectedSession.webinarId,
+          email: cleanEmail,
+          webinarTitle: selectedSession.title,
+          webinarStartUtc: selectedSession.startUtc || selectedSession.dateTime,
+          webinarUrl: selectedSession.url,
+        }),
       });
       const data = (await res.json()) as {
         success?: boolean;
-        slotLabel?: string;
+        webinarTitle?: string;
+        webinarStartUtc?: string;
+        webinarStartIst?: string;
+        webinarUrl?: string | null;
         joinUrl?: string | null;
-        dateTime?: string | null;
+        email?: string;
         error?: string;
       };
       if (!res.ok || !data.success) {
@@ -573,23 +586,20 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         return;
       }
 
-      bookingClickSentRef.current = true;
+      handleBookingClick();
       setShowLiveRoomEmbed(false);
-      const selectedSession = isDynamicSeries
-        ? webinarOptions.find((s) => s.webinarId === selectedWebinarId)
-        : undefined;
-      const resolvedDateTime = data.dateTime || selectedSession?.dateTime || null;
+
+      const resolvedDateTime =
+        data.webinarStartUtc || selectedSession.startUtc || selectedSession.dateTime || null;
       const localizedLabel = resolvedDateTime
-        ? formatLocalWebinarDate(resolvedDateTime)
-        : data.slotLabel ||
-          (selectedSlot === 'slot_1'
-            ? config.WEBINAR_GG_SLOT_1_LABEL
-            : config.WEBINAR_GG_SLOT_2_LABEL);
+        ? formatIstWebinarDate(resolvedDateTime)
+        : data.webinarStartIst || selectedSession.startIst || selectedSession.label;
 
       setWebinarConfirmation({
-        slot: isDynamicSeries ? 'series' : selectedSlot,
+        webinarTitle: data.webinarTitle || selectedSession.title,
         slotLabel: localizedLabel,
-        joinUrl: data.joinUrl || null,
+        email: data.email || cleanEmail,
+        joinUrl: data.joinUrl || data.webinarUrl || selectedSession.url || null,
         dateTime: resolvedDateTime,
       });
     } catch {
@@ -978,20 +988,67 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 </div>
               </dl>
 
-              {/* OPTION 1: CAL ID · I AM IN MUMBAI */}
-              <details id="cal-id-scheduler" open className="group rounded-xl border border-slate-200 bg-white overflow-hidden">
-                <summary className="cursor-pointer list-none px-4 py-4 sm:px-5 flex items-start justify-between gap-3 [&::-webkit-details-marker]:hidden">
-                  <div>
-                    <p className="text-xs font-medium text-[#1463E8] mb-1">Option 1 · Cal ID</p>
-                    <h3 className="text-base sm:text-lg font-semibold text-slate-900">I am in Mumbai</h3>
-                    <p className="mt-1 text-xs text-slate-500">Book a personal 1-on-1 meeting with Rajiv Mehta.</p>
-                  </div>
-                  <span className="mt-1 text-xs font-medium text-slate-500 group-open:hidden shrink-0">Expand</span>
-                  <span className="mt-1 text-xs font-medium text-slate-500 hidden group-open:inline shrink-0">Collapse</span>
-                </summary>
+              {/* CLEAN TWO-OPTION SELECTOR */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="tablist" aria-label="Session booking options">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={bookingOption === 'one_on_one'}
+                  onClick={() => setBookingOption('one_on_one')}
+                  className={`text-left rounded-xl border p-4 transition-all ${
+                    bookingOption === 'one_on_one'
+                      ? 'border-[#1463E8] bg-blue-50/50 ring-1 ring-[#1463E8]/25'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <p className="text-xs font-semibold text-[#1463E8] mb-1">
+                    Option 1 · I am in Mumbai
+                  </p>
+                  <p className="text-sm sm:text-base font-semibold text-slate-900">
+                    Book a Personal 1-on-1 Call
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Meet 1-on-1 with Rajiv Mehta via Cal ID.
+                  </p>
+                </button>
 
-                <div className="space-y-3 px-4 pb-4 sm:px-5 sm:pb-5 border-t border-slate-100 pt-4">
-                  <div className="flex justify-end">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={bookingOption === 'webinar'}
+                  onClick={() => setBookingOption('webinar')}
+                  className={`text-left rounded-xl border p-4 transition-all ${
+                    bookingOption === 'webinar'
+                      ? 'border-violet-700 bg-violet-50/60 ring-1 ring-violet-700/25'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <p className="text-xs font-semibold text-violet-700 mb-1">
+                    Option 2 · I am out of Mumbai
+                  </p>
+                  <p className="text-sm sm:text-base font-semibold text-slate-900">
+                    Reserve Your Seat for the Live Group Webinar
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Pick an upcoming Webinar.gg session with instant email &amp; WhatsApp invite.
+                  </p>
+                </button>
+              </div>
+
+              {/* OPTION 1: CAL ID 1-ON-1 */}
+              {bookingOption === 'one_on_one' && (
+                <div
+                  id="cal-id-scheduler"
+                  role="tabpanel"
+                  className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-medium text-[#1463E8]">Option 1 · Cal ID</p>
+                      <h3 className="text-base sm:text-lg font-semibold text-slate-900">
+                        Book a Personal 1-on-1 Call
+                      </h3>
+                    </div>
                     <a
                       href={buildCalIdUrl()}
                       target="_blank"
@@ -1016,8 +1073,8 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           onInteraction={handleBookingClick}
                         />
                       </div>
-                      <p className="text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
-                        <span>
+                      <p className="text-xs text-slate-50 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-slate-500">
                           Public link:{' '}
                           <a
                             href={calIdPublicUrl}
@@ -1049,23 +1106,27 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                     </div>
                   )}
                 </div>
-              </details>
+              )}
 
-              {/* OPTION 2: WEBINAR.GG · GROUP WEBINAR TWO-SLOT REGISTRATION */}
-              <details id="webinar-gg-scheduler" className="group rounded-xl border border-slate-200 bg-white overflow-hidden">
-                <summary className="cursor-pointer list-none px-4 py-4 sm:px-5 flex items-start justify-between gap-3 [&::-webkit-details-marker]:hidden">
+              {/* OPTION 2: WEBINAR.GG · LIVE GROUP WEBINAR */}
+              {bookingOption === 'webinar' && (
+                <div
+                  id="webinar-gg-scheduler"
+                  role="tabpanel"
+                  className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4"
+                >
                   <div>
-                    <p className="text-xs font-medium text-violet-700 mb-1">Option 2 · Group Webinar</p>
-                    <h3 className="text-base sm:text-lg font-semibold text-slate-900">I am out of Mumbai</h3>
+                    <p className="text-xs font-medium text-violet-700 mb-1">
+                      Option 2 · Live Group Webinar (Webinar.gg)
+                    </p>
+                    <h3 className="text-base sm:text-lg font-semibold text-slate-900">
+                      Reserve Your Seat for the Live Group Webinar
+                    </h3>
                     <p className="mt-1 text-xs text-slate-500">
-                      Pick a convenient Webinar.gg time slot and reserve your seat in one click.
+                      Choose one of the next two upcoming sessions (shown in IST) and enter your email for your invite.
                     </p>
                   </div>
-                  <span className="mt-1 text-xs font-medium text-slate-500 group-open:hidden shrink-0">Expand</span>
-                  <span className="mt-1 text-xs font-medium text-slate-500 hidden group-open:inline shrink-0">Collapse</span>
-                </summary>
 
-                <div className="space-y-4 px-4 pb-4 sm:px-5 sm:pb-5 border-t border-slate-100 pt-4">
                   {webinarConfirmation ? (
                     <div
                       role="status"
@@ -1080,7 +1141,14 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             Webinar Seat Reserved
                           </p>
                           <p className="text-xs text-emerald-900">
-                            Confirmed for <span className="font-semibold">{webinarConfirmation.slotLabel}</span> · {submittedLead.name}
+                            Confirmed for{' '}
+                            <span className="font-semibold">{webinarConfirmation.webinarTitle}</span>{' '}
+                            ({webinarConfirmation.slotLabel}) · {submittedLead.name}
+                          </p>
+                          <p className="text-xs text-emerald-900/90">
+                            Your invite has been sent to{' '}
+                            <span className="font-semibold">{webinarConfirmation.email}</span> and your
+                            WhatsApp (<span className="font-mono">{submittedLead.phone}</span>).
                           </p>
                         </div>
                       </div>
@@ -1121,7 +1189,9 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             onClick={() => setShowLiveRoomEmbed((prev) => !prev)}
                             className="text-xs font-semibold text-violet-700 hover:text-violet-800 underline underline-offset-2"
                           >
-                            {showLiveRoomEmbed ? 'Hide Embedded Live Room' : 'Preview / Join Live Room Inline'}
+                            {showLiveRoomEmbed
+                              ? 'Hide Embedded Live Room'
+                              : 'Preview / Join Live Room Inline'}
                           </button>
 
                           {showLiveRoomEmbed && (
@@ -1136,31 +1206,28 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           )}
                         </div>
                       )}
-
-                      {!webinarConfirmation.joinUrl && (
-                        <p className="text-xs text-emerald-900/90">
-                          Your seat is confirmed. Watch your WhatsApp or calendar reminder for your session entry details.
-                        </p>
-                      )}
                     </div>
                   ) : (
                     <form onSubmit={handleWebinarRegister} noValidate className="space-y-4">
                       <fieldset className="space-y-2.5">
                         <legend className="text-xs font-medium text-slate-700 mb-1.5">
-                          Choose Your Webinar Time Slot
+                          Select an Upcoming Webinar Session
                         </legend>
                         {webinarOptionsLoading && webinarOptions.length === 0 ? (
                           <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
                             <Loader2 className="w-4 h-4 animate-spin text-violet-700 shrink-0" />
-                            <span>Loading upcoming webinar times in your local timezone...</span>
+                            <span>Loading upcoming webinar sessions (IST)...</span>
                           </div>
-                        ) : webinarOptionsMode === 'series' && webinarOptions.length > 0 ? (
+                        ) : webinarOptions.length > 0 ? (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             {webinarOptions.map((session, idx) => {
                               const isSelected = selectedWebinarId === session.webinarId;
-                              const formattedTime = session.dateTime
-                                ? formatLocalWebinarDate(session.dateTime)
-                                : session.label || `Session ${idx + 1}`;
+                              const formattedIst =
+                                session.startUtc || session.dateTime
+                                  ? formatIstWebinarDate(session.startUtc || session.dateTime)
+                                  : session.startIst;
+                              const badgeLabel =
+                                session.label || (idx === 0 ? 'Next Webinar' : 'Following Webinar');
                               return (
                                 <label
                                   key={session.webinarId}
@@ -1189,14 +1256,19 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                                         : 'border-slate-300 bg-white'
                                     }`}
                                   >
-                                    {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                    {isSelected && (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                                    )}
                                   </span>
-                                  <span className="min-w-0 space-y-0.5">
-                                    <span className="block text-[11px] font-medium uppercase tracking-wide text-violet-700">
-                                      Session {idx + 1}
+                                  <span className="min-w-0 space-y-1">
+                                    <span className="inline-block text-[11px] font-semibold uppercase tracking-wide text-violet-700">
+                                      {badgeLabel}
                                     </span>
-                                    <span className="block text-sm font-semibold text-slate-900">
-                                      {formattedTime}
+                                    <span className="block text-sm font-semibold text-slate-900 truncate">
+                                      {session.title}
+                                    </span>
+                                    <span className="block text-xs text-slate-600">
+                                      {formattedIst}
                                     </span>
                                   </span>
                                 </label>
@@ -1204,77 +1276,19 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             })}
                           </div>
                         ) : (
-                          <>
-                            {webinarOptionsError && (
-                              <p className="text-xs text-amber-700 mb-1">{webinarOptionsError}</p>
-                            )}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                              {(
-                                [
-                                  {
-                                    id: 'slot_1' as const,
-                                    title: 'Slot 1',
-                                    label: config.WEBINAR_GG_SLOT_1_LABEL,
-                                    configured: Boolean(config.WEBINAR_GG_SLOT_1_ID),
-                                    otherConfigured: Boolean(config.WEBINAR_GG_SLOT_2_ID),
-                                  },
-                                  {
-                                    id: 'slot_2' as const,
-                                    title: 'Slot 2',
-                                    label: config.WEBINAR_GG_SLOT_2_LABEL,
-                                    configured: Boolean(config.WEBINAR_GG_SLOT_2_ID),
-                                    otherConfigured: Boolean(config.WEBINAR_GG_SLOT_1_ID),
-                                  },
-                                ]
-                              ).map((option) => {
-                                const isSelected = selectedSlot === option.id;
-                                const isDisabled = !option.configured && option.otherConfigured;
-                                return (
-                                  <label
-                                    key={option.id}
-                                    className={`relative flex items-start gap-3 rounded-xl border p-3.5 transition-colors ${
-                                      isDisabled
-                                        ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
-                                        : isSelected
-                                          ? 'border-violet-700 bg-violet-50/60 ring-1 ring-violet-700/20 cursor-pointer'
-                                          : 'border-slate-200 bg-white hover:border-slate-300 cursor-pointer'
-                                    }`}
-                                  >
-                                    <input
-                                      type="radio"
-                                      name="webinar-slot"
-                                      value={option.id}
-                                      checked={isSelected}
-                                      disabled={isDisabled}
-                                      onChange={() => {
-                                        setSelectedSlot(option.id);
-                                        setWebinarError('');
-                                      }}
-                                      className="sr-only"
-                                    />
-                                    <span
-                                      aria-hidden="true"
-                                      className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
-                                        isSelected
-                                          ? 'border-violet-700 bg-violet-700'
-                                          : 'border-slate-300 bg-white'
-                                      }`}
-                                    >
-                                      {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
-                                    </span>
-                                    <span className="min-w-0 space-y-0.5">
-                                      <span className="block text-[11px] font-medium uppercase tracking-wide text-violet-700">
-                                        {option.title}
-                                      </span>
-                                      <span className="block text-sm font-semibold text-slate-900">
-                                        {option.label}
-                                      </span>
-                                    </span>
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          </>
+                          <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900 space-y-2">
+                            <p>
+                              {webinarOptionsError ||
+                                'No upcoming webinar sessions are available right now.'}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => void loadUpcomingWebinars()}
+                              className="font-semibold text-amber-950 underline underline-offset-2"
+                            >
+                              Retry loading sessions
+                            </button>
+                          </div>
                         )}
                       </fieldset>
 
@@ -1283,12 +1297,13 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           htmlFor="webinar-email"
                           className="block text-xs font-medium text-slate-700"
                         >
-                          Email Address <span className="text-slate-400 font-normal">(Optional)</span>
+                          Email Address <span className="text-red-600" aria-hidden="true">*</span>
                         </label>
                         <input
                           id="webinar-email"
                           name="email"
                           type="email"
+                          required
                           autoComplete="email"
                           value={webinarEmail}
                           onChange={(e) => {
@@ -1299,7 +1314,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-violet-700 focus:ring-2 focus:ring-violet-700/15 transition-colors"
                         />
                         <p className="text-xs text-slate-500">
-                          Optional — if left blank, we reserve your seat directly with your registered WhatsApp profile.
+                          Required — we will send your webinar join invite to your email and WhatsApp.
                         </p>
                       </div>
 
@@ -1314,7 +1329,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
 
                       <button
                         type="submit"
-                        disabled={webinarSubmitting}
+                        disabled={webinarSubmitting || webinarOptions.length === 0}
                         className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-violet-700 hover:bg-violet-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-violet-700 disabled:opacity-70 disabled:cursor-not-allowed whitespace-nowrap"
                       >
                         {webinarSubmitting && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
@@ -1326,7 +1341,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                     </form>
                   )}
                 </div>
-              </details>
+              )}
             </section>
           )}
 

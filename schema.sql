@@ -91,6 +91,25 @@ CREATE TABLE IF NOT EXISTS app_meta (
   value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS webinar_registrations (
+  id SERIAL PRIMARY KEY,
+  lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+  session_id TEXT,
+  webinar_id TEXT NOT NULL,
+  webinar_title TEXT NOT NULL,
+  webinar_start_utc TIMESTAMPTZ NOT NULL,
+  webinar_url TEXT NOT NULL,
+  email TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  reminder_24h_sent BOOLEAN DEFAULT FALSE,
+  reminder_1h_sent BOOLEAN DEFAULT FALSE,
+  attended BOOLEAN DEFAULT FALSE,
+  watch_duration_seconds INTEGER DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  UNIQUE(webinar_id, email)
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_downlines_sponsor_code ON downlines(sponsor_code);
 CREATE INDEX IF NOT EXISTS idx_downlines_member_id ON downlines(member_id);
@@ -105,3 +124,6 @@ CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at);
 CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads(phone);
 CREATE INDEX IF NOT EXISTS idx_spend_date ON ad_spend_logs(spend_date);
 CREATE INDEX IF NOT EXISTS idx_spend_utm ON ad_spend_logs(utm_source, utm_campaign, utm_content);
+CREATE INDEX IF NOT EXISTS idx_webinar_registrations_lead_id ON webinar_registrations(lead_id);
+CREATE INDEX IF NOT EXISTS idx_webinar_registrations_webinar_id ON webinar_registrations(webinar_id);
+CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);

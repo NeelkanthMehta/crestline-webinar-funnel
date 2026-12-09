@@ -10,6 +10,7 @@ Full-stack TypeScript monolith serving a React 19 + Tailwind CSS v4 + Vite front
 - `server/db.ts` — PostgreSQL `pg.Pool` (`DATABASE_URL`, Neon SSL normalization), `withTransaction`, idempotent `initDb()` schema/migrations/seeding, domain validators/classifiers (`normalizeRefId`, `classifyAgeBracket`, `classifyCityTier`, `parseBrowserEnv`), and async downline routing (`findMatchingSponsorDownline`, `pickCampaignFallbackDownline`).
 - `server/auth.ts` — Async admin passcode verification (`ADMIN_PASSCODE` env override or single-row `scryptSync` hash in `admin_auth`) and HMAC-SHA256 Bearer tokens (`12h` TTL).
 - `server/analytics.ts` — Async `getCampaignAnalytics()` aggregating sessions, leads, `ad_spend_logs` (INR), retention curves, watch integrity, ASL demographics, browser splits, and downline outcomes.
+- `server/webinarGg.ts` — Server-side Webinar.gg REST API v1 client (`fetchSeriesFutureOccurrences` with 60s cache, `createWebinarJoinToken`, `inviteWebinarAttendee`, `syncWebinarInviteRoster`, `buildWebinarJoinUrl`). Never expose `WEBINAR_GG_TOKEN`/`WEBINAR_GG_API_TOKEN` to the client.
 - `schema.sql` — Reference PostgreSQL DDL and indexes (must stay in sync with `server/db.ts`).
 - `scripts/init-pg-schema.ts` & `scripts/migrate-sqlite-to-pg.ts` — Schema init (`npm run db:init`) and SQLite-to-NeonDB migration (`npm run db:migrate`).
 - `render.yaml` — Render free Node web service blueprint (`npm install && npm run build`, `npm start`, health check `/api/health`).
@@ -17,16 +18,17 @@ Full-stack TypeScript monolith serving a React 19 + Tailwind CSS v4 + Vite front
 - `src/lib/funnel.ts` — URL/UTM/sponsor context parser, session ID helper, telemetry client, INR/percentage formatters, and shared TypeScript interfaces matching `server/analytics.ts`.
 - `src/components/YouTubePlayer.tsx` — YouTube IFrame API wrapper (`onPlay`, `onProgress` polling every 500ms, `onEnded`, muted autoplay + `unmute()`).
 - `src/components/CalIdBooking.tsx` & `public/cal-id-embed.html` — Isolated same-origin iframe wrapper for the Cal ID personal 1-on-1 scheduler (`https://cal.id/embed.js`), communicating readiness, errors, and resize height via `postMessage`.
-- `src/pages/ProspectFunnel.tsx` — 3-step prospect flow: Lead form -> YouTube video gate (`YouTubePlayer`) -> location-based Step 3 schedulers: Option 1 Cal ID ("I am in Mumbai", `CalIdBooking` or prefilled link) & Option 2 `webinar.gg` ("I am out of Mumbai", `<iframe>` or new-tab link).
+- `src/pages/ProspectFunnel.tsx` — 3-step prospect flow: Lead form -> YouTube video gate (`YouTubePlayer`) -> location-based Step 3 schedulers: Option 1 Cal ID ("I am in Mumbai", `CalIdBooking` or prefilled link) & Option 2 Webinar.gg ("I am out of Mumbai", dynamic next-2 recurring series or static 2-slot registration via `/api/webinar/options` & `/api/webinar/register`, `.ics` download, and optional inline room embed).
 - `src/pages/PartnerGenerator.tsx` — 12-digit Member ID WhatsApp referral link generator (`/?mode=partner`).
 - `src/pages/AdminDashboard.tsx` — 6-tab protected console (`overview`, `retention`, `audience`, `downlines`, `spend`, `settings`).
 
 ## Commands
 
-- Install deps: `npm install` (or `bun install`; `bun.lock` is present)
+- Environment: Windows PowerShell 5.1, Node `v24.19.0`, `npm 11.17.0` (`bun.lock` is present, but `bun` is not installed locally; use `npm`).
+- Install deps: `npm install`
 - Dev server: `npm run dev` (`tsx server.ts`, default port `3000`)
 - DB scripts: `npm run db:init` (PostgreSQL schema + `DL01`–`DL10` seed), `npm run db:migrate` (optional `data/funnel.db` → PostgreSQL copy)
-- Type-check: `npm run lint` (`tsc --noEmit`)
+- Type-check: `npm run lint` (`tsc --noEmit` via local `typescript`; global `tsc` is not installed)
 - Prod build & run: `npm run build` (`vite build`) then `NODE_ENV=production npm start` (`node server.ts`, requires Node `>=22.18.0`)
 
 ## Non-Negotiable Invariants
@@ -36,11 +38,11 @@ Full-stack TypeScript monolith serving a React 19 + Tailwind CSS v4 + Vite front
 3. **Downline Slots & Two-Tier Routing:**
    - `downlines` is fixed to slots `1..10` (`DL01`–`DL10`).
    - Priority 1 (`sponsor_lock`): `POST /api/lead` pre-links `assigned_downline_id` if `sponsor_id`/`ref` matches `sponsor_code` or 12-digit `member_id`, or if `referral_phone` matches `whatsapp_phone`.
-   - Priority 2 (fallback on `POST /api/cal-webhook` when no active sponsor lock exists): executes `app_meta.assignment_mode` (`round_robin`, `city_match`, or `post_webinar_hold`).
+   - Priority 2 (fallback on `POST /api/cal-webhook` or `POST /api/webinar/register` via `resolveLeadBookingRouting()` when no active sponsor lock exists): executes `app_meta.assignment_mode` (`round_robin`, `city_match`, or `post_webinar_hold`).
    - Increment `downlines.leads_assigned_count` only once per lead (`downline_counted` guard).
-4. **Alias & Webhook Compatibility:** Keep route aliases (`/api/lead` & `/api/leads`; `/api/cal-webhook` & `/api/webhooks/cal`). Preserve `express.json({ verify })` `rawBody` capture for `x-cal-signature-256` HMAC verification and `isSafeExternalWebhookUrl` SSRF checks on `MAKE_WEBHOOK_URL`.
+4. **Alias & Webhook Compatibility:** Keep route aliases (`/api/lead` & `/api/leads`; `/api/cal-webhook` & `/api/webhooks/cal`; `/api/webinar/register` & `/api/webinar-register`). Preserve `express.json({ verify })` `rawBody` capture for `x-cal-signature-256` HMAC verification and `isSafeExternalWebhookUrl` SSRF checks on `MAKE_WEBHOOK_URL`.
 5. **Auth & Secrets:** Keep admin Bearer tokens in React memory only (never `localStorage`/`sessionStorage`). Keep `requireAdminAuth` on all `/api/admin/*` data/mutation routes. Never commit `.env` or `data/funnel.db*`.
-6. **Runtime Settings & YouTube Gate:** `getPublicFunnelConfig()` resolves PostgreSQL `app_meta` values saved via `/admin` (including `CAL_ID_URL`, `WEBINAR_GG_URL`, `CAL_COM_URL`, `VIDEO_URL`, `CAL_EMBED_MODE`, `WHATSAPP_NUMBER`, `PREFILLED_MESSAGE`, `UNLOCK_AT_PERCENT`) ahead of `FUNNEL_*` environment variables (falling back to `UNLOCK_AT_PERCENT = 90` when neither is set). Step 2 only plays YouTube URLs accepted by `getYouTubeVideoId()` (`youtu.be`, `youtube.com`, `m.youtube.com`, `music.youtube.com`, `youtube-nocookie.com`).
+6. **Runtime Settings & YouTube Gate:** `getPublicFunnelConfig()` resolves PostgreSQL `app_meta` values saved via `/admin` (including `CAL_ID_URL`, `WEBINAR_GG_URL`, `WEBINAR_GG_SERIES_ID`, `WEBINAR_GG_SLOT_1_ID`, `WEBINAR_GG_SLOT_1_LABEL`, `WEBINAR_GG_SLOT_2_ID`, `WEBINAR_GG_SLOT_2_LABEL`, `CAL_COM_URL`, `VIDEO_URL`, `CAL_EMBED_MODE`, `WHATSAPP_NUMBER`, `PREFILLED_MESSAGE`, `UNLOCK_AT_PERCENT`) ahead of `FUNNEL_*`/`WEBINAR_*` environment variables (falling back to `UNLOCK_AT_PERCENT = 90` when neither is set). Step 2 only plays YouTube URLs accepted by `getYouTubeVideoId()` (`youtu.be`, `youtube.com`, `m.youtube.com`, `music.youtube.com`, `youtube-nocookie.com`).
 7. **Analytics & Threshold Sync:** Keep `AnalyticsResponse` in `src/lib/funnel.ts` synchronized with `getCampaignAnalytics()` in `server/analytics.ts`, and keep the `time_to_unlock_sec < 0.8 * threshold_seconds` anti-scrubbing rule aligned between `server.ts` and `src/pages/AdminDashboard.tsx`.
 8. **Mobile & In-App WebView UX:** Preserve `input, select, textarea { font-size: 16px; }` in `src/index.css`, muted YouTube autoplay + unmute overlay button, and `try/catch` around `sessionStorage` in `src/lib/funnel.ts`.
 9. **Vite Config Guards:** Do not remove `copy-unbundled-src-assets` or `DISABLE_HMR` handling in `vite.config.ts`.

@@ -172,6 +172,25 @@ export async function initDb(): Promise<void> {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS webinar_registrations (
+        id SERIAL PRIMARY KEY,
+        lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+        session_id TEXT,
+        webinar_id TEXT NOT NULL,
+        webinar_title TEXT NOT NULL,
+        webinar_start_utc TIMESTAMPTZ NOT NULL,
+        webinar_url TEXT NOT NULL,
+        email TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        reminder_24h_sent BOOLEAN DEFAULT FALSE,
+        reminder_1h_sent BOOLEAN DEFAULT FALSE,
+        attended BOOLEAN DEFAULT FALSE,
+        watch_duration_seconds INTEGER DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE(webinar_id, email)
+      );
     `);
 
     // Safe idempotent column migrations for pre-existing tables
@@ -199,6 +218,9 @@ export async function initDb(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads(phone);
       CREATE INDEX IF NOT EXISTS idx_spend_date ON ad_spend_logs(spend_date);
       CREATE INDEX IF NOT EXISTS idx_spend_utm ON ad_spend_logs(utm_source, utm_campaign, utm_content);
+      CREATE INDEX IF NOT EXISTS idx_webinar_registrations_lead_id ON webinar_registrations(lead_id);
+      CREATE INDEX IF NOT EXISTS idx_webinar_registrations_webinar_id ON webinar_registrations(webinar_id);
+      CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);
     `);
 
     // Seed slots 1..10 in downlines with sponsor_code 'DL01'..'DL10'
@@ -461,6 +483,138 @@ export async function pickCampaignFallbackDownline(
   );
 
   return { downlineId: nextCandidate.id, assignmentSource: 'round_robin' };
+}
+
+export interface MatchedLeadBookingRow {
+  id: number;
+  session_id: string;
+  name: string;
+  age?: number;
+  sex?: string;
+  phone: string;
+  location: string;
+  sponsor_id: string | null;
+  referral_phone: string | null;
+  assigned_downline_id: number | null;
+  assignment_source: string | null;
+  downline_counted: number;
+  utm_source: string;
+  utm_campaign: string;
+  utm_content: string;
+  ref_id: string;
+}
+
+/**
+ * Resolves Priority 1 (Sponsor Lock) or Priority 2 (Campaign Fallback) downline routing
+ * and increments `downlines.leads_assigned_count` once per lead.
+ */
+export async function resolveLeadBookingRouting(
+  client: PoolClient,
+  matchedLead: MatchedLeadBookingRow,
+  now: string
+): Promise<{
+  finalDownlineId: number | null;
+  finalSource: string | null;
+  routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback';
+  shouldIncrementCount: boolean;
+}> {
+  let finalDownlineId: number | null = matchedLead.assigned_downline_id;
+  let finalSource: string | null = matchedLead.assignment_source;
+  let routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback' =
+    'priority_2_campaign_fallback';
+
+  // Priority 1 (Sponsor Lock): Check if pre-linked assigned_downline_id exists AND that downline is active
+  if (finalDownlineId !== null) {
+    const sponsorRes = await client.query<DownlineRecord>(
+      'SELECT * FROM downlines WHERE id = $1 AND active = 1',
+      [finalDownlineId]
+    );
+
+    if (sponsorRes.rows[0]) {
+      routingPriority = 'priority_1_sponsor_lock';
+      finalSource = 'sponsor_lock';
+    } else {
+      // Sponsor is inactive — fall back cleanly to Priority 2
+      finalDownlineId = null;
+    }
+  }
+
+  // Priority 2 (Campaign Traffic Fallback): Only run if no active sponsor lock is present
+  if (finalDownlineId === null) {
+    routingPriority = 'priority_2_campaign_fallback';
+    const fallback = await pickCampaignFallbackDownline(matchedLead.location, client);
+    finalDownlineId = fallback.downlineId;
+    finalSource = fallback.assignmentSource;
+  }
+
+  // Increment leads_assigned_count once per booked lead when assigned to a downline
+  const shouldIncrementCount = finalDownlineId !== null && matchedLead.downline_counted === 0;
+  if (shouldIncrementCount) {
+    await client.query(
+      'UPDATE downlines SET leads_assigned_count = leads_assigned_count + 1, updated_at = $1 WHERE id = $2',
+      [now, finalDownlineId]
+    );
+  }
+
+  return { finalDownlineId, finalSource, routingPriority, shouldIncrementCount };
+}
+
+/**
+ * Validates outbound webhook URLs to prevent SSRF to loopback / private IP ranges.
+ */
+export function isSafeExternalWebhookUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host.endsWith('.internal') ||
+      host.endsWith('.local')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Posts a JSON payload to `MAKE_WEBHOOK_URL` when configured and SSRF-safe.
+ * Returns true if delivered with HTTP 2xx, false otherwise.
+ */
+export async function postToMakeWebhook(payload: Record<string, unknown>): Promise<boolean> {
+  const webhookUrl = (process.env.MAKE_WEBHOOK_URL || '').trim();
+  if (!webhookUrl || !isSafeExternalWebhookUrl(webhookUrl)) return false;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      console.warn(`[Make Webhook] HTTP ${res.status} response from Make.com webhook.`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Make Webhook] Forward skipped/failed gracefully:', (err as Error).message);
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // --- Editable Non-Secret Funnel & Cal.com Settings (persisted in app_meta) ---

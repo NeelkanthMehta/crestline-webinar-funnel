@@ -14,13 +14,13 @@ Full-stack TypeScript monolith (`server.ts` + `server/` + `src/`) backed by Post
 ## Core Flows
 
 1. **Prospect Funnel (`/`)** — `src/pages/ProspectFunnel.tsx`
-   - Parses URL context via `readUrlContext()` (`?sponsor=`, `?ref=`, `?phone=`, `?referral_phone=`, `?utm_source=`, `?utm_campaign=`, `?utm_content=`).
+   - Parses URL context via `readUrlContext()` (`?sponsor=`, `?ref=`, `?phone=`, `?email=`, `?referral_phone=`, `?utm_source=`, `?utm_campaign=`, `?utm_content=`).
    - Session ID stored in `sessionStorage` (`rajivs_forever_funnel_sid`, fallback `crestline_funnel_sid`, wrapped in `try/catch` for restricted in-app WebViews).
    - **Step 1 (Lead Capture):** Validates name (`>=2`), age (`18–99`), gender (`Male`/`Female`/`Other`), location (`>=2`), phone (`7–15` digits); `POST /api/lead` (never blocks UX on network stall).
    - **Step 2 (Video Gate):** `src/components/YouTubePlayer.tsx` loads `https://www.youtube.com/iframe_api` only for URLs matched by `getYouTubeVideoId()`. Muted autoplay + unmute button; unlocks Step 3 at `config.UNLOCK_AT_PERCENT`.
    - **Step 3 (Location-Based Booking):** Renders two collapsible `<details>` options governed by `config.CAL_EMBED_MODE` (`inline` vs `new_tab`), both firing `booking_click` telemetry once per session:
      - **Option 1 · Cal ID ("I am in Mumbai"):** Uses `src/components/CalIdBooking.tsx` + `public/cal-id-embed.html` (`inline`) or a prefilled `https://cal.id/...` link (`new_tab`) with `name` and `notes` (`Ref: ... | Phone: ... | ASL: age/sex/location`).
-     - **Option 2 · webinar.gg ("I am out of Mumbai"):** Uses an `<iframe>` pointing to `config.WEBINAR_GG_URL` (`inline`) or a "Join Live Webinar" new-tab link (`new_tab`).
+     - **Option 2 · Webinar.gg ("I am out of Mumbai"):** Fetches `GET /api/webinar/options` (dynamic next-2 recurring occurrences from `WEBINAR_GG_SERIES_ID` localized to visitor browser timezone, or static `slot_1`/`slot_2` fallback) and registers via `POST /api/webinar/register` with optional email (`<digits>@crestline-lead.local` fallback), returning a join URL, `.ics` calendar download, and optional inline live room `<iframe>` (`CAL_EMBED_MODE === 'inline'`, listens for `webinar:ended` `postMessage`).
 
 2. **Partner Link Generator (`/?mode=partner`)** — `src/pages/PartnerGenerator.tsx`
    - Requires exact 12-digit numeric Member ID (`isValidTwelveDigitId`), builds `https://wa.me/<WHATSAPP_NUMBER>?text=<PREFILLED_MESSAGE> [Ref:<12-digit-ID>]`, and offers a `/?ref=<ID>` funnel preview link.
@@ -36,7 +36,7 @@ Read [API, Schema & Metrics Reference](./references/api-and-schema.md) when edit
 
 - **Two-Tier Downline Routing (`server/db.ts` & `server.ts`):**
   - Priority 1 (`sponsor_lock`) runs during `POST /api/lead` via `findMatchingSponsorDownline(sponsorId, referralPhone)` matching `sponsor_code`, 12-digit `member_id`, or `whatsapp_phone` (full digits or trailing 10 digits).
-  - Priority 2 (`round_robin`, `city_match`, `post_webinar_hold`) runs on `POST /api/cal-webhook` (`BOOKING_CREATED`) when no active sponsor lock exists, via `pickCampaignFallbackDownline()`.
+  - Priority 2 (`round_robin`, `city_match`, `post_webinar_hold`) runs via `resolveLeadBookingRouting()` on `POST /api/cal-webhook` (`BOOKING_CREATED`) or `POST /api/webinar/register` when no active sponsor lock exists, via `pickCampaignFallbackDownline()`.
   - `round_robin` locks `app_meta` key `'last_assigned_slot'` with `SELECT ... FOR UPDATE` inside `withTransaction()`.
   - `PUT /api/admin/downline-slots` temporarily rewrites `sponsor_code` to `__TMP_<slot>_<ts>` inside a transaction before updating so slot swaps do not violate `UNIQUE(sponsor_code)`.
 
