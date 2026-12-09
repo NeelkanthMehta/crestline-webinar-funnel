@@ -8,7 +8,7 @@ import {
   getOrCreateSessionId,
   type PublicFunnelConfig,
   sendTelemetryEvent,
-  type UpcomingWebinarItem,
+  type WebinarOptionItem,
   type UrlContext,
 } from '../lib/funnel';
 
@@ -192,7 +192,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [videoLoadError, setVideoLoadError] = useState(false);
 
   const [bookingOption, setBookingOption] = useState<'one_on_one' | 'webinar'>('one_on_one');
-  const [webinarOptions, setWebinarOptions] = useState<UpcomingWebinarItem[]>([]);
+  const [webinarOptions, setWebinarOptions] = useState<WebinarOptionItem[]>([]);
   const [webinarOptionsLoading, setWebinarOptionsLoading] = useState(false);
   const [webinarOptionsError, setWebinarOptionsError] = useState('');
   const [selectedWebinarId, setSelectedWebinarId] = useState('');
@@ -236,16 +236,16 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     setWebinarOptionsLoading(true);
     setWebinarOptionsError('');
     try {
-      const res = await fetch('/api/webinars/upcoming');
+      const res = await fetch('/api/webinar/options');
       const data = (await res.json()) as {
-        webinars?: UpcomingWebinarItem[];
+        sessions?: WebinarOptionItem[];
         error?: string;
       };
       if (!res.ok) {
         setWebinarOptionsError(data.error || 'Could not load upcoming webinar sessions.');
         return;
       }
-      const sessions = Array.isArray(data.webinars) ? data.webinars.slice(0, 2) : [];
+      const sessions = Array.isArray(data.sessions) ? data.sessions.slice(0, 2) : [];
       setWebinarOptions(sessions);
       if (sessions.length > 0) {
         setSelectedWebinarId((prev) =>
@@ -267,9 +267,9 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       setWebinarOptionsLoading(true);
       setWebinarOptionsError('');
       try {
-        const res = await fetch('/api/webinars/upcoming');
+        const res = await fetch('/api/webinar/options');
         const data = (await res.json()) as {
-          webinars?: UpcomingWebinarItem[];
+          sessions?: WebinarOptionItem[];
           error?: string;
         };
         if (cancelled) return;
@@ -277,7 +277,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           setWebinarOptionsError(data.error || 'Could not load upcoming webinar sessions.');
           return;
         }
-        const sessions = Array.isArray(data.webinars) ? data.webinars.slice(0, 2) : [];
+        const sessions = Array.isArray(data.sessions) ? data.sessions.slice(0, 2) : [];
         setWebinarOptions(sessions);
         if (sessions.length > 0) {
           setSelectedWebinarId((prev) =>
@@ -558,27 +558,29 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
 
     setWebinarSubmitting(true);
     try {
-      const res = await fetch('/api/webinars/register', {
+      const registration: Record<string, unknown> = {
+        sessionId: sessionIdRef.current,
+        leadId: submittedLead.leadId,
+        name: submittedLead.name,
+        phone: submittedLead.phone,
+        email: cleanEmail,
+      };
+      if (selectedSession.slot) {
+        registration.slot = selectedSession.slot;
+      } else {
+        registration.webinarId = selectedSession.webinarId;
+      }
+
+      const res = await fetch('/api/webinar/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sessionId: sessionIdRef.current,
-          leadId: submittedLead.leadId,
-          webinarId: selectedSession.webinarId,
-          email: cleanEmail,
-          webinarTitle: selectedSession.title,
-          webinarStartUtc: selectedSession.startUtc || selectedSession.dateTime,
-          webinarUrl: selectedSession.url,
-        }),
+        body: JSON.stringify(registration),
       });
       const data = (await res.json()) as {
         success?: boolean;
-        webinarTitle?: string;
-        webinarStartUtc?: string;
-        webinarStartIst?: string;
-        webinarUrl?: string | null;
+        slotLabel?: string;
         joinUrl?: string | null;
-        email?: string;
+        dateTime?: string | null;
         error?: string;
       };
       if (!res.ok || !data.success) {
@@ -590,16 +592,16 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       setShowLiveRoomEmbed(false);
 
       const resolvedDateTime =
-        data.webinarStartUtc || selectedSession.startUtc || selectedSession.dateTime || null;
+        data.dateTime || selectedSession.dateTime || null;
       const localizedLabel = resolvedDateTime
         ? formatIstWebinarDate(resolvedDateTime)
-        : data.webinarStartIst || selectedSession.startIst || selectedSession.label;
+        : data.slotLabel || selectedSession.label || 'Upcoming session';
 
       setWebinarConfirmation({
-        webinarTitle: data.webinarTitle || selectedSession.title,
+        webinarTitle: 'Live Group Webinar',
         slotLabel: localizedLabel,
-        email: data.email || cleanEmail,
-        joinUrl: data.joinUrl || data.webinarUrl || selectedSession.url || null,
+        email: cleanEmail,
+        joinUrl: data.joinUrl || null,
         dateTime: resolvedDateTime,
       });
     } catch {
@@ -1222,12 +1224,15 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             {webinarOptions.map((session, idx) => {
                               const isSelected = selectedWebinarId === session.webinarId;
-                              const formattedIst =
-                                session.startUtc || session.dateTime
-                                  ? formatIstWebinarDate(session.startUtc || session.dateTime)
-                                  : session.startIst;
+                              const formattedIst = session.dateTime
+                                ? formatIstWebinarDate(session.dateTime)
+                                : session.label || 'Upcoming session';
                               const badgeLabel =
-                                session.label || (idx === 0 ? 'Next Webinar' : 'Following Webinar');
+                                session.slot
+                                  ? `Option ${session.slot === 'slot_1' ? '1' : '2'}`
+                                  : idx === 0
+                                    ? 'Next Webinar'
+                                    : 'Following Webinar';
                               return (
                                 <label
                                   key={session.webinarId}
@@ -1265,7 +1270,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                                       {badgeLabel}
                                     </span>
                                     <span className="block text-sm font-semibold text-slate-900 truncate">
-                                      {session.title}
+                                      Live Group Webinar
                                     </span>
                                     <span className="block text-xs text-slate-600">
                                       {formattedIst}
