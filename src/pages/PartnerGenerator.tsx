@@ -45,37 +45,42 @@ export default function PartnerGenerator({
   };
 
   return (
-    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-10 lg:py-14">
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start">
+    <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-8 sm:py-12">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-start">
         {/* Left Guidance Column */}
-        <div className="lg:col-span-5 space-y-5">
-          <div className="space-y-2.5">
-            <p className="text-xs sm:text-sm font-medium text-emerald-700 flex items-center gap-2">
+        <div className="lg:col-span-5 space-y-6">
+          <div className="space-y-3">
+            <p className="text-xs font-bold uppercase tracking-[0.1em] text-[var(--color-accent-teal)] flex flex-wrap items-center gap-2">
               <span>Partner Tools</span>
-              <span aria-hidden="true" className="text-slate-300">·</span>
-              <span className="text-slate-600">12-Digit Referral Attribution</span>
+              <span aria-hidden="true" className="text-[var(--color-border-input)]">·</span>
+              <span>12-Digit Referral Attribution</span>
             </p>
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 leading-tight text-balance">
+            <h1 className="text-[clamp(2rem,3.2vw,2.75rem)] font-bold tracking-[-0.01em] text-[var(--color-text-primary)] leading-[1.15] text-balance">
               Downline WhatsApp Link Generator
             </h1>
-            <p className="text-[15px] text-slate-600 leading-relaxed">
+            <p className="text-base text-[var(--color-text-secondary)] leading-[1.6] max-w-[65ch]">
               Create your personal tracked WhatsApp link using your 12-digit Member ID. Every prospect who messages through your link is automatically attributed to your downline slot.
             </p>
           </div>
 
-          <div className="pt-5 border-t border-slate-200/80 space-y-3 text-sm text-slate-600">
-            <h2 className="text-sm font-semibold text-slate-900">How to share your link</h2>
-            <ol className="space-y-2.5 leading-relaxed">
+          <div className="pt-6 border-t border-[var(--color-border-hairline)] space-y-4 text-sm sm:text-base text-[var(--color-text-secondary)]">
+            <h2
+              className="text-[1.0625rem] font-bold leading-[1.35] text-[var(--color-text-primary)]"
+              style={{ fontFamily: 'var(--font-sans)' }}
+            >
+              How to share your link
+            </h2>
+            <ol className="space-y-3 leading-[1.6] max-w-[65ch]">
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">01.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">01.</span>
                 <span>Enter your name and exact 12-digit numeric Member ID (e.g., 910000847301).</span>
               </li>
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">02.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">02.</span>
                 <span>Copy your generated WhatsApp link and add it to your Instagram bio, WhatsApp status, or direct invites.</span>
               </li>
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">03.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">03.</span>
                 <span>Tap "Test on WhatsApp" to confirm your 12-digit tag appears in the prefilled message.</span>
               </li>
             </ol>
@@ -85,21 +90,24 @@ export default function PartnerGenerator({
         {/* Right Generator Card */}
         <div className="lg:col-span-7">
           <section
-            className="bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-8 space-y-6"
+            className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-6 sm:p-8 space-y-6"
             aria-labelledby="partner-card-heading"
           >
-            <div className="space-y-1">
-              <h2 id="partner-card-heading" className="text-xl font-bold text-slate-900 tracking-tight">
+            <div className="space-y-2">
+              <h2
+                id="partner-card-heading"
+                className="text-2xl font-bold text-[var(--color-text-primary)] leading-[1.25]"
+              >
                 Generate Your Referral Link
               </h2>
-              <p className="text-sm text-slate-600">
+              <p className="text-sm text-[var(--color-text-secondary)] leading-[1.5] max-w-[65ch]">
                 Your link unlocks automatically once all 12 digits are entered.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
               <div>
-                <label htmlFor="partner-name" className="block text-sm font-medium text-slate-900 mb-1.5">
+                <label htmlFor="partner-name" className="block text-sm font-semibold text-[var(--color-text-primary)] mb-1.5">
                   Downline Member Name
                 </label>
                 <input
@@ -109,18 +117,18 @@ export default function PartnerGenerator({
                   value={memberName}
                   onChange={(e) => setMemberName(e.target.value)}
                   placeholder="e.g. Rahul Sharma"
-                  className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15 transition-colors duration-150"
+                  className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                 />
               </div>
 
               <div>
                 <div className="flex items-baseline justify-between gap-2 mb-1.5">
-                  <label htmlFor="partner-id" className="block text-sm font-medium text-slate-900">
-                    12-Digit Member ID <span className="text-red-600" aria-hidden="true">*</span>
+                  <label htmlFor="partner-id" className="block text-sm font-semibold text-[var(--color-text-primary)]">
+                    12-Digit Member ID <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
                   </label>
                   <span
                     className={`font-mono text-xs tabular-nums ${
-                      isCompleteId ? 'text-emerald-700 font-medium' : 'text-slate-500'
+                      isCompleteId ? 'text-[var(--color-accent-teal)] font-bold' : 'text-[var(--color-text-muted)]'
                     }`}
                   >
                     {digitCount} / 12 digits
@@ -138,18 +146,18 @@ export default function PartnerGenerator({
                   value={memberId}
                   onChange={(e) => setMemberId(sanitizeDigitsOnly(e.target.value, 12))}
                   placeholder="e.g. 910000847301"
-                  className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono tracking-wider tabular-nums placeholder:font-sans placeholder:tracking-normal placeholder:text-slate-400 focus:outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15 transition-colors duration-150"
+                  className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] font-mono tracking-wider tabular-nums placeholder:font-sans placeholder:tracking-normal placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                 />
-                <p className="mt-1.5 text-xs text-slate-500">
+                <p className="mt-1.5 text-xs text-[var(--color-text-muted)]">
                   Numeric digits only (exact 12-digit distributor/partner reference ID).
                 </p>
               </div>
             </div>
 
-            <div className="pt-6 border-t border-slate-200/80 space-y-4">
+            <div className="pt-6 border-t border-[var(--color-border-hairline)] space-y-4">
               <div className="flex items-baseline justify-between gap-2">
-                <span className="text-sm font-semibold text-slate-900">Live WhatsApp Referral Link</span>
-                <span className="text-xs text-slate-500 truncate max-w-[55%] font-mono tabular-nums">
+                <span className="text-sm font-bold text-[var(--color-text-primary)]">Live WhatsApp Referral Link</span>
+                <span className="text-xs text-[var(--color-text-muted)] truncate max-w-[55%] font-mono tabular-nums">
                   {isCompleteId
                     ? memberName.trim()
                       ? `${memberName.trim()} · ${memberId}`
@@ -158,10 +166,10 @@ export default function PartnerGenerator({
                 </span>
               </div>
 
-              <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 sm:p-4 space-y-2.5">
+              <div className="rounded-none bg-[var(--color-bg-canvas)] border border-[var(--color-border-hairline)] p-4 space-y-2.5">
                 <p
                   className={`font-mono text-xs sm:text-[13px] leading-relaxed break-all select-all ${
-                    isCompleteId ? 'text-slate-900' : 'text-slate-400'
+                    isCompleteId ? 'text-[var(--color-text-primary)]' : 'text-[var(--color-text-muted)]'
                   }`}
                 >
                   {isCompleteId
@@ -169,8 +177,8 @@ export default function PartnerGenerator({
                     : `https://wa.me/${cleanWaPhone}?text=… (enter your 12-digit Member ID above)`}
                 </p>
 
-                <div className="pt-2.5 border-t border-slate-200/70 text-xs text-slate-600">
-                  <span className="font-medium text-slate-900">Prefilled message:</span>
+                <div className="pt-2.5 border-t border-[var(--color-border-hairline)] text-xs text-[var(--color-text-secondary)]">
+                  <span className="font-semibold text-[var(--color-text-primary)]">Prefilled message:</span>
                   <span className="ml-1">{fullMessage}</span>
                 </div>
               </div>
@@ -180,7 +188,7 @@ export default function PartnerGenerator({
                   type="button"
                   disabled={!isCompleteId}
                   onClick={handleCopy}
-                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:scale-[0.99] text-white font-semibold text-sm flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                  className="w-full min-h-[50px] px-5 py-3 rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] font-bold text-sm uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color,border-color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                 >
                   {copied ? (
                     <Check className="w-4 h-4 shrink-0" />
@@ -198,7 +206,7 @@ export default function PartnerGenerator({
                   onClick={(e) => {
                     if (!isCompleteId) e.preventDefault();
                   }}
-                  className={`w-full min-h-[48px] px-5 py-3 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-900 font-semibold text-sm flex items-center justify-center gap-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-slate-900 whitespace-nowrap ${
+                  className={`w-full min-h-[50px] px-5 py-3 rounded-none border-2 border-[var(--color-brand-black)] bg-transparent hover:bg-[var(--color-brand-black)] text-[var(--color-brand-black)] hover:text-[var(--color-text-inverse)] font-bold text-sm uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap ${
                     !isCompleteId ? 'pointer-events-none opacity-45' : ''
                   }`}
                 >
@@ -208,12 +216,12 @@ export default function PartnerGenerator({
               </div>
 
               {isCompleteId && (
-                <div className="pt-2 text-xs text-slate-600 flex items-center justify-between gap-2">
+                <div className="pt-2 text-xs text-[var(--color-text-secondary)] flex items-center justify-between gap-2">
                   <span>Want to test the prospect funnel with your 12-digit ID?</span>
                   <button
                     type="button"
                     onClick={() => onNavigate(`/?ref=${encodeURIComponent(memberId)}`)}
-                    className="font-medium text-emerald-700 hover:text-emerald-800 underline underline-offset-2 whitespace-nowrap shrink-0"
+                    className="font-bold uppercase tracking-[0.06em] text-[var(--color-accent-teal)] hover:text-[var(--color-brand-black)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer whitespace-nowrap shrink-0"
                   >
                     Preview Funnel
                   </button>

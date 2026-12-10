@@ -47,13 +47,13 @@ export default function App() {
   const isPartnerMode = !isAdminRoute && urlContext.mode === 'partner';
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A]">
-      {/* Single-Row Top Bar Contract */}
-      <header className="w-full border-b border-slate-200/80 bg-white">
+    <div className="min-h-screen flex flex-col bg-[var(--color-bg-canvas)] text-[var(--color-text-secondary)]">
+      {/* Single-Row Sticky Top Bar */}
+      <header className="sticky top-0 z-50 w-full border-b border-[var(--color-border-hairline)] bg-[var(--color-bg-header)] shadow-none">
         <div
           className={`${
-            isAdminRoute ? 'max-w-full' : 'max-w-5xl'
-          } mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6`}
+            isAdminRoute ? 'max-w-full' : 'max-w-[1200px]'
+          } mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6`}
         >
           <a
             href="/"
@@ -61,21 +61,23 @@ export default function App() {
               e.preventDefault();
               navigate('/');
             }}
-            className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded"
+            className="text-lg sm:text-xl font-bold tracking-[0.04em] text-[var(--color-text-primary)] whitespace-nowrap shrink-0 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-[3px]"
             style={{ fontFamily: 'var(--font-display)' }}
           >
             Rajiv's Forever
           </a>
 
-          <nav className="flex items-center gap-5 sm:gap-6 text-xs sm:text-sm font-medium text-slate-600">
+          <nav className="flex items-center gap-5 sm:gap-7 text-[13px] font-bold uppercase tracking-[0.08em] text-[var(--color-text-primary)]">
             <a
               href="/"
               onClick={(e) => {
                 e.preventDefault();
                 navigate('/');
               }}
-              className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 ${
-                !isAdminRoute && !isPartnerMode ? 'text-slate-900 underline underline-offset-4' : ''
+              className={`pb-1 border-b-2 transition-colors duration-150 whitespace-nowrap shrink-0 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-[3px] ${
+                !isAdminRoute && !isPartnerMode
+                  ? 'border-[var(--color-brand-black)] text-[var(--color-text-primary)]'
+                  : 'border-transparent hover:text-[var(--color-accent-teal)] hover:border-[var(--color-accent-teal)]'
               }`}
             >
               Funnel
@@ -86,8 +88,10 @@ export default function App() {
                 e.preventDefault();
                 navigate('/?mode=partner');
               }}
-              className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 ${
-                isPartnerMode ? 'text-slate-900 underline underline-offset-4' : ''
+              className={`pb-1 border-b-2 transition-colors duration-150 whitespace-nowrap shrink-0 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-[3px] ${
+                isPartnerMode
+                  ? 'border-[var(--color-brand-black)] text-[var(--color-text-primary)]'
+                  : 'border-transparent hover:text-[var(--color-accent-teal)] hover:border-[var(--color-accent-teal)]'
               }`}
             >
               Partner Links
@@ -98,8 +102,10 @@ export default function App() {
                 e.preventDefault();
                 navigate('/admin');
               }}
-              className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 ${
-                isAdminRoute ? 'text-slate-900 underline underline-offset-4' : ''
+              className={`pb-1 border-b-2 transition-colors duration-150 whitespace-nowrap shrink-0 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-[3px] ${
+                isAdminRoute
+                  ? 'border-[var(--color-brand-black)] text-[var(--color-text-primary)]'
+                  : 'border-transparent hover:text-[var(--color-accent-teal)] hover:border-[var(--color-accent-teal)]'
               }`}
             >
               Admin
@@ -128,39 +134,41 @@ export default function App() {
       </main>
 
       {!isAdminRoute && (
-        <footer className="w-full border-t border-slate-200/80 bg-white mt-auto">
-          <div className="max-w-5xl mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <span>© {new Date().getFullYear()} Rajiv's Forever. All rights reserved.</span>
-            <div className="flex items-center gap-3">
+        <footer className="w-full bg-[var(--color-brand-gold)] text-[var(--color-text-primary)] border-t-0 mt-auto">
+          <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-sm">
+            <span className="font-medium text-[var(--color-text-primary)]">
+              © {new Date().getFullYear()} Rajiv's Forever. All rights reserved.
+            </span>
+            <div className="flex flex-wrap items-center justify-center gap-3">
               <a
                 href="/"
                 onClick={(e) => {
                   e.preventDefault();
                   navigate('/');
                 }}
-                className="hover:text-slate-900 transition-colors"
+                className="font-bold text-[var(--color-text-primary)] no-underline hover:underline hover:underline-offset-4 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-brand-black)] focus-visible:outline-offset-2 transition-colors duration-150"
               >
                 Prospect Funnel
               </a>
-              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span aria-hidden="true" className="text-[var(--color-text-primary)]/45">·</span>
               <a
                 href="/?mode=partner"
                 onClick={(e) => {
                   e.preventDefault();
                   navigate('/?mode=partner');
                 }}
-                className="hover:text-slate-900 transition-colors"
+                className="font-bold text-[var(--color-text-primary)] no-underline hover:underline hover:underline-offset-4 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-brand-black)] focus-visible:outline-offset-2 transition-colors duration-150"
               >
                 Downline Link Generator
               </a>
-              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span aria-hidden="true" className="text-[var(--color-text-primary)]/45">·</span>
               <a
                 href="/admin"
                 onClick={(e) => {
                   e.preventDefault();
                   navigate('/admin');
                 }}
-                className="hover:text-slate-900 transition-colors"
+                className="font-bold text-[var(--color-text-primary)] no-underline hover:underline hover:underline-offset-4 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-brand-black)] focus-visible:outline-offset-2 transition-colors duration-150"
               >
                 Campaign Analytics
               </a>

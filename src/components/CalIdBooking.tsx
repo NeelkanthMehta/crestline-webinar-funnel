@@ -19,8 +19,8 @@ export interface CalIdBookingProps {
 export default function CalIdBooking({
   calLink = 'rajivmehta/bizopp-meeting',
   height = 640,
-  theme = 'system',
-  brandColor = '#1463E8',
+  theme = 'light',
+  brandColor = '#111111',
   name,
   notes,
   title = 'Personal 1-on-1 Meeting Scheduler (Cal ID)',
@@ -99,9 +99,9 @@ export default function CalIdBooking({
 
   if (loadError) {
     return (
-      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 sm:p-5 space-y-3 text-sm text-amber-950">
+      <div className="rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-canvas)] p-4 sm:p-5 space-y-3 text-sm text-[var(--color-text-primary)] shadow-none">
         <p className="font-semibold">Open the Personal 1-on-1 Scheduler</p>
-        <p className="text-xs text-amber-900 leading-relaxed">
+        <p className="text-xs text-[var(--color-text-secondary)] leading-relaxed">
           The embedded Cal ID calendar could not be loaded on your current connection. You can book
           your personal one-to-one meeting directly using the link below.
         </p>
@@ -110,7 +110,7 @@ export default function CalIdBooking({
           target="_blank"
           rel="noopener noreferrer"
           onClick={onInteraction}
-          className="inline-flex items-center gap-2 min-h-[42px] px-4 py-2 rounded-xl bg-[#1463E8] hover:bg-[#1154C6] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+          className="inline-flex items-center gap-2 min-h-[42px] px-4 py-2 rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] text-xs font-bold uppercase tracking-[0.1em] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
         >
           <span>Open Cal ID Scheduler</span>
           <ExternalLink className="w-3.5 h-3.5 shrink-0" />
@@ -123,10 +123,10 @@ export default function CalIdBooking({
     <div className="relative w-full" onPointerDown={onInteraction}>
       {!ready && (
         <div
-          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white/90 text-xs text-slate-500 rounded-lg"
+          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-[var(--color-bg-surface)]/95 text-xs text-[var(--color-text-muted)] rounded-none"
           aria-live="polite"
         >
-          <Loader2 className="w-5 h-5 animate-spin text-[#1463E8]" />
+          <Loader2 className="w-5 h-5 animate-spin text-[var(--color-brand-black)]" />
           <span>Loading personal 1-on-1 calendar…</span>
         </div>
       )}
@@ -135,7 +135,7 @@ export default function CalIdBooking({
         src={iframeSrc}
         title={title}
         style={{ width: '100%', height: `${frameHeight}px`, minHeight: `${height}px`, border: 0 }}
-        className="w-full rounded-lg bg-white"
+        className="w-full rounded-none bg-[var(--color-bg-surface)]"
         allow="clipboard-write"
       />
     </div>

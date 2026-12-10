@@ -619,50 +619,53 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         : 'Step 3 of 3 · Reserve Your Seat';
 
   return (
-    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-10 lg:py-14">
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start">
+    <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-8 sm:py-12">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-start">
         {/* Left Editorial Column */}
-        <div className="lg:col-span-5 space-y-6 lg:sticky lg:top-8">
+        <div className="lg:col-span-5 space-y-6 lg:sticky lg:top-20">
           <div className="space-y-3">
-            <p className="text-xs sm:text-sm font-medium text-emerald-700 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <p className="text-xs font-bold uppercase tracking-[0.1em] text-[var(--color-accent-teal)] flex flex-wrap items-center gap-x-2 gap-y-1">
               <span>Free Live Training</span>
-              <span aria-hidden="true" className="text-slate-300">·</span>
-              <span className="text-slate-600">45 Minutes</span>
-              <span aria-hidden="true" className="text-slate-300">·</span>
-              <span className="text-slate-600">Online Session</span>
+              <span aria-hidden="true" className="text-[var(--color-border-input)]">·</span>
+              <span>45 Minutes</span>
+              <span aria-hidden="true" className="text-[var(--color-border-input)]">·</span>
+              <span>Online Session</span>
             </p>
 
-            <h1 className="text-2xl sm:text-3xl lg:text-[2.25rem] font-bold tracking-tight text-slate-900 leading-[1.18] text-balance">
+            <h1 className="text-[clamp(2rem,3.2vw,2.75rem)] font-bold tracking-[-0.01em] text-[var(--color-text-primary)] leading-[1.15] text-balance">
               Build a Predictable Weekly Income Stream From Your Phone
             </h1>
 
-            <p className="text-[15px] sm:text-base text-slate-600 leading-relaxed">
+            <p className="text-base text-[var(--color-text-secondary)] leading-[1.6] max-w-[65ch]">
               Join our step-by-step live briefing to learn the exact outreach, follow-up, and client onboarding framework used by independent partners across India.
             </p>
           </div>
 
-          <div className="hidden lg:block pt-6 border-t border-slate-200/80 space-y-4">
-            <h2 className="text-sm font-semibold text-slate-900">
+          <div className="hidden lg:block pt-6 border-t border-[var(--color-border-hairline)] space-y-4">
+            <h2
+              className="text-[1.0625rem] font-bold leading-[1.35] text-[var(--color-text-primary)]"
+              style={{ fontFamily: 'var(--font-sans)' }}
+            >
               What you will learn in this session
             </h2>
-            <ol className="space-y-3.5 text-sm text-slate-600 leading-relaxed">
+            <ol className="space-y-3.5 text-sm sm:text-base text-[var(--color-text-secondary)] leading-[1.6] max-w-[65ch]">
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">01.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">01.</span>
                 <span>How to start part-time in 60–90 minutes a day without prior sales experience or paid ads.</span>
               </li>
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">02.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">02.</span>
                 <span>The structured WhatsApp inquiry system that converts warm conversations into booked calls.</span>
               </li>
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">03.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">03.</span>
                 <span>Live walkthrough of onboarding steps, mentorship support, and your first 30-day roadmap.</span>
               </li>
             </ol>
 
-            <div className="pt-4 border-t border-slate-200/80 text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <div className="pt-4 border-t border-[var(--color-border-hairline)] text-sm text-[var(--color-text-muted)] flex flex-wrap items-center gap-x-2 gap-y-1">
               <span>Personal 1-on-1 meeting via Cal ID</span>
-              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span aria-hidden="true" className="text-[var(--color-border-input)]">·</span>
               <span>Zero registration fee</span>
             </div>
           </div>
@@ -670,35 +673,51 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
 
         {/* Right Interactive Funnel Column */}
         <div className="lg:col-span-7 space-y-5">
-          {/* Subtle 3-Step Progress Indicator */}
+          {/* 3-Step Progress Card */}
           <div
-            className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:px-6 sm:py-4"
+            className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-5 sm:px-8 sm:py-6"
             aria-label="Registration progress"
           >
-            <div className="flex items-center justify-between gap-2 text-xs sm:text-sm mb-2.5">
-              <span className="font-medium text-slate-900">{stepHeaderCopy}</span>
-              <span className="font-mono text-xs text-slate-500 tabular-nums">{step} / 3</span>
+            <div className="flex items-center justify-between gap-2 text-xs sm:text-sm mb-3">
+              <span className="font-semibold text-[var(--color-text-primary)]">{stepHeaderCopy}</span>
+              <span className="font-mono text-xs text-[var(--color-text-muted)] tabular-nums">{step} / 3</span>
             </div>
 
-            <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+            <div className="w-full h-[6px] bg-[var(--color-bg-subtle)] rounded-none overflow-hidden">
               <div
-                className="h-full bg-emerald-700 rounded-full transition-transform duration-300 ease-out origin-left"
+                className="h-full bg-[var(--color-brand-black)] rounded-none transition-transform duration-300 ease-out origin-left"
                 style={{ transform: `scaleX(${(step / 3).toFixed(4)})` }}
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-2 mt-2.5 text-[11px] sm:text-xs">
-              <span className={step === 1 ? 'font-semibold text-emerald-700 truncate' : 'font-medium text-slate-900 truncate'}>
+            <div className="grid grid-cols-3 gap-2 mt-3 text-xs uppercase tracking-[0.06em]">
+              <span
+                className={`truncate ${
+                  step === 1
+                    ? 'font-bold text-[var(--color-text-primary)]'
+                    : 'font-semibold text-[var(--color-text-secondary)]'
+                }`}
+              >
                 1. Details
               </span>
               <span
                 className={`text-center truncate ${
-                  step === 2 ? 'font-semibold text-emerald-700' : step > 2 ? 'font-medium text-slate-900' : 'text-slate-400'
+                  step === 2
+                    ? 'font-bold text-[var(--color-text-primary)]'
+                    : step > 2
+                      ? 'font-semibold text-[var(--color-text-secondary)]'
+                      : 'text-[var(--color-text-muted)]'
                 }`}
               >
                 2. Briefing Video
               </span>
-              <span className={`text-right truncate ${step === 3 ? 'font-semibold text-emerald-700' : 'text-slate-400'}`}>
+              <span
+                className={`text-right truncate ${
+                  step === 3
+                    ? 'font-bold text-[var(--color-text-primary)]'
+                    : 'text-[var(--color-text-muted)]'
+                }`}
+              >
                 3. Reserve Seat
               </span>
             </div>
@@ -707,14 +726,17 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           {/* STEP 1: LEAD CAPTURE FORM */}
           {step === 1 && (
             <section
-              className="bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-8"
+              className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-6 sm:p-8"
               aria-labelledby="step-1-heading"
             >
-              <div className="mb-6 space-y-1.5">
-                <h2 id="step-1-heading" className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+              <div className="mb-6 space-y-2">
+                <h2
+                  id="step-1-heading"
+                  className="text-2xl font-bold text-[var(--color-text-primary)] leading-[1.25]"
+                >
                   Register for the Free Briefing
                 </h2>
-                <p className="text-sm text-slate-600">
+                <p className="text-sm text-[var(--color-text-secondary)] leading-[1.5] max-w-[65ch]">
                   Complete the quick form below to watch the short orientation video and book your live webinar slot.
                 </p>
               </div>
@@ -722,18 +744,18 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
               {formError && (
                 <div
                   role="alert"
-                  className="mb-5 rounded-xl border border-red-200 bg-red-50/70 px-4 py-3 text-sm text-red-800"
+                  className="mb-5 rounded-none border border-[var(--color-error)] bg-red-50 px-4 py-3 text-sm text-[var(--color-error)]"
                 >
                   {formError}
                 </div>
               )}
 
-              <form onSubmit={handleSubmit} noValidate className="space-y-4">
+              <form onSubmit={handleSubmit} noValidate className="space-y-5">
                 <input type="hidden" name="ref" value={urlContext.ref} />
 
                 <div>
-                  <label htmlFor="lead-name" className="block text-sm font-medium text-slate-900 mb-1.5">
-                    Full Name <span className="text-red-600" aria-hidden="true">*</span>
+                  <label htmlFor="lead-name" className="block text-sm font-semibold text-[var(--color-text-primary)] mb-1.5">
+                    Full Name <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
                   </label>
                   <input
                     id="lead-name"
@@ -747,14 +769,14 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       setFormError('');
                     }}
                     placeholder="Enter your full name"
-                    className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15 transition-colors duration-150"
+                    className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                   />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                   <div>
-                    <label htmlFor="lead-age" className="block text-sm font-medium text-slate-900 mb-1.5">
-                      Age <span className="text-red-600" aria-hidden="true">*</span>
+                    <label htmlFor="lead-age" className="block text-sm font-semibold text-[var(--color-text-primary)] mb-1.5">
+                      Age <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
                     </label>
                     <input
                       id="lead-age"
@@ -770,13 +792,13 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                         setFormError('');
                       }}
                       placeholder="18 – 99"
-                      className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 tabular-nums focus:outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15 transition-colors duration-150"
+                      className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] tabular-nums focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                     />
                   </div>
 
                   <div>
-                    <label htmlFor="lead-sex" className="block text-sm font-medium text-slate-900 mb-1.5">
-                      Gender / Sex <span className="text-red-600" aria-hidden="true">*</span>
+                    <label htmlFor="lead-sex" className="block text-sm font-semibold text-[var(--color-text-primary)] mb-1.5">
+                      Gender / Sex <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
                     </label>
                     <select
                       id="lead-sex"
@@ -787,7 +809,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                         setSex(e.target.value);
                         setFormError('');
                       }}
-                      className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 focus:outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15 transition-colors duration-150"
+                      className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                     >
                       <option value="" disabled>Select gender</option>
                       <option value="Male">Male</option>
@@ -798,8 +820,8 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 </div>
 
                 <div>
-                  <label htmlFor="lead-location" className="block text-sm font-medium text-slate-900 mb-1.5">
-                    City / Location <span className="text-red-600" aria-hidden="true">*</span>
+                  <label htmlFor="lead-location" className="block text-sm font-semibold text-[var(--color-text-primary)] mb-1.5">
+                    City / Location <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
                   </label>
                   <input
                     id="lead-location"
@@ -813,17 +835,19 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       setFormError('');
                     }}
                     placeholder="e.g. Pune, Bengaluru, Jaipur"
-                    className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15 transition-colors duration-150"
+                    className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                   />
                 </div>
 
                 <div>
                   <div className="flex items-baseline justify-between gap-2 mb-1.5">
-                    <label htmlFor="lead-phone" className="block text-sm font-medium text-slate-900">
-                      WhatsApp Phone Number <span className="text-red-600" aria-hidden="true">*</span>
+                    <label htmlFor="lead-phone" className="block text-sm font-semibold text-[var(--color-text-primary)]">
+                      WhatsApp Phone Number <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
                     </label>
                     {urlContext.phone && (
-                      <span className="text-xs text-emerald-700 font-medium">Auto-filled from WhatsApp</span>
+                      <span className="text-xs text-[var(--color-accent-teal)] font-bold uppercase tracking-[0.06em]">
+                        Auto-filled from WhatsApp
+                      </span>
                     )}
                   </div>
                   <input
@@ -839,9 +863,9 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       setFormError('');
                     }}
                     placeholder="e.g. 919876543210"
-                    className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 tabular-nums focus:outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15 transition-colors duration-150"
+                    className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] tabular-nums focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                   />
-                  <p className="mt-1.5 text-xs text-slate-500">
+                  <p className="mt-1.5 text-xs text-[var(--color-text-muted)]">
                     Include country code (e.g., 91 followed by your 10-digit number). Used only to share your webinar link.
                   </p>
                 </div>
@@ -850,16 +874,16 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="w-full min-h-[50px] px-6 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:scale-[0.99] text-white font-semibold text-[15px] flex items-center justify-center gap-2.5 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-emerald-700 disabled:opacity-70 disabled:cursor-not-allowed whitespace-nowrap"
+                    className="w-full min-h-[52px] px-6 py-[0.9375rem] rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] font-bold text-sm uppercase tracking-[0.1em] flex items-center justify-center gap-2.5 transition-[background-color,color,border-color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                   >
                     {submitting && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
                     <span>{submitting ? 'Saving your details...' : 'Continue to Training Video'}</span>
                   </button>
                 </div>
 
-                <div className="pt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 border-t border-slate-100">
+                <div className="pt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--color-text-muted)] border-t border-[var(--color-border-hairline)]">
                   <span>Your information stays private and is never sold.</span>
-                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  <span className="font-mono text-xs text-[var(--color-text-muted)] tabular-nums">
                     Ref: {urlContext.ref}
                   </span>
                 </div>
@@ -871,32 +895,35 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           {step >= 2 && submittedLead && (
             <section
               ref={step2Ref}
-              className="step-reveal bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-8 space-y-5"
+              className="step-reveal bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-6 sm:p-8 space-y-5"
               aria-labelledby="step-2-heading"
             >
               <div className="space-y-1.5">
-                <p className="text-xs sm:text-sm font-medium text-emerald-700">
+                <p className="text-xs font-bold uppercase tracking-[0.1em] text-[var(--color-accent-teal)]">
                   Welcome, {submittedLead.name.split(/\s+/)[0]} · Step 2 of 3
                 </p>
-                <h2 id="step-2-heading" className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+                <h2
+                  id="step-2-heading"
+                  className="text-2xl font-bold text-[var(--color-text-primary)] leading-[1.25]"
+                >
                   Watch the Short Orientation Video
                 </h2>
               </div>
 
-              <div className="relative rounded-xl overflow-hidden bg-slate-950 aspect-video">
+              <div className="relative rounded-none overflow-hidden bg-[var(--color-brand-black)] border border-[var(--color-border-hairline)] aspect-video">
                 {videoId ? (
                   <YouTubePlayer
                     ref={videoPlayerRef}
                     videoId={videoId}
                     title="Watch the Short Orientation Video"
-                  onPlay={handleVideoPlay}
+                    onPlay={handleVideoPlay}
                     onProgress={handleVideoTimeUpdate}
-                  onEnded={handleVideoEnded}
+                    onEnded={handleVideoEnded}
                     onMutedChange={setShowUnmuteBtn}
-                  onError={() => setVideoLoadError(true)}
+                    onError={() => setVideoLoadError(true)}
                   />
                 ) : (
-                  <div className="flex h-full items-center justify-center bg-black px-4 text-center text-sm text-white">
+                  <div className="flex h-full items-center justify-center bg-[var(--color-brand-black)] px-4 text-center text-sm text-[var(--color-text-inverse)]">
                     The configured video URL is not a valid YouTube link.
                   </div>
                 )}
@@ -905,7 +932,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   <button
                     type="button"
                     onClick={handleUnmute}
-                    className="absolute top-3 right-3 min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-950/85 hover:bg-slate-950 text-white text-xs font-medium backdrop-blur-sm border border-white/15 flex items-center gap-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white whitespace-nowrap"
+                    className="absolute top-3 right-3 min-h-[40px] px-3.5 py-2 rounded-none bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] text-[var(--color-text-inverse)] hover:text-[var(--color-brand-black)] text-xs font-bold uppercase tracking-[0.08em] border border-white/25 hover:border-[var(--color-brand-gold)] flex items-center gap-2 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-2 cursor-pointer whitespace-nowrap"
                   >
                     <Volume2 className="w-4 h-4 shrink-0" />
                     <span>Tap to unmute</span>
@@ -916,13 +943,13 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
               {videoLoadError && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 space-y-2"
+                  className="rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-canvas)] px-4 py-3 text-sm text-[var(--color-text-primary)] space-y-2"
                 >
                   <p>The video could not be loaded on your current connection. You can retry playback or continue directly.</p>
                   <button
                     type="button"
                     onClick={() => unlockStep3()}
-                    className="text-xs font-semibold text-amber-950 underline underline-offset-2 min-h-[36px]"
+                    className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-text-primary)] underline underline-offset-4 min-h-[36px] hover:text-[var(--color-accent-teal)] focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer"
                   >
                     Proceed to seat reservation
                   </button>
@@ -930,19 +957,19 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
               )}
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
+                <div className="flex items-center justify-between gap-2 text-xs text-[var(--color-text-secondary)]">
                   <span>{step === 3 ? 'Seat reservation unlocked' : 'Playback progress'}</span>
-                  <span className="font-mono tabular-nums font-medium text-slate-900">
+                  <span className="font-mono tabular-nums font-bold text-[var(--color-text-primary)]">
                     {Math.round(maxWatchedPct)}% watched
                   </span>
                 </div>
-                <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                <div className="w-full h-[6px] bg-[var(--color-bg-subtle)] rounded-none overflow-hidden">
                   <div
-                    className="h-full bg-emerald-700 rounded-full transition-transform duration-200 origin-left"
+                    className="h-full bg-[var(--color-brand-black)] rounded-none transition-transform duration-200 origin-left"
                     style={{ transform: `scaleX(${(maxWatchedPct / 100).toFixed(4)})` }}
                   />
                 </div>
-                <p className="text-sm text-slate-600 pt-1 leading-relaxed">
+                <p className="text-sm text-[var(--color-text-secondary)] pt-1 leading-[1.6] max-w-[65ch]">
                   Watch the short training video above to unlock your webinar seat reservation.
                 </p>
               </div>
@@ -953,40 +980,43 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           {step === 3 && submittedLead && (
             <section
               ref={step3Ref}
-              className="step-reveal bg-white border border-emerald-700/35 rounded-2xl p-5 sm:p-8 space-y-6"
+              className="step-reveal bg-[var(--color-bg-surface)] border-2 border-[var(--color-brand-black)] rounded-none shadow-none p-6 sm:p-8 space-y-6"
               aria-labelledby="step-3-heading"
             >
               <div className="space-y-2">
-                <p className="text-xs sm:text-sm font-semibold text-emerald-700 flex items-center gap-1.5">
+                <p className="text-xs font-bold uppercase tracking-[0.1em] text-[var(--color-accent-teal)] flex items-center gap-1.5">
                   <Check className="w-4 h-4 shrink-0" />
                   <span>Training completed · Booking calendars unlocked</span>
                 </p>
-                <h2 id="step-3-heading" className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight text-balance">
+                <h2
+                  id="step-3-heading"
+                  className="text-2xl font-bold text-[var(--color-text-primary)] leading-[1.25] text-balance"
+                >
                   Reserve Your Next Session
                 </h2>
-                <p className="text-sm text-slate-600 leading-relaxed">
+                <p className="text-sm text-[var(--color-text-secondary)] leading-[1.6] max-w-[65ch]">
                   Choose the option that matches your location. Your registration details are attached automatically.
                 </p>
               </div>
 
-              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3 py-4 border-y border-slate-100 text-sm">
+              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3 py-4 border-y border-[var(--color-border-hairline)] text-sm">
                 <div>
-                  <dt className="text-xs text-slate-500">Attendee</dt>
-                  <dd className="font-medium text-slate-900 mt-0.5 truncate">{submittedLead.name}</dd>
+                  <dt className="text-xs uppercase tracking-[0.06em] text-[var(--color-text-muted)]">Attendee</dt>
+                  <dd className="font-semibold text-[var(--color-text-primary)] mt-0.5 truncate">{submittedLead.name}</dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-slate-500">WhatsApp Number</dt>
-                  <dd className="font-mono text-slate-900 mt-0.5 tabular-nums truncate">{submittedLead.phone}</dd>
+                  <dt className="text-xs uppercase tracking-[0.06em] text-[var(--color-text-muted)]">WhatsApp Number</dt>
+                  <dd className="font-mono text-[var(--color-text-primary)] mt-0.5 tabular-nums truncate">{submittedLead.phone}</dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-slate-500">Profile</dt>
-                  <dd className="text-slate-900 mt-0.5 truncate">
+                  <dt className="text-xs uppercase tracking-[0.06em] text-[var(--color-text-muted)]">Profile</dt>
+                  <dd className="text-[var(--color-text-primary)] mt-0.5 truncate">
                     {submittedLead.age} · {submittedLead.sex} · {submittedLead.location}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-slate-500">12-Digit Reference ID</dt>
-                  <dd className="font-mono text-slate-900 mt-0.5 tabular-nums truncate">{submittedLead.ref}</dd>
+                  <dt className="text-xs uppercase tracking-[0.06em] text-[var(--color-text-muted)]">12-Digit Reference ID</dt>
+                  <dd className="font-mono text-[var(--color-text-primary)] mt-0.5 tabular-nums truncate">{submittedLead.ref}</dd>
                 </div>
               </dl>
 
@@ -997,19 +1027,19 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   role="tab"
                   aria-selected={bookingOption === 'one_on_one'}
                   onClick={() => setBookingOption('one_on_one')}
-                  className={`text-left rounded-xl border p-4 transition-all ${
+                  className={`text-left rounded-none border p-4 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer ${
                     bookingOption === 'one_on_one'
-                      ? 'border-[#1463E8] bg-blue-50/50 ring-1 ring-[#1463E8]/25'
-                      : 'border-slate-200 bg-white hover:border-slate-300'
+                      ? 'border-2 border-[var(--color-brand-black)] border-t-4 border-t-[var(--color-brand-gold)] bg-[var(--color-bg-canvas)]'
+                      : 'border-[var(--color-border-hairline)] bg-[var(--color-bg-surface)] hover:border-[var(--color-brand-black)]'
                   }`}
                 >
-                  <p className="text-xs font-semibold text-[#1463E8] mb-1">
+                  <p className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-accent-teal)] mb-1">
                     Option 1 · I am in Mumbai
                   </p>
-                  <p className="text-sm sm:text-base font-semibold text-slate-900">
+                  <p className="text-sm sm:text-base font-bold text-[var(--color-text-primary)]">
                     Book a Personal 1-on-1 Call
                   </p>
-                  <p className="mt-1 text-xs text-slate-500">
+                  <p className="mt-1 text-xs text-[var(--color-text-secondary)]">
                     Meet 1-on-1 with Rajiv Mehta via Cal ID.
                   </p>
                 </button>
@@ -1019,19 +1049,19 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   role="tab"
                   aria-selected={bookingOption === 'webinar'}
                   onClick={() => setBookingOption('webinar')}
-                  className={`text-left rounded-xl border p-4 transition-all ${
+                  className={`text-left rounded-none border p-4 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer ${
                     bookingOption === 'webinar'
-                      ? 'border-violet-700 bg-violet-50/60 ring-1 ring-violet-700/25'
-                      : 'border-slate-200 bg-white hover:border-slate-300'
+                      ? 'border-2 border-[var(--color-brand-black)] border-t-4 border-t-[var(--color-brand-gold)] bg-[var(--color-bg-canvas)]'
+                      : 'border-[var(--color-border-hairline)] bg-[var(--color-bg-surface)] hover:border-[var(--color-brand-black)]'
                   }`}
                 >
-                  <p className="text-xs font-semibold text-violet-700 mb-1">
+                  <p className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-accent-teal)] mb-1">
                     Option 2 · I am out of Mumbai
                   </p>
-                  <p className="text-sm sm:text-base font-semibold text-slate-900">
+                  <p className="text-sm sm:text-base font-bold text-[var(--color-text-primary)]">
                     Reserve Your Seat for the Live Group Webinar
                   </p>
-                  <p className="mt-1 text-xs text-slate-500">
+                  <p className="mt-1 text-xs text-[var(--color-text-secondary)]">
                     Pick an upcoming Webinar.gg session with instant email &amp; WhatsApp invite.
                   </p>
                 </button>
@@ -1042,12 +1072,14 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 <div
                   id="cal-id-scheduler"
                   role="tabpanel"
-                  className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3"
+                  className="rounded-none border border-[var(--color-border-hairline)] bg-[var(--color-bg-surface)] p-4 sm:p-6 space-y-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <p className="text-xs font-medium text-[#1463E8]">Option 1 · Cal ID</p>
-                      <h3 className="text-base sm:text-lg font-semibold text-slate-900">
+                      <p className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-accent-teal)]">
+                        Option 1 · Cal ID
+                      </p>
+                      <h3 className="text-base sm:text-lg font-bold text-[var(--color-text-primary)]">
                         Book a Personal 1-on-1 Call
                       </h3>
                     </div>
@@ -1056,7 +1088,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={handleBookingClick}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-[#1463E8] hover:text-[#1154C6] whitespace-nowrap"
+                      className="inline-flex items-center gap-1 text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-text-primary)] hover:text-[var(--color-accent-teal)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
                     >
                       <span>Open Cal ID link</span>
                       <ExternalLink className="w-3.5 h-3.5 shrink-0" />
@@ -1065,25 +1097,27 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
 
                   {config.CAL_EMBED_MODE === 'inline' ? (
                     <div className="space-y-2.5">
-                      <div className="rounded-xl border border-slate-200 bg-white p-1 sm:p-2 overflow-hidden">
+                      <div className="rounded-none border border-[var(--color-border-hairline)] bg-[var(--color-bg-surface)] p-1 sm:p-2 overflow-hidden">
                         <CalIdBooking
                           key={calIdLink}
                           calLink={calIdLink}
                           height={640}
+                          theme="light"
+                          brandColor="#111111"
                           name={submittedLead.name}
                           notes={buildCalNotes()}
                           onInteraction={handleBookingClick}
                         />
                       </div>
-                      <p className="text-xs text-slate-50 flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-slate-500">
+                      <p className="text-xs text-[var(--color-text-muted)] flex flex-wrap items-center justify-between gap-2">
+                        <span>
                           Public link:{' '}
                           <a
                             href={calIdPublicUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             onClick={handleBookingClick}
-                            className="font-mono text-[#1463E8] hover:underline break-all"
+                            className="font-mono text-[var(--color-accent-teal)] hover:underline break-all"
                           >
                             {calIdPublicUrl}
                           </a>
@@ -1097,12 +1131,12 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={handleBookingClick}
-                        className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-[#1463E8] hover:bg-[#1154C6] active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#1463E8] whitespace-nowrap"
+                        className="w-full min-h-[52px] px-6 py-[0.9375rem] rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] font-bold text-sm uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color,border-color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
                       >
                         <span>Book Personal 1-on-1 Meeting</span>
                         <ArrowRight className="w-4 h-4 shrink-0" />
                       </a>
-                      <p className="text-xs text-center text-slate-500">
+                      <p className="text-xs text-center text-[var(--color-text-muted)]">
                         Opens the live Cal ID booking page ({calIdPublicUrl}) in a new tab.
                       </p>
                     </div>
@@ -1115,16 +1149,16 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                 <div
                   id="webinar-gg-scheduler"
                   role="tabpanel"
-                  className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4"
+                  className="rounded-none border border-[var(--color-border-hairline)] bg-[var(--color-bg-surface)] p-4 sm:p-6 space-y-4"
                 >
                   <div>
-                    <p className="text-xs font-medium text-violet-700 mb-1">
+                    <p className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-accent-teal)] mb-1">
                       Option 2 · Live Group Webinar (Webinar.gg)
                     </p>
-                    <h3 className="text-base sm:text-lg font-semibold text-slate-900">
+                    <h3 className="text-base sm:text-lg font-bold text-[var(--color-text-primary)]">
                       Reserve Your Seat for the Live Group Webinar
                     </h3>
-                    <p className="mt-1 text-xs text-slate-500">
+                    <p className="mt-1 text-xs text-[var(--color-text-secondary)] max-w-[65ch]">
                       Choose one of the next two upcoming sessions (shown in IST) and enter your email for your invite.
                     </p>
                   </div>
@@ -1132,25 +1166,29 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   {webinarConfirmation ? (
                     <div
                       role="status"
-                      className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 sm:p-5 space-y-4"
+                      className="rounded-none border border-[var(--color-accent-teal)] bg-[var(--color-bg-canvas)] p-4 sm:p-5 space-y-4"
                     >
                       <div className="flex items-start gap-3">
-                        <div className="w-8 h-8 rounded-full bg-emerald-700 text-white flex items-center justify-center shrink-0">
+                        <div className="w-8 h-8 rounded-none bg-[var(--color-accent-teal)] text-[var(--color-text-inverse)] flex items-center justify-center shrink-0">
                           <Check className="w-4 h-4" />
                         </div>
                         <div className="space-y-1">
-                          <p className="text-sm font-semibold text-emerald-950">
+                          <p className="text-sm font-bold text-[var(--color-text-primary)]">
                             Webinar Seat Reserved
                           </p>
-                          <p className="text-xs text-emerald-900">
+                          <p className="text-xs text-[var(--color-text-secondary)]">
                             Confirmed for{' '}
-                            <span className="font-semibold">{webinarConfirmation.webinarTitle}</span>{' '}
+                            <span className="font-semibold text-[var(--color-text-primary)]">
+                              {webinarConfirmation.webinarTitle}
+                            </span>{' '}
                             ({webinarConfirmation.slotLabel}) · {submittedLead.name}
                           </p>
-                          <p className="text-xs text-emerald-900/90">
+                          <p className="text-xs text-[var(--color-text-secondary)]">
                             Your invite has been sent to{' '}
-                            <span className="font-semibold">{webinarConfirmation.email}</span> and your
-                            WhatsApp (<span className="font-mono">{submittedLead.phone}</span>).
+                            <span className="font-semibold text-[var(--color-text-primary)]">
+                              {webinarConfirmation.email}
+                            </span>{' '}
+                            and your WhatsApp (<span className="font-mono">{submittedLead.phone}</span>).
                           </p>
                         </div>
                       </div>
@@ -1161,7 +1199,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             href={webinarConfirmation.joinUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                            className="flex-1 min-h-[48px] px-4 py-2.5 rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] text-xs sm:text-sm font-bold uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color,border-color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
                           >
                             <span>Open Webinar Join Link</span>
                             <ExternalLink className="w-4 h-4 shrink-0" />
@@ -1177,7 +1215,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                               webinarConfirmation.dateTime
                             )
                           }
-                          className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl border border-emerald-700/30 bg-white hover:bg-emerald-50 text-emerald-950 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                          className="flex-1 min-h-[48px] px-4 py-2.5 rounded-none border-2 border-[var(--color-brand-black)] bg-transparent hover:bg-[var(--color-brand-black)] text-[var(--color-brand-black)] hover:text-[var(--color-text-inverse)] text-xs sm:text-sm font-bold uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer whitespace-nowrap"
                         >
                           <Download className="w-4 h-4 shrink-0" />
                           <span>Add to Calendar (.ics)</span>
@@ -1189,7 +1227,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           <button
                             type="button"
                             onClick={() => setShowLiveRoomEmbed((prev) => !prev)}
-                            className="text-xs font-semibold text-violet-700 hover:text-violet-800 underline underline-offset-2"
+                            className="text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-accent-teal)] hover:text-[var(--color-brand-black)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer"
                           >
                             {showLiveRoomEmbed
                               ? 'Hide Embedded Live Room'
@@ -1197,7 +1235,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           </button>
 
                           {showLiveRoomEmbed && (
-                            <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-950">
+                            <div className="rounded-none overflow-hidden border border-[var(--color-border-hairline)] bg-[var(--color-brand-black)]">
                               <iframe
                                 title="Webinar.gg Live Room"
                                 src={webinarConfirmation.joinUrl}
@@ -1212,12 +1250,12 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   ) : (
                     <form onSubmit={handleWebinarRegister} noValidate className="space-y-4">
                       <fieldset className="space-y-2.5">
-                        <legend className="text-xs font-medium text-slate-700 mb-1.5">
+                        <legend className="text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-text-primary)] mb-1.5">
                           Select an Upcoming Webinar Session
                         </legend>
                         {webinarOptionsLoading && webinarOptions.length === 0 ? (
-                          <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
-                            <Loader2 className="w-4 h-4 animate-spin text-violet-700 shrink-0" />
+                          <div className="flex items-center gap-2 rounded-none border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] px-4 py-3 text-xs text-[var(--color-text-secondary)]">
+                            <Loader2 className="w-4 h-4 animate-spin text-[var(--color-brand-black)] shrink-0" />
                             <span>Loading upcoming webinar sessions (IST)...</span>
                           </div>
                         ) : webinarOptions.length > 0 ? (
@@ -1236,10 +1274,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                               return (
                                 <label
                                   key={session.webinarId}
-                                  className={`relative flex items-start gap-3 rounded-xl border p-3.5 transition-colors cursor-pointer ${
+                                  className={`relative flex items-start gap-3 rounded-none border p-3.5 transition-colors duration-150 cursor-pointer ${
                                     isSelected
-                                      ? 'border-violet-700 bg-violet-50/60 ring-1 ring-violet-700/20'
-                                      : 'border-slate-200 bg-white hover:border-slate-300'
+                                      ? 'border-2 border-[var(--color-brand-black)] bg-[var(--color-bg-canvas)]'
+                                      : 'border-[var(--color-border-input)] bg-[var(--color-bg-surface)] hover:border-[var(--color-brand-black)]'
                                   }`}
                                 >
                                   <input
@@ -1257,22 +1295,22 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                                     aria-hidden="true"
                                     className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
                                       isSelected
-                                        ? 'border-violet-700 bg-violet-700'
-                                        : 'border-slate-300 bg-white'
+                                        ? 'border-[var(--color-brand-black)] bg-[var(--color-brand-black)]'
+                                        : 'border-[var(--color-border-input)] bg-[var(--color-bg-surface)]'
                                     }`}
                                   >
                                     {isSelected && (
-                                      <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--color-brand-gold)]" />
                                     )}
                                   </span>
                                   <span className="min-w-0 space-y-1">
-                                    <span className="inline-block text-[11px] font-semibold uppercase tracking-wide text-violet-700">
+                                    <span className="inline-block text-[11px] font-bold uppercase tracking-[0.08em] text-[var(--color-accent-teal)]">
                                       {badgeLabel}
                                     </span>
-                                    <span className="block text-sm font-semibold text-slate-900 truncate">
+                                    <span className="block text-sm font-bold text-[var(--color-text-primary)] truncate">
                                       Live Group Webinar
                                     </span>
-                                    <span className="block text-xs text-slate-600">
+                                    <span className="block text-xs text-[var(--color-text-secondary)]">
                                       {formattedIst}
                                     </span>
                                   </span>
@@ -1281,7 +1319,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             })}
                           </div>
                         ) : (
-                          <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900 space-y-2">
+                          <div className="rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-canvas)] px-4 py-3 text-xs text-[var(--color-text-primary)] space-y-2">
                             <p>
                               {webinarOptionsError ||
                                 'No upcoming webinar sessions are available right now.'}
@@ -1289,7 +1327,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             <button
                               type="button"
                               onClick={() => void loadUpcomingWebinars()}
-                              className="font-semibold text-amber-950 underline underline-offset-2"
+                              className="font-bold uppercase tracking-[0.06em] text-[var(--color-text-primary)] hover:text-[var(--color-accent-teal)] underline underline-offset-4 cursor-pointer"
                             >
                               Retry loading sessions
                             </button>
@@ -1300,9 +1338,9 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       <div className="space-y-1.5">
                         <label
                           htmlFor="webinar-email"
-                          className="block text-xs font-medium text-slate-700"
+                          className="block text-sm font-semibold text-[var(--color-text-primary)]"
                         >
-                          Email Address <span className="text-red-600" aria-hidden="true">*</span>
+                          Email Address <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
                         </label>
                         <input
                           id="webinar-email"
@@ -1316,9 +1354,9 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             setWebinarError('');
                           }}
                           placeholder="you@example.com"
-                          className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-violet-700 focus:ring-2 focus:ring-violet-700/15 transition-colors"
+                          className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                         />
-                        <p className="text-xs text-slate-500">
+                        <p className="text-xs text-[var(--color-text-muted)]">
                           Required — we will send your webinar join invite to your email and WhatsApp.
                         </p>
                       </div>
@@ -1326,7 +1364,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       {webinarError && (
                         <div
                           role="alert"
-                          className="rounded-xl border border-red-200 bg-red-50/70 px-4 py-3 text-xs sm:text-sm text-red-800"
+                          className="rounded-none border border-[var(--color-error)] bg-red-50 px-4 py-3 text-xs sm:text-sm text-[var(--color-error)]"
                         >
                           {webinarError}
                         </div>
@@ -1335,7 +1373,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       <button
                         type="submit"
                         disabled={webinarSubmitting || webinarOptions.length === 0}
-                        className="w-full min-h-[52px] px-6 py-3.5 rounded-xl bg-violet-700 hover:bg-violet-800 active:scale-[0.99] text-white font-semibold text-base flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-violet-700 disabled:opacity-70 disabled:cursor-not-allowed whitespace-nowrap"
+                        className="w-full min-h-[52px] px-6 py-[0.9375rem] rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] font-bold text-sm uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color,border-color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                       >
                         {webinarSubmitting && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
                         <span>
@@ -1351,19 +1389,24 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           )}
 
           {/* Mobile Training Agenda */}
-          <div className="lg:hidden pt-6 border-t border-slate-200/80 space-y-4">
-            <h2 className="text-sm font-semibold text-slate-900">What you will learn in this session</h2>
-            <ol className="space-y-3 text-sm text-slate-600 leading-relaxed">
+          <div className="lg:hidden pt-6 border-t border-[var(--color-border-hairline)] space-y-4">
+            <h2
+              className="text-[1.0625rem] font-bold leading-[1.35] text-[var(--color-text-primary)]"
+              style={{ fontFamily: 'var(--font-sans)' }}
+            >
+              What you will learn in this session
+            </h2>
+            <ol className="space-y-3 text-sm sm:text-base text-[var(--color-text-secondary)] leading-[1.6] max-w-[65ch]">
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">01.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">01.</span>
                 <span>How to start part-time in 60–90 minutes a day without prior sales experience or paid ads.</span>
               </li>
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">02.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">02.</span>
                 <span>The structured WhatsApp inquiry system that converts warm conversations into booked calls.</span>
               </li>
               <li className="flex gap-3">
-                <span className="font-mono text-xs font-medium text-emerald-700 pt-0.5 tabular-nums shrink-0">03.</span>
+                <span className="font-mono text-xs font-bold text-[var(--color-accent-teal)] pt-1 tabular-nums shrink-0">03.</span>
                 <span>Live walkthrough of onboarding steps, mentorship support, and your first 30-day roadmap.</span>
               </li>
             </ol>

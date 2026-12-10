@@ -1,9 +1,120 @@
 @import "tailwindcss";
 
+:root {
+  /* ==========================================================================
+     1. COLOR PALETTE (Forever Living India Visual System)
+     ========================================================================== */
+  /* Brand & Primary Actions */
+  --color-brand-gold: #f7d117;          /* Forever Gold (footer band, key accents) */
+  --color-brand-gold-hover: #e5bf0d;    /* Slightly deeper gold for interactive states */
+  --color-brand-black: #111111;         /* Obsidian Black (primary buttons, borders, wordmark) */
+  --color-brand-black-hover: #2b2b2b;   /* Charcoal hover state for solid black buttons */
+
+  /* Botanical & Hero Secondary Accents */
+  --color-accent-teal: #164e52;         /* Deep botanical teal (eyebrow / subtle highlights) */
+  --color-accent-navy: #0f2936;         /* Deep hero navy */
+  --color-accent-olive: #6b8e23;        /* Aloe olive-lime accent */
+  --color-accent-sage: #8da48e;         /* Muted sage green */
+  --gradient-hero-brand: linear-gradient(135deg, #0f2936 0%, #164e52 100%);
+
+  /* Backgrounds & Surfaces */
+  --color-bg-canvas: #f4f4f4;           /* Main page light neutral gray background */
+  --color-bg-surface: #ffffff;          /* Card, form, and input crisp white surface */
+  --color-bg-header: #f7f7f7;           /* Sticky header light neutral bar */
+  --color-bg-subtle: #ebebeb;           /* Progress bar track & subtle hover fills */
+
+  /* Text Hierarchy */
+  --color-text-primary: #111111;        /* Headings, labels, wordmark, text on gold */
+  --color-text-secondary: #3a3a3a;      /* Body paragraphs, subheadlines, list copy */
+  --color-text-muted: #666666;          /* Placeholders, helper text, inactive steps, meta */
+  --color-text-inverse: #ffffff;        /* Text on solid black buttons */
+
+  /* Borders & Dividers */
+  --color-border-hairline: #d9d9d9;     /* Header/footer seams, section dividers, card borders */
+  --color-border-input: #bdbdbd;        /* Default form input border */
+  --color-border-strong: #111111;       /* Outlined buttons, active focus borders */
+
+  /* Semantic & Validation */
+  --color-error: #b91c1c;               /* Required field asterisk (*) & validation errors */
+  --color-focus-ring: #111111;          /* High-contrast keyboard focus outline */
+
+  /* ==========================================================================
+     2. TYPOGRAPHY
+     ========================================================================== */
+  --font-display: 'Playfair Display', Georgia, 'Times New Roman', serif;
+  --font-sans: 'Montserrat', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Type Scale */
+  --text-h1-size: clamp(2rem, 3.2vw, 2.75rem); /* 32px–44px */
+  --text-h1-line: 1.15;
+  --text-h1-weight: 700;
+  --text-h1-tracking: -0.01em;
+
+  --text-h2-size: 1.5rem;               /* 24px (Card titles) */
+  --text-h2-line: 1.25;
+  --text-h2-weight: 700;
+
+  --text-h3-size: 1.0625rem;            /* 17px (Learning points heading) */
+  --text-h3-line: 1.35;
+  --text-h3-weight: 700;
+
+  --text-body-size: 1rem;               /* 16px */
+  --text-body-line: 1.6;
+  --text-body-weight: 400;
+
+  --text-small-size: 0.875rem;          /* 14px (Form labels, helper text, footer) */
+  --text-small-line: 1.5;
+
+  --text-xs-size: 0.75rem;              /* 12px (Eyebrows, step counters, micro-footer) */
+  --text-xs-line: 1.4;
+
+  --text-nav-size: 0.8125rem;           /* 13px (Uppercase nav links) */
+  --text-nav-weight: 700;
+  --text-nav-tracking: 0.08em;
+
+  --text-btn-size: 0.875rem;            /* 14px (Uppercase CTA buttons) */
+  --text-btn-weight: 700;
+  --text-btn-tracking: 0.1em;
+
+  /* ==========================================================================
+     3. SPACING & GRID RHYTHM
+     ========================================================================== */
+  --space-1: 0.25rem;   /* 4px */
+  --space-2: 0.5rem;    /* 8px */
+  --space-3: 0.75rem;   /* 12px */
+  --space-4: 1rem;      /* 16px */
+  --space-5: 1.25rem;   /* 20px */
+  --space-6: 1.5rem;    /* 24px */
+  --space-8: 2rem;      /* 32px */
+  --space-10: 2.5rem;   /* 40px */
+  --space-12: 3rem;     /* 48px */
+
+  --container-max-width: 1200px;
+  --section-padding-y: var(--space-12);
+  --grid-gap-columns: var(--space-10);
+  --card-padding: var(--space-8);
+  --form-field-gap: var(--space-5);
+
+  /* ==========================================================================
+     4. BORDER RADII & SHADOWS
+     ========================================================================== */
+  --radius-none: 0px;                   /* Architectural sharp corners (buttons, cards, inputs) */
+  --radius-pill: 9999px;                /* Reserved strictly for circular dots if present */
+
+  --shadow-none: none;                  /* Flat design system — no drop shadows */
+  --shadow-focus: 0 0 0 3px rgba(247, 209, 23, 0.45); /* Subtle gold halo + black border */
+
+  /* ==========================================================================
+     5. MOTION & TRANSITIONS
+     ========================================================================== */
+  --transition-fast: 150ms ease-in-out; /* Crisp, restrained state transitions */
+}
+
 @theme {
-  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-display: 'Playfair Display', Georgia, 'Times New Roman', serif;
+  --font-sans: 'Montserrat', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 @layer base {
@@ -14,15 +125,23 @@
 
   body {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    font-size: var(--text-body-size);
+    line-height: var(--text-body-line);
+    font-weight: var(--text-body-weight);
+    background-color: var(--color-bg-canvas);
+    color: var(--color-text-secondary);
   }
 
   h1,
-  h2,
+  h2 {
+    font-family: var(--font-display);
+    color: var(--color-text-primary);
+  }
+
   h3,
   h4 {
-    font-family: var(--font-display);
+    font-family: var(--font-sans);
+    color: var(--color-text-primary);
   }
 
   /* Prevent iOS & WhatsApp in-app browser zoom on focus */
