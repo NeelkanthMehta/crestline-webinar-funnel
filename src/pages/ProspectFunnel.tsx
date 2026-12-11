@@ -28,6 +28,11 @@ interface SubmittedLead {
   ref: string;
 }
 
+interface LeadContact {
+  name: string;
+  email: string;
+}
+
 interface WebinarConfirmation {
   webinarTitle: string;
   slotLabel: string;
@@ -35,6 +40,39 @@ interface WebinarConfirmation {
   joinUrl: string | null;
   dateTime?: string | null;
   inviteAccepted: boolean;
+}
+
+const LEAD_CONTACT_STORAGE_KEY = 'rajivs_forever_funnel_lead_contact';
+
+function readPersistedLeadContact(): LeadContact {
+  const emptyContact = { name: '', email: '' };
+  if (typeof window === 'undefined') return emptyContact;
+
+  try {
+    const stored = window.sessionStorage.getItem(LEAD_CONTACT_STORAGE_KEY);
+    if (!stored) return emptyContact;
+
+    const parsed: unknown = JSON.parse(stored);
+    if (typeof parsed !== 'object' || parsed === null) return emptyContact;
+
+    const contact = parsed as Partial<LeadContact>;
+    return {
+      name: typeof contact.name === 'string' ? contact.name : '',
+      email: typeof contact.email === 'string' ? contact.email : '',
+    };
+  } catch {
+    return emptyContact;
+  }
+}
+
+function persistLeadContact(contact: LeadContact): void {
+  if (typeof window === 'undefined') return;
+
+  try {
+    window.sessionStorage.setItem(LEAD_CONTACT_STORAGE_KEY, JSON.stringify(contact));
+  } catch {
+    // Continue if sessionStorage is unavailable in a restricted browser context.
+  }
 }
 
 function formatIstWebinarDate(dateTimeIso: string): string {
@@ -148,13 +186,14 @@ const WATCH_MILESTONES: Array<{
 ];
 
 export default function ProspectFunnel({ config, urlContext }: ProspectFunnelProps) {
+  const [persistedContact] = useState(readPersistedLeadContact);
   const [step, setStep] = useState<1 | 2 | 3>(1);
-  const [name, setName] = useState('');
+  const [name, setName] = useState(persistedContact.name);
   const [age, setAge] = useState('');
   const [sex, setSex] = useState('');
   const [location, setLocation] = useState('');
   const [phone, setPhone] = useState(urlContext.phone);
-  const [email, setEmail] = useState(urlContext.email);
+  const [email, setEmail] = useState(urlContext.email || persistedContact.email);
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -197,7 +236,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     if (urlContext.phone && !phone) {
       setPhone(urlContext.phone);
     }
-    if (urlContext.email && !email) {
+    if (urlContext.email) {
       setEmail(urlContext.email);
     }
   }, [urlContext.phone, urlContext.email]);
@@ -370,6 +409,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       return;
     }
 
+    persistLeadContact({ name: cleanName, email: cleanEmail });
     setSubmitting(true);
     let createdLeadId: number | undefined;
 
