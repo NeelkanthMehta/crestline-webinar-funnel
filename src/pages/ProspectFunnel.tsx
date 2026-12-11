@@ -605,7 +605,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
             </p>
 
             <h1 className="text-[clamp(2rem,3.2vw,2.75rem)] font-bold tracking-[-0.01em] text-[var(--color-text-primary)] leading-[1.15] text-balance">
-              Build a Predictable Weekly Income Stream From Your Phone
+              Build a predictable income stream from your phone
             </h1>
 
             <p className="text-base text-[var(--color-text-secondary)] leading-[1.6] max-w-[65ch]">
