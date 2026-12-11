@@ -216,9 +216,13 @@ export async function inviteWebinarAttendee(params: {
         method: 'POST',
         headers: buildHeaders(token),
         body: JSON.stringify({
-          firstName: params.firstName,
-          lastName: params.lastName || '',
-          email: params.email,
+          invitees: [
+            {
+              email: params.email,
+              firstName: params.firstName,
+              lastName: params.lastName || '',
+            },
+          ],
         }),
         signal: controller.signal,
       }
@@ -243,22 +247,5 @@ export async function inviteWebinarAttendee(params: {
     return payload;
   } finally {
     clearTimeout(timer);
-  }
-}
-
-/**
- * Best-effort sync to Webinar.gg's official invited roster (/webinar/:webinarId/invite).
- * Non-fatal so one-click join-token links remain available if roster sync rejects duplicates.
- */
-export async function syncWebinarInviteRoster(params: {
-  webinarId: string;
-  firstName: string;
-  lastName: string;
-  email: string;
-}): Promise<void> {
-  try {
-    await inviteWebinarAttendee(params);
-  } catch (err) {
-    console.warn('[Webinar.gg Roster Sync] Skipped gracefully:', (err as Error).message);
   }
 }

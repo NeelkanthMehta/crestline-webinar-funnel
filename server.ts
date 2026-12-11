@@ -41,7 +41,6 @@ import {
   inviteWebinarAttendee,
   isValidWebinarOccurrenceId,
   isValidWebinarSeriesId,
-  syncWebinarInviteRoster,
 } from './server/webinarGg.ts';
 import {
   handleGetUpcomingWebinars,
@@ -884,13 +883,20 @@ async function startServer() {
         return;
       }
 
-      // Best-effort sync to Webinar.gg's official invited roster without blocking join-token delivery
-      await syncWebinarInviteRoster({
-        webinarId: matchedOcc.webinarId,
-        firstName,
-        lastName,
-        email: resolvedEmail,
-      });
+      try {
+        await inviteWebinarAttendee({
+          webinarId: matchedOcc.webinarId,
+          firstName,
+          lastName,
+          email: resolvedEmail,
+        });
+      } catch (err) {
+        console.warn(`[Webinar.gg Invite] Request failed for ${matchedOcc.webinarId}:`, (err as Error).message);
+        res.status(502).json({
+          error: 'Could not complete Webinar.gg registration. Please try again shortly.',
+        });
+        return;
+      }
 
       storedWebinarId = matchedOcc.webinarId;
       storedSlotValue =
@@ -1022,6 +1028,7 @@ async function startServer() {
       webinarId: storedWebinarId,
       dateTime: matchedDateTime,
       timezone: matchedTimezone,
+      inviteAccepted: true,
     });
   });
 

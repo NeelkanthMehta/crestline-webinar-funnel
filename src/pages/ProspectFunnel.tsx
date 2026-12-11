@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, Download, ExternalLink, Loader2, Volume2 } from 'lucide-react';
+import { ArrowRight, CalendarPlus, Check, ExternalLink, Loader2, Volume2 } from 'lucide-react';
 import CalIdBooking from '../components/CalIdBooking';
 import YouTubePlayer, { type YouTubePlayerHandle } from '../components/YouTubePlayer';
 import {
@@ -33,6 +33,7 @@ interface WebinarConfirmation {
   email: string;
   joinUrl: string | null;
   dateTime?: string | null;
+  inviteAccepted: boolean;
 }
 
 function formatIstWebinarDate(dateTimeIso: string): string {
@@ -50,15 +51,7 @@ function formatIstWebinarDate(dateTimeIso: string): string {
   return `${formatted} IST`;
 }
 
-function escapeIcsText(raw: string): string {
-  return raw
-    .replace(/\\/g, '\\\\')
-    .replace(/\r?\n/g, '\\n')
-    .replace(/;/g, '\\;')
-    .replace(/,/g, '\\,');
-}
-
-function formatIcsUtc(date: Date): string {
+function formatGoogleCalendarUtc(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return (
     `${date.getUTCFullYear()}` +
@@ -108,7 +101,7 @@ function inferWebinarStartDate(slotLabel: string): Date {
   return fallback;
 }
 
-function downloadWebinarIcs(
+function openGoogleCalendar(
   slotLabel: string,
   joinUrl: string | null,
   attendeeName: string,
@@ -118,44 +111,21 @@ function downloadWebinarIcs(
   const start =
     parsedIso && !Number.isNaN(parsedIso.getTime()) ? parsedIso : inferWebinarStartDate(slotLabel);
   const end = new Date(start.getTime() + 45 * 60 * 1000);
-  const now = new Date();
-  const uid = `webinar-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}@rajivs-forever`;
-
-  const descParts = [
+  const details = [
     `Reserved seat for ${attendeeName}`,
     `Session: ${slotLabel}`,
     joinUrl ? `Join link: ${joinUrl}` : '',
-  ].filter(Boolean);
+  ].filter(Boolean).join('\n');
 
-  const lines = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//Rajivs Forever Webinar Funnel//EN',
-    'CALSCALE:GREGORIAN',
-    'METHOD:PUBLISH',
-    'BEGIN:VEVENT',
-    `UID:${uid}`,
-    `DTSTAMP:${formatIcsUtc(now)}`,
-    `DTSTART:${formatIcsUtc(start)}`,
-    `DTEND:${formatIcsUtc(end)}`,
-    `SUMMARY:${escapeIcsText(`Live Training Webinar (${slotLabel})`)}`,
-    `DESCRIPTION:${escapeIcsText(descParts.join('\n'))}`,
-    ...(joinUrl ? [`URL:${joinUrl}`, `LOCATION:${escapeIcsText(joinUrl)}`] : []),
-    'END:VEVENT',
-    'END:VCALENDAR',
-  ];
-
-  const blob = new Blob([`${lines.join('\r\n')}\r\n`], {
-    type: 'text/calendar;charset=utf-8',
+  const params = new URLSearchParams({
+    action: 'TEMPLATE',
+    text: `Live Training Webinar (${slotLabel})`,
+    dates: `${formatGoogleCalendarUtc(start)}/${formatGoogleCalendarUtc(end)}`,
+    details,
   });
-  const blobUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = blobUrl;
-  link.download = 'webinar-reservation.ics';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  if (joinUrl) params.set('location', joinUrl);
+
+  window.open(`https://calendar.google.com/calendar/render?${params.toString()}`, '_blank', 'noopener,noreferrer');
 }
 
 const WATCH_MILESTONES: Array<{
@@ -581,6 +551,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         slotLabel?: string;
         joinUrl?: string | null;
         dateTime?: string | null;
+        inviteAccepted?: boolean;
         error?: string;
       };
       if (!res.ok || !data.success) {
@@ -603,6 +574,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         email: cleanEmail,
         joinUrl: data.joinUrl || null,
         dateTime: resolvedDateTime,
+        inviteAccepted: data.inviteAccepted === true,
       });
     } catch {
       setWebinarError('Network error while reserving your webinar seat. Please try again.');
@@ -1184,11 +1156,15 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             ({webinarConfirmation.slotLabel}) · {submittedLead.name}
                           </p>
                           <p className="text-xs text-[var(--color-text-secondary)]">
-                            Your invite has been sent to{' '}
+                            {webinarConfirmation.inviteAccepted
+                              ? 'Webinar.gg has accepted the invite request for'
+                              : 'The webinar seat is reserved for'}{' '}
                             <span className="font-semibold text-[var(--color-text-primary)]">
                               {webinarConfirmation.email}
-                            </span>{' '}
-                            and your WhatsApp (<span className="font-mono">{submittedLead.phone}</span>).
+                            </span>
+                            {webinarConfirmation.inviteAccepted
+                              ? '. If it is not in your inbox, check Spam or Promotions.'
+                              : '.'}
                           </p>
                         </div>
                       </div>
@@ -1199,7 +1175,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             href={webinarConfirmation.joinUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="flex-1 min-h-[48px] px-4 py-2.5 rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] text-xs sm:text-sm font-bold uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color,border-color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
+                            className="w-full sm:flex-1 min-w-0 min-h-[48px] px-3 sm:px-4 py-2.5 rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] text-xs sm:text-sm font-bold uppercase tracking-[0.05em] sm:tracking-[0.1em] flex items-center justify-center gap-2 text-center break-words transition-[background-color,color,border-color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2"
                           >
                             <span>Open Webinar Join Link</span>
                             <ExternalLink className="w-4 h-4 shrink-0" />
@@ -1208,17 +1184,17 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                         <button
                           type="button"
                           onClick={() =>
-                            downloadWebinarIcs(
+                            openGoogleCalendar(
                               webinarConfirmation.slotLabel,
                               webinarConfirmation.joinUrl,
                               submittedLead.name,
                               webinarConfirmation.dateTime
                             )
                           }
-                          className="flex-1 min-h-[48px] px-4 py-2.5 rounded-none border-2 border-[var(--color-brand-black)] bg-transparent hover:bg-[var(--color-brand-black)] text-[var(--color-brand-black)] hover:text-[var(--color-text-inverse)] text-xs sm:text-sm font-bold uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer whitespace-nowrap"
+                          className="w-full sm:flex-1 min-w-0 min-h-[48px] px-3 sm:px-4 py-2.5 rounded-none border-2 border-[var(--color-brand-black)] bg-transparent hover:bg-[var(--color-brand-black)] text-[var(--color-brand-black)] hover:text-[var(--color-text-inverse)] text-xs sm:text-sm font-bold uppercase tracking-[0.05em] sm:tracking-[0.1em] flex items-center justify-center gap-2 text-center break-words transition-[background-color,color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer"
                         >
-                          <Download className="w-4 h-4 shrink-0" />
-                          <span>Add to Calendar (.ics)</span>
+                          <CalendarPlus className="w-4 h-4 shrink-0" />
+                          <span>Add to Google Calendar</span>
                         </button>
                       </div>
 
