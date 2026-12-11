@@ -30,7 +30,7 @@ Architecture and operational playbook for letting leads pick between the next tw
 | `GET` | `/webinar/?page=1&limit=10` | List standalone/recurring webinars to discover `seriesId`. |
 | `GET` | `/webinar-series/:seriesId` | Fetch series `timezone` and `data.occurrences` (`id`, UTC `dateTime`, public `url`). |
 | `POST` | `/webinar/join-token` | Generate a one-time direct join token for `webinarId`; append `?token=<token>` to the occurrence `url`. |
-| `POST` | `/webinar/:webinarId/invite` | Optional/alternative: add lead to Webinar.gg's official invited roster and send Webinar.gg's native email invite. |
+| `POST` | `/webinar/:webinarId/invite` | Optional/alternative: add lead to Webinar.gg's official invited roster and send Webinar.gg's native email invite. Body **must** wrap attendees in `{ invitees: [{ email, firstName, lastName }] }`. |
 
 ## Core Implementation Flow
 
@@ -48,8 +48,8 @@ Architecture and operational playbook for letting leads pick between the next tw
 ## Critical Caveats & Edge Cases
 
 - **Automated Email Reminders Are Off by Default:** Newly generated occurrences in a Webinar.gg recurring series have automated reminders disabled by default. Either enable reminders in the Webinar.gg series dashboard settings or send custom confirmation + reminder emails (with `.ics` attachment and `joinUrl`) from the backend.
-- **`/join-token` vs. `/invite` Roster Behavior:** `POST /webinar/join-token` only produces a direct join URL; it does **not** add the lead to Webinar.gg's official invited roster or send Webinar.gg's native invite email. If roster tracking or native emails are required, also call `POST /webinar/:webinarId/invite` inside the registration handler.
+- **`/join-token` vs. `/invite` Roster Behavior:** `POST /webinar/join-token` only produces a direct join URL; it does **not** add the lead to Webinar.gg's official invited roster or send Webinar.gg's native invite email. If roster tracking or native emails are required, also call `POST /webinar/:webinarId/invite` with `{ invitees: [{ email, firstName, lastName }] }` inside the registration handler (treat as best-effort if `join-token` already succeeded, returning `inviteAccepted` to the UI).
 - **Full Interactive Live Room Embed:** Embed `<iframe src="<occurrence_url>?token=<token>">` using `postMessage` for parent-child communication (basic dashboard stream embeds exclude interactive chat).
-- **Codebase Alignment Note:** When modifying this repository (`rajivs-forever-webinar-funnel`), keep `AGENTS.md` invariants intact (ESM `.ts` relative server imports, PostgreSQL `withTransaction`, and syncing `app_meta` / `AdminDashboard.tsx` if replacing the existing manual slot IDs and `https://webinar.gg<path>/invite` flow).
+- **Codebase Alignment Note:** In `rajivs-forever-webinar-funnel`, `server/webinarGg.ts` powers `/api/webinar/options` + `/api/webinar/register` (and `server/webinar.ts` provides Option A `/api/webinars/upcoming`, `/api/webinars/register`, `/api/webinar-webhook`, and reminder sweeps backed by `webinar_registrations`). Keep `AGENTS.md` invariants intact (ESM `.ts` relative server imports, PostgreSQL `withTransaction`, and `app_meta` / `AdminDashboard.tsx` sync).
 
 See [Reference Implementation Patterns](./references/implementation-patterns.md) for backend, frontend, and webhook reference snippets.
