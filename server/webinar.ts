@@ -410,11 +410,10 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
     return;
   }
 
-  if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+  if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
     res.status(400).json({ error: 'Please enter a valid email address.' });
     return;
   }
-  const normalizedEmail = rawEmail.toLowerCase();
 
   const token = getWebinarGgToken();
   if (!token) {
@@ -427,7 +426,7 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
   let matchedLead: MatchedLeadBookingRow | undefined;
   if (leadIdInput !== null) {
     const idRes = await query<MatchedLeadBookingRow>(
-      `SELECT id, session_id, name, age, sex, phone, location, sponsor_id, referral_phone,
+      `SELECT id, session_id, name, age, sex, phone, email, location, sponsor_id, referral_phone,
               assigned_downline_id, assignment_source, downline_counted,
               utm_source, utm_campaign, utm_content, ref_id
        FROM leads
@@ -440,7 +439,7 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
 
   if (!matchedLead && sessionIdInput) {
     const sessRes = await query<MatchedLeadBookingRow>(
-      `SELECT id, session_id, name, age, sex, phone, location, sponsor_id, referral_phone,
+      `SELECT id, session_id, name, age, sex, phone, email, location, sponsor_id, referral_phone,
               assigned_downline_id, assignment_source, downline_counted,
               utm_source, utm_campaign, utm_content, ref_id
        FROM leads
@@ -456,6 +455,13 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
     res.status(404).json({ error: 'Lead record not found for the provided leadId or sessionId.' });
     return;
   }
+
+  const effectiveEmail = rawEmail || (matchedLead.email || '').trim();
+  if (!effectiveEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(effectiveEmail)) {
+    res.status(400).json({ error: 'Please enter a valid email address.' });
+    return;
+  }
+  const normalizedEmail = effectiveEmail.toLowerCase();
 
   const nameParts = matchedLead.name.trim().split(/\s+/).filter(Boolean);
   const firstName = nameParts[0] || 'Prospect';

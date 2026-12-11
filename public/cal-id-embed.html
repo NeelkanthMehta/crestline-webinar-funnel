@@ -47,6 +47,7 @@
             : 'system';
 
         var name = (params.get('name') || '').trim().slice(0, 120);
+        var email = (params.get('email') || '').trim().slice(0, 180);
         var notes = (params.get('notes') || '').trim().slice(0, 500);
 
         var host = document.getElementById('cal-id-host');
@@ -101,9 +102,10 @@
               calLink: calLink,
               height: height,
             };
-            if (name || notes) {
+            if (name || email || notes) {
               inlineOptions.config = {};
               if (name) inlineOptions.config.name = name;
+              if (email) inlineOptions.config.email = email;
               if (notes) inlineOptions.config.notes = notes;
             }
 

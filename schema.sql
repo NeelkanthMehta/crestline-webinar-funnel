@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS leads (
   location TEXT NOT NULL,
   city_tier TEXT NOT NULL,
   phone TEXT NOT NULL,
+  email TEXT DEFAULT NULL,
   ref_id TEXT NOT NULL DEFAULT 'DIRECT',
   sponsor_id TEXT DEFAULT NULL,
   referral_phone TEXT DEFAULT NULL,

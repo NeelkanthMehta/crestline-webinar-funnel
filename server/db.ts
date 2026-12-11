@@ -118,6 +118,7 @@ export async function initDb(): Promise<void> {
         location TEXT NOT NULL,
         city_tier TEXT NOT NULL,
         phone TEXT NOT NULL,
+        email TEXT DEFAULT NULL,
         ref_id TEXT NOT NULL DEFAULT 'DIRECT',
         sponsor_id TEXT DEFAULT NULL,
         referral_phone TEXT DEFAULT NULL,
@@ -195,6 +196,7 @@ export async function initDb(): Promise<void> {
 
     // Safe idempotent column migrations for pre-existing tables
     await client.query(`
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS email TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS sponsor_id TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS referral_phone TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS assigned_downline_id INTEGER REFERENCES downlines(id);
@@ -492,6 +494,7 @@ export interface MatchedLeadBookingRow {
   age?: number;
   sex?: string;
   phone: string;
+  email?: string | null;
   location: string;
   sponsor_id: string | null;
   referral_phone: string | null;

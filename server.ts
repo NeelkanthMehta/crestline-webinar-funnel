@@ -337,6 +337,7 @@ async function startServer() {
     const genderRaw = body.gender ?? body.sex;
     const cityRaw = body.city ?? body.location;
     const whatsappPhoneRaw = body.whatsapp_phone ?? body.phone;
+    const emailRaw = body.email;
     const sponsorIdRaw = body.sponsor_id ?? body.ref;
     const referralPhoneRaw = body.referral_phone;
 
@@ -347,6 +348,7 @@ async function startServer() {
     const location = typeof cityRaw === 'string' ? cityRaw.trim().slice(0, 120) : '';
     const phone = typeof whatsappPhoneRaw === 'string' ? whatsappPhoneRaw.trim().slice(0, 32) : '';
     const phoneDigits = phone.replace(/\D/g, '');
+    const email = typeof emailRaw === 'string' ? emailRaw.trim().slice(0, 180).toLowerCase() : '';
 
     if (name.length < 2) {
       res.status(400).json({ error: 'Please enter your full name.' });
@@ -366,6 +368,10 @@ async function startServer() {
     }
     if (phoneDigits.length < 7 || phoneDigits.length > 15) {
       res.status(400).json({ error: 'Please enter a valid WhatsApp phone number.' });
+      return;
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
       return;
     }
 
@@ -413,11 +419,11 @@ async function startServer() {
 
       const insertRes = await client.query<{ id: number }>(
         `INSERT INTO leads (
-          session_id, name, age, age_bracket, sex, location, city_tier, phone,
+          session_id, name, age, age_bracket, sex, location, city_tier, phone, email,
           ref_id, sponsor_id, referral_phone, assigned_downline_id, downline_slot,
           assignment_source, downline_counted,
           utm_source, utm_campaign, utm_content, booking_status, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, 'lead', $18)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17, $18, 'lead', $19)
         RETURNING id`,
         [
           sessionId,
@@ -428,6 +434,7 @@ async function startServer() {
           location,
           cityTier,
           phone,
+          email || null,
           normalizedRef,
           sponsorId,
           referralPhone,
@@ -467,6 +474,7 @@ async function startServer() {
       city_tier: cityTier,
       whatsapp_phone: phone,
       phone,
+      email: email || null,
       ref: normalizedRef,
       sponsor_id: sponsorId,
       referral_phone: referralPhone,
@@ -482,6 +490,7 @@ async function startServer() {
     res.status(201).json({
       ok: true,
       lead_id: leadId,
+      email: email || null,
       ref: normalizedRef,
       sponsor_id: sponsorId,
       referral_phone: referralPhone,
@@ -766,7 +775,7 @@ async function startServer() {
     let matchedLead: MatchedLeadBookingRow | undefined;
     if (leadIdInput !== null) {
       const idRes = await query<MatchedLeadBookingRow>(
-        `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+        `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
                 assigned_downline_id, assignment_source, downline_counted,
                 utm_source, utm_campaign, utm_content, ref_id
          FROM leads
@@ -781,7 +790,7 @@ async function startServer() {
     if (!matchedLead && inputPhoneDigits.length >= 7) {
       const lastTen = inputPhoneDigits.slice(-10);
       const phoneRes = await query<MatchedLeadBookingRow>(
-        `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+        `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
                 assigned_downline_id, assignment_source, downline_counted,
                 utm_source, utm_campaign, utm_content, ref_id
          FROM leads
@@ -794,7 +803,7 @@ async function startServer() {
 
     if (!matchedLead && sessionIdInput) {
       const sessRes = await query<MatchedLeadBookingRow>(
-        `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+        `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
                 assigned_downline_id, assignment_source, downline_counted,
                 utm_source, utm_campaign, utm_content, ref_id
          FROM leads
@@ -818,7 +827,8 @@ async function startServer() {
       rawLastName || (nameParts.length > 1 ? nameParts.slice(1).join(' ') : 'Attendee');
 
     const phoneDigits = inputPhoneDigits || (matchedLead?.phone || '').replace(/\D/g, '');
-    const resolvedEmail = rawEmail || `${phoneDigits || 'prospect'}@crestline-lead.local`;
+    const effectiveEmail = rawEmail || (matchedLead?.email || '').trim();
+    const resolvedEmail = effectiveEmail || `${phoneDigits || 'prospect'}@crestline-lead.local`;
 
     let joinToken: string | null = null;
     let joinUrl: string | null = null;

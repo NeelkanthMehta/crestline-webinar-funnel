@@ -71,6 +71,7 @@ interface LeadListRow {
   location: string;
   city_tier: string;
   phone: string;
+  email?: string | null;
   ref_id: string;
   sponsor_id: string | null;
   referral_phone: string | null;
@@ -1770,6 +1771,11 @@ export default function AdminDashboard({
                                 <div className="font-mono text-[11px] text-[var(--color-text-muted)] tabular-nums">
                                   {lead.phone}
                                 </div>
+                                {lead.email && (
+                                  <div className="text-[11px] text-[var(--color-text-muted)] truncate max-w-[220px]">
+                                    {lead.email}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3 px-3 font-mono text-[11px]">
                                 <div className="text-[var(--color-text-primary)]">{lead.utm_campaign}</div>

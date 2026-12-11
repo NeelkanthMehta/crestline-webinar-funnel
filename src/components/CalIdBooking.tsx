@@ -7,6 +7,7 @@ export interface CalIdBookingProps {
   theme?: 'system' | 'light' | 'dark';
   brandColor?: string;
   name?: string;
+  email?: string;
   notes?: string;
   title?: string;
   onInteraction?: () => void;
@@ -22,6 +23,7 @@ export default function CalIdBooking({
   theme = 'light',
   brandColor = '#111111',
   name,
+  email,
   notes,
   title = 'Personal 1-on-1 Meeting Scheduler (Cal ID)',
   onInteraction,
@@ -38,7 +40,15 @@ export default function CalIdBooking({
   }, [onInteraction]);
 
   const cleanCalLink = calLink.trim().replace(/^\/+|\/+$/g, '') || 'rajivmehta/bizopp-meeting';
-  const publicUrl = `https://cal.id/${cleanCalLink}`;
+  const publicUrl = useMemo(() => {
+    const base = `https://cal.id/${cleanCalLink}`;
+    const qs = new URLSearchParams();
+    if (name?.trim()) qs.set('name', name.trim());
+    if (email?.trim()) qs.set('email', email.trim());
+    if (notes?.trim()) qs.set('notes', notes.trim());
+    const queryStr = qs.toString();
+    return queryStr ? `${base}?${queryStr}` : base;
+  }, [cleanCalLink, name, email, notes]);
 
   const iframeSrc = useMemo(() => {
     const qs = new URLSearchParams({
@@ -49,9 +59,10 @@ export default function CalIdBooking({
       theme,
     });
     if (name?.trim()) qs.set('name', name.trim());
+    if (email?.trim()) qs.set('email', email.trim());
     if (notes?.trim()) qs.set('notes', notes.trim());
     return `/cal-id-embed.html?${qs.toString()}`;
-  }, [embedId, cleanCalLink, height, brandColor, theme, name, notes]);
+  }, [embedId, cleanCalLink, height, brandColor, theme, name, email, notes]);
 
   useEffect(() => {
     setFrameHeight(height);

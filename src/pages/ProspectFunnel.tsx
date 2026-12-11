@@ -24,6 +24,7 @@ interface SubmittedLead {
   sex: string;
   location: string;
   phone: string;
+  email: string;
   ref: string;
 }
 
@@ -153,6 +154,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [sex, setSex] = useState('');
   const [location, setLocation] = useState('');
   const [phone, setPhone] = useState(urlContext.phone);
+  const [email, setEmail] = useState(urlContext.email);
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -167,7 +169,6 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [webinarOptionsError, setWebinarOptionsError] = useState('');
   const [selectedWebinarId, setSelectedWebinarId] = useState('');
   const [showLiveRoomEmbed, setShowLiveRoomEmbed] = useState(false);
-  const [webinarEmail, setWebinarEmail] = useState(urlContext.email);
   const [webinarSubmitting, setWebinarSubmitting] = useState(false);
   const [webinarError, setWebinarError] = useState('');
   const [webinarConfirmation, setWebinarConfirmation] = useState<WebinarConfirmation | null>(null);
@@ -196,8 +197,8 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     if (urlContext.phone && !phone) {
       setPhone(urlContext.phone);
     }
-    if (urlContext.email && !webinarEmail) {
-      setWebinarEmail(urlContext.email);
+    if (urlContext.email && !email) {
+      setEmail(urlContext.email);
     }
   }, [urlContext.phone, urlContext.email]);
 
@@ -342,6 +343,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     const cleanLocation = location.trim();
     const cleanPhone = phone.trim();
     const digits = cleanPhone.replace(/\D/g, '');
+    const cleanEmail = email.trim();
 
     if (cleanName.length < 2) {
       setFormError('Please enter your full name.');
@@ -363,6 +365,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       setFormError('Please enter a valid WhatsApp phone number (7 to 15 digits).');
       return;
     }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setFormError('Please enter a valid email address.');
+      return;
+    }
 
     setSubmitting(true);
     let createdLeadId: number | undefined;
@@ -381,6 +387,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           gender: cleanSex,
           city: cleanLocation,
           whatsapp_phone: cleanPhone,
+          email: cleanEmail,
           sponsor_id: urlContext.sponsor_id,
           ref: urlContext.ref,
           referral_phone: urlContext.referral_phone || null,
@@ -407,6 +414,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       sex: cleanSex,
       location: cleanLocation,
       phone: cleanPhone,
+      email: cleanEmail,
       ref: urlContext.ref,
     });
 
@@ -492,7 +500,12 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     if (!submittedLead) return calIdPublicUrl;
     const notes = buildCalNotes();
     const sep = calIdPublicUrl.includes('?') ? '&' : '?';
-    return `${calIdPublicUrl}${sep}name=${encodeURIComponent(submittedLead.name)}&notes=${encodeURIComponent(notes)}`;
+    const qs = new URLSearchParams({
+      name: submittedLead.name,
+      email: submittedLead.email,
+      notes,
+    });
+    return `${calIdPublicUrl}${sep}${qs.toString()}`;
   };
 
   const handleBookingClick = () => {
@@ -514,9 +527,9 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     if (!submittedLead || webinarSubmitting) return;
     setWebinarError('');
 
-    const cleanEmail = webinarEmail.trim();
+    const cleanEmail = submittedLead.email.trim();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setWebinarError('Please enter a valid email address to receive your webinar invite.');
+      setWebinarError('A valid email address from Step 1 is required to receive your webinar invite.');
       return;
     }
 
@@ -842,6 +855,36 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   </p>
                 </div>
 
+                <div>
+                  <div className="flex items-baseline justify-between gap-2 mb-1.5">
+                    <label htmlFor="lead-email" className="block text-sm font-semibold text-[var(--color-text-primary)]">
+                      Email Address <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
+                    </label>
+                    {urlContext.email && (
+                      <span className="text-xs text-[var(--color-accent-teal)] font-bold uppercase tracking-[0.06em]">
+                        Auto-filled
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id="lead-email"
+                    name="email"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setFormError('');
+                    }}
+                    placeholder="you@example.com"
+                    className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
+                  />
+                  <p className="mt-1.5 text-xs text-[var(--color-text-muted)]">
+                    Used to send your session confirmation and webinar invite automatically.
+                  </p>
+                </div>
+
                 <div className="pt-2">
                   <button
                     type="submit"
@@ -981,12 +1024,16 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   <dd className="font-mono text-[var(--color-text-primary)] mt-0.5 tabular-nums truncate">{submittedLead.phone}</dd>
                 </div>
                 <div>
+                  <dt className="text-xs uppercase tracking-[0.06em] text-[var(--color-text-muted)]">Email Address</dt>
+                  <dd className="text-[var(--color-text-primary)] mt-0.5 truncate">{submittedLead.email}</dd>
+                </div>
+                <div>
                   <dt className="text-xs uppercase tracking-[0.06em] text-[var(--color-text-muted)]">Profile</dt>
                   <dd className="text-[var(--color-text-primary)] mt-0.5 truncate">
                     {submittedLead.age} · {submittedLead.sex} · {submittedLead.location}
                   </dd>
                 </div>
-                <div>
+                <div className="sm:col-span-2">
                   <dt className="text-xs uppercase tracking-[0.06em] text-[var(--color-text-muted)]">12-Digit Reference ID</dt>
                   <dd className="font-mono text-[var(--color-text-primary)] mt-0.5 tabular-nums truncate">{submittedLead.ref}</dd>
                 </div>
@@ -1077,6 +1124,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           theme="light"
                           brandColor="#111111"
                           name={submittedLead.name}
+                          email={submittedLead.email}
                           notes={buildCalNotes()}
                           onInteraction={handleBookingClick}
                         />
@@ -1085,7 +1133,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                         <span>
                           Public link:{' '}
                           <a
-                            href={calIdPublicUrl}
+                            href={buildCalIdUrl()}
                             target="_blank"
                             rel="noopener noreferrer"
                             onClick={handleBookingClick}
@@ -1131,7 +1179,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       Reserve Your Seat for the Live Group Webinar
                     </h3>
                     <p className="mt-1 text-xs text-[var(--color-text-secondary)] max-w-[65ch]">
-                      Choose one of the next two upcoming sessions (shown in IST) and enter your email for your invite.
+                      Choose one of the next two upcoming sessions (shown in IST). Your name and email ({submittedLead.email}) are auto-filled from Step 1.
                     </p>
                   </div>
 
@@ -1310,32 +1358,6 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                           </div>
                         )}
                       </fieldset>
-
-                      <div className="space-y-1.5">
-                        <label
-                          htmlFor="webinar-email"
-                          className="block text-sm font-semibold text-[var(--color-text-primary)]"
-                        >
-                          Email Address <span className="text-[var(--color-error)]" aria-hidden="true">*</span>
-                        </label>
-                        <input
-                          id="webinar-email"
-                          name="email"
-                          type="email"
-                          required
-                          autoComplete="email"
-                          value={webinarEmail}
-                          onChange={(e) => {
-                            setWebinarEmail(e.target.value);
-                            setWebinarError('');
-                          }}
-                          placeholder="you@example.com"
-                          className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
-                        />
-                        <p className="text-xs text-[var(--color-text-muted)]">
-                          Required — we will send your webinar join invite to your email and WhatsApp.
-                        </p>
-                      </div>
 
                       {webinarError && (
                         <div
