@@ -822,6 +822,7 @@ async function startServer() {
 
     let joinToken: string | null = null;
     let joinUrl: string | null = null;
+    let inviteAccepted = false;
     let slotLabel = '';
     let storedSlotValue = slot || 'series';
     let storedWebinarId = '';
@@ -890,12 +891,9 @@ async function startServer() {
           lastName,
           email: resolvedEmail,
         });
+        inviteAccepted = true;
       } catch (err) {
         console.warn(`[Webinar.gg Invite] Request failed for ${matchedOcc.webinarId}:`, (err as Error).message);
-        res.status(502).json({
-          error: 'Could not complete Webinar.gg registration. Please try again shortly.',
-        });
-        return;
       }
 
       storedWebinarId = matchedOcc.webinarId;
@@ -947,12 +945,9 @@ async function startServer() {
           lastName,
           email: resolvedEmail,
         });
+        inviteAccepted = true;
       } catch (err) {
         console.warn(`[Webinar.gg Invite] Request failed for ${webinarId}:`, (err as Error).message);
-        res.status(502).json({
-          error: 'Could not complete Webinar.gg registration. Please try again shortly.',
-        });
-        return;
       }
 
       joinUrl = extractWebinarGgJoinUrl(invitePayload);
@@ -1028,7 +1023,7 @@ async function startServer() {
       webinarId: storedWebinarId,
       dateTime: matchedDateTime,
       timezone: matchedTimezone,
-      inviteAccepted: true,
+      inviteAccepted,
     });
   });
 

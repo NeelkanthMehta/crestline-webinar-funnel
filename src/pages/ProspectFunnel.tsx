@@ -1164,7 +1164,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             </span>
                             {webinarConfirmation.inviteAccepted
                               ? '. If it is not in your inbox, check Spam or Promotions.'
-                              : '.'}
+                              : '. Use the join link and add this session to Google Calendar.'}
                           </p>
                         </div>
                       </div>
