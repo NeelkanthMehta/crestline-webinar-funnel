@@ -15,7 +15,7 @@ export interface CalIdBookingProps {
 
 /**
  * Renders the Cal ID scheduler inside an isolated same-origin embed document so
- * its `window.Cal` global never collides with `@calcom/embed-react`.
+ * its `window.Cal` global stays isolated from the parent page.
  */
 export default function CalIdBooking({
   calLink = 'rajivmehta/bizopp-meeting',

@@ -1,6 +1,5 @@
 export interface PublicFunnelConfig {
   VIDEO_URL: string;
-  CAL_COM_URL: string;
   CAL_ID_URL: string;
   WEBINAR_GG_URL: string;
   WEBINAR_GG_SERIES_ID: string;
@@ -38,7 +37,6 @@ export interface UpcomingWebinarItem {
 
 export const DEFAULT_FUNNEL_CONFIG: PublicFunnelConfig = {
   VIDEO_URL: 'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz',
-  CAL_COM_URL: 'https://cal.com/bopp-meeting',
   CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
   WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
   WEBINAR_GG_SERIES_ID: '',
@@ -198,7 +196,6 @@ export async function fetchPublicConfig(): Promise<PublicFunnelConfig> {
     const data = (await res.json()) as Partial<PublicFunnelConfig>;
     return {
       VIDEO_URL: data.VIDEO_URL || DEFAULT_FUNNEL_CONFIG.VIDEO_URL,
-      CAL_COM_URL: data.CAL_COM_URL || DEFAULT_FUNNEL_CONFIG.CAL_COM_URL,
       CAL_ID_URL: data.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL,
       WEBINAR_GG_URL: data.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL,
       WEBINAR_GG_SERIES_ID:

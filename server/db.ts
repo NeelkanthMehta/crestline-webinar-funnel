@@ -461,7 +461,7 @@ export async function findMatchingSponsorDownline(
 }
 
 /**
- * Priority 2 Fallback Routing on Cal.com Booking:
+ * Priority 2 Fallback Routing on Booking:
  * Executes active assignment_mode ('round_robin', 'city_match', or 'post_webinar_hold')
  */
 export async function pickCampaignFallbackDownline(
@@ -623,11 +623,10 @@ export async function resolveLeadBookingRouting(
   };
 }
 
-// --- Editable Non-Secret Funnel & Cal.com Settings (persisted in app_meta) ---
+// --- Editable Non-Secret Funnel & Scheduler Settings (persisted in app_meta) ---
 
 export interface SavedFunnelSettings {
   video_url?: string;
-  cal_com_url?: string;
   cal_id_url?: string;
   webinar_gg_url?: string;
   webinar_gg_series_id?: string;
@@ -643,7 +642,6 @@ export interface SavedFunnelSettings {
 
 const SETTINGS_KEYS = [
   'funnel_video_url',
-  'funnel_cal_com_url',
   'funnel_cal_id_url',
   'funnel_webinar_gg_url',
   'webinar_gg_series_id',
@@ -670,7 +668,6 @@ export async function getSavedFunnelSettings(): Promise<SavedFunnelSettings> {
 
   return {
     video_url: map.get('funnel_video_url') || undefined,
-    cal_com_url: map.get('funnel_cal_com_url') || undefined,
     cal_id_url: map.get('funnel_cal_id_url') || undefined,
     webinar_gg_url: map.get('funnel_webinar_gg_url') || undefined,
     webinar_gg_series_id: map.get('webinar_gg_series_id') || undefined,
@@ -695,9 +692,6 @@ export async function saveFunnelSettings(settings: SavedFunnelSettings): Promise
   await withTransaction(async (client) => {
     if (settings.video_url !== undefined) {
       await client.query(upsertSql, ['funnel_video_url', settings.video_url]);
-    }
-    if (settings.cal_com_url !== undefined) {
-      await client.query(upsertSql, ['funnel_cal_com_url', settings.cal_com_url]);
     }
     if (settings.cal_id_url !== undefined) {
       await client.query(upsertSql, ['funnel_cal_id_url', settings.cal_id_url]);

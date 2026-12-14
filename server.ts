@@ -158,10 +158,6 @@ async function getPublicFunnelConfig() {
       saved.video_url || process.env.FUNNEL_VIDEO_URL,
       'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz'
     ),
-    CAL_COM_URL: safeHttpUrl(
-      saved.cal_com_url || process.env.FUNNEL_CAL_COM_URL,
-      'https://cal.com/bopp-meeting'
-    ),
     CAL_ID_URL: safeHttpUrl(
       saved.cal_id_url || process.env.FUNNEL_CAL_ID_URL,
       'https://cal.id/rajivmehta/bizopp-meeting'
@@ -287,15 +283,7 @@ async function startServer() {
     asyncHandler(handleWebinarWebhook)
   );
 
-  // Parse JSON while retaining raw body for Cal.com HMAC verification
-  app.use(
-    express.json({
-      limit: '1mb',
-      verify: (req, _res, buf) => {
-        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
-      },
-    })
-  );
+  app.use(express.json({ limit: '1mb' }));
 
   // =========================================================================
   // PUBLIC FUNNEL & TELEMETRY ENDPOINTS
@@ -575,136 +563,6 @@ async function startServer() {
 
   app.post('/api/lead', handleLeadCapture);
   app.post('/api/leads', handleLeadCapture);
-
-  /**
-   * Cal.com Webhook Receiver (mounted on POST /api/cal-webhook and POST /api/webhooks/cal)
-   * Priority 1 (Sponsor Lock): Keep pre-linked assigned_downline_id if active and increment leads_assigned_count.
-   * Priority 2 (Campaign Traffic Fallback): Execute active assignment_mode (round_robin, city_match, post_webinar_hold).
-   */
-  const handleCalWebhook = asyncHandler(async (req, res) => {
-    const secret = (process.env.CAL_WEBHOOK_SECRET || '').trim();
-    if (secret) {
-      const signature = String(req.headers['x-cal-signature-256'] || '');
-      const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody || Buffer.from('');
-      const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-      const sigBuf = Buffer.from(signature, 'utf8');
-      const expBuf = Buffer.from(expected, 'utf8');
-      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-        res.status(401).json({ error: 'Invalid Cal.com webhook signature.' });
-        return;
-      }
-    }
-
-    const body = (req.body || {}) as {
-      triggerEvent?: string;
-      payload?: {
-        uid?: string;
-        additionalNotes?: string;
-        responses?: {
-          notes?: { value?: string };
-          name?: { value?: string };
-          phone?: { value?: string };
-        };
-      };
-    };
-
-    const trigger = String(body.triggerEvent || 'BOOKING_CREATED').toUpperCase();
-    const payload = body.payload || {};
-    const notes = String(payload.additionalNotes || payload.responses?.notes?.value || '');
-    const attendeeName = String(payload.responses?.name?.value || '').trim();
-    const uid = String(payload.uid || '').trim();
-
-    // Extract phone from "Phone: 919876543210" inside notes or direct phone field
-    const phoneMatch = notes.match(/Phone:\s*([+\d\s-]{7,20})/i);
-    const extractedPhone = (phoneMatch?.[1] || payload.responses?.phone?.value || '').replace(/\D/g, '');
-
-    interface MatchedLeadRow {
-      id: number;
-      location: string;
-      sponsor_id: string | null;
-      referral_phone: string | null;
-      assigned_downline_id: number | null;
-      assignment_source: string | null;
-      downline_counted: number;
-    }
-
-    let matchedLead: MatchedLeadBookingRow | undefined;
-    if (extractedPhone.length >= 7) {
-      const lastTen = extractedPhone.slice(-10);
-      const phoneRes = await query<MatchedLeadBookingRow>(
-        `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
-                assigned_downline_id, assignment_source, downline_counted,
-                utm_source, utm_campaign, utm_content, ref_id
-         FROM leads
-         WHERE regexp_replace(phone, '[^0-9]', '', 'g') LIKE $1
-         ORDER BY id DESC LIMIT 1`,
-        [`%${lastTen}`]
-      );
-      matchedLead = phoneRes.rows[0];
-    }
-    if (!matchedLead && attendeeName) {
-      const nameRes = await query<MatchedLeadBookingRow>(
-        `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
-                assigned_downline_id, assignment_source, downline_counted,
-                utm_source, utm_campaign, utm_content, ref_id
-         FROM leads
-         WHERE lower(name) = lower($1)
-         ORDER BY id DESC LIMIT 1`,
-        [attendeeName]
-      );
-      matchedLead = nameRes.rows[0];
-    }
-
-    if (!matchedLead || trigger !== 'BOOKING_CREATED') {
-      res.json({
-        ok: true,
-        matched_lead_id: matchedLead?.id ?? null,
-        assigned_downline_id: matchedLead?.assigned_downline_id ?? null,
-        routing_priority: null,
-        assignment_source: matchedLead?.assignment_source ?? null,
-      });
-      return;
-    }
-
-    const routingResult = await withTransaction(async (client) => {
-      const now = new Date().toISOString();
-      const routing = await resolveLeadBookingRouting(client, matchedLead!, now);
-
-      await client.query(
-        `UPDATE leads
-         SET booking_status = CASE WHEN booking_status = 'lead' THEN 'booked' ELSE booking_status END,
-             cal_booking_uid = COALESCE(NULLIF($1::text, ''), cal_booking_uid),
-             booked_at = COALESCE(booked_at, $2::text),
-             assigned_downline_id = $3,
-             downline_slot = $4,
-             assignment_source = $5,
-             downline_counted = CASE WHEN $6::boolean THEN 1 ELSE downline_counted END
-         WHERE id = $7`,
-        [
-          uid,
-          now,
-          routing.finalDownlineId,
-          routing.finalSlotNumber,
-          routing.finalSource,
-          routing.shouldIncrementCount,
-          matchedLead!.id,
-        ]
-      );
-
-      return routing;
-    });
-
-    res.json({
-      ok: true,
-      matched_lead_id: matchedLead.id,
-      assigned_downline_id: routingResult.finalDownlineId,
-      routing_priority: routingResult.routingPriority,
-      assignment_source: routingResult.finalSource,
-    });
-  });
-
-  app.post('/api/cal-webhook', handleCalWebhook);
-  app.post('/api/webhooks/cal', handleCalWebhook);
 
   app.post(
     '/api/webhooks/aisensy',
@@ -1628,7 +1486,7 @@ async function startServer() {
     })
   );
 
-  // Funnel & Cal.com Embed Settings (editable directly in /admin)
+  // Funnel & scheduler settings (editable directly in /admin)
   app.get(
     '/api/admin/settings',
     requireAdminAuth,
@@ -1642,7 +1500,6 @@ async function startServer() {
     requireAdminAuth,
     asyncHandler(async (req, res) => {
       const body = (req.body || {}) as Record<string, unknown>;
-      const calUrlRaw = typeof body.CAL_COM_URL === 'string' ? body.CAL_COM_URL.trim() : '';
       const calIdUrlRaw = typeof body.CAL_ID_URL === 'string' ? body.CAL_ID_URL.trim() : '';
       const webinarGgUrlRaw =
         typeof body.WEBINAR_GG_URL === 'string' ? body.WEBINAR_GG_URL.trim() : '';
@@ -1672,21 +1529,6 @@ async function startServer() {
           ? body.PREFILLED_MESSAGE.trim().slice(0, 300)
           : '';
       const unlockRaw = Number(body.UNLOCK_AT_PERCENT);
-
-      if (calUrlRaw) {
-        try {
-          const parsed = new URL(calUrlRaw);
-          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-            res.status(400).json({ error: 'Cal.com URL must start with https:// or http://.' });
-            return;
-          }
-        } catch {
-          res.status(400).json({
-            error: 'Please enter a valid Cal.com event URL (e.g., https://cal.com/your-name/webinar).',
-          });
-          return;
-        }
-      }
 
       let normalizedCalIdUrl: string | undefined;
       if (calIdUrlRaw) {
@@ -1802,7 +1644,6 @@ async function startServer() {
       }
 
       await saveFunnelSettings({
-        cal_com_url: calUrlRaw || undefined,
         cal_id_url: normalizedCalIdUrl,
         webinar_gg_url: webinarGgUrlRaw || undefined,
         webinar_gg_series_id: seriesIdProvided ? seriesIdRaw : undefined,

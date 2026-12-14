@@ -3,7 +3,7 @@ name: codebase-guide
 description: >-
   Architectural map, routing flows, telemetry/KPI rules, and verification
   procedures for rajivs-forever-webinar-funnel. Use when modifying API routes,
-  PostgreSQL schema/analytics, downline routing, YouTube/Cal.com funnel steps,
+  PostgreSQL schema/analytics, downline routing, YouTube/Cal ID/Webinar.gg funnel steps,
   or admin dashboard behavior.
 ---
 
@@ -36,7 +36,7 @@ Read [API, Schema & Metrics Reference](./references/api-and-schema.md) when edit
 
 - **Two-Tier Downline Routing (`server/db.ts` & `server.ts`):**
   - Priority 1 (`sponsor_lock`) runs during `POST /api/lead` via `findMatchingSponsorDownline(sponsorId, referralPhone)` matching `sponsor_code`, 12-digit `member_id`, or `whatsapp_phone` (full digits or trailing 10 digits).
-  - Priority 2 (`round_robin`, `city_match`, `post_webinar_hold`) runs via `resolveLeadBookingRouting()` on `POST /api/cal-webhook` (`BOOKING_CREATED`) or `POST /api/webinar/register` when no active sponsor lock exists, via `pickCampaignFallbackDownline()`.
+  - Priority 2 (`round_robin`, `city_match`, `post_webinar_hold`) runs via `resolveLeadBookingRouting()` on `POST /api/webhooks/cal-id` or `POST /api/webinar/register` when no active sponsor lock exists, via `pickCampaignFallbackDownline()`.
   - `round_robin` locks `app_meta` key `'last_assigned_slot'` with `SELECT ... FOR UPDATE` inside `withTransaction()`.
   - Admin CRUD is exposed at `/api/admin/downlines`; legacy `/api/admin/downline-slots` routes remain aliases. The roster has no fixed count limit.
 

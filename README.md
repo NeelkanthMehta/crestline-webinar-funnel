@@ -9,7 +9,7 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 1. **Prospect Funnel (`/`)** — A 3-step conversion flow ([`src/pages/ProspectFunnel.tsx`](src/pages/ProspectFunnel.tsx)):
    - **Step 1 (Lead Capture):** Collects Name, Age (18–99), Gender (`Male` / `Female` / `Other`), City/Location, and WhatsApp phone number (auto-prefilled from `?phone=`). Captures UTM parameters (`utm_source`, `utm_campaign`, `utm_content`) and referral attribution (`?sponsor=`, `?ref=`, `?referral_phone=`).
    - **Step 2 (Video Gate):** Embeds the orientation video from a YouTube URL (`VIDEO_URL`) with muted autoplay and an unmute control, tracking `video_start` and watch milestones (`10%`, `25%`, `50%`, `75%`, `90%`, `100%`) plus anti-scrubbing time-to-unlock telemetry.
-   - **Step 3 (Seat Reservation & 1-on-1):** Unlocks at `UNLOCK_AT_PERCENT` (default `75%`) and renders both a prefilled Cal.com group webinar widget (`inline` via `@calcom/embed-react` or `new_tab`) and a Cal ID personal 1-on-1 scheduler (`src/components/CalIdBooking.tsx` via `public/cal-id-embed.html`).
+   - **Step 3 (Seat Reservation & 1-on-1):** Unlocks at `UNLOCK_AT_PERCENT` (default `75%`) and offers Webinar.gg group webinar registration alongside a Cal ID personal 1-on-1 scheduler (`src/components/CalIdBooking.tsx` via `public/cal-id-embed.html`).
 2. **Partner Link Generator (`/?mode=partner`)** — Allows downline partners to generate a tracked `https://wa.me/...` link tagged with `[Ref:<12-digit-ID>]` ([`src/pages/PartnerGenerator.tsx`](src/pages/PartnerGenerator.tsx)).
 3. **Admin Analytics & Operations Console (`/admin`)** — Passcode-protected dashboard ([`src/pages/AdminDashboard.tsx`](src/pages/AdminDashboard.tsx)) with 6 tabs:
    - **Overview & Acquisition:** INR spend efficiency (`CPL`, `CPU`, `CPBW`, `CPA`), micro-funnel conversion benchmarks, and campaign breakdown matrix.
@@ -17,11 +17,11 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
    - **ASL & Browsers:** In-app WebView (Instagram, Facebook `FBAN`/`FBAV`, WhatsApp) vs. standard browser split, plus Age Bracket, City Tier, Gender, and Top Cities breakdowns.
    - **Downlines & Leads:** Manage an unlimited roster of active downlines, switch Priority 2 fallback routing (`round_robin`, `city_match`, `post_webinar_hold`), and reconcile lead lifecycle statuses (`lead` → `booked` → `attended` → `closed`).
    - **Ad Spend Ledger (INR):** Log and delete daily INR ad spend entries joined against UTMs.
-   - **Funnel & Scheduler Settings:** Live runtime configuration of video URL, unlock threshold, Cal.com URL, Cal ID URL, embed mode, WhatsApp number, and prefilled message (persisted in PostgreSQL `app_meta`, overriding env defaults).
+   - **Funnel & Scheduler Settings:** Live runtime configuration of video URL, unlock threshold, Cal ID URL, Webinar.gg scheduling, embed mode, WhatsApp number, and prefilled message (persisted in PostgreSQL `app_meta`, overriding env defaults).
 
 ## Tech Stack
 
-- **Frontend:** React 19, TypeScript, Tailwind CSS v4 (`@tailwindcss/vite`), Vite, `recharts`, `lucide-react`, `@calcom/embed-react`
+- **Frontend:** React 19, TypeScript, Tailwind CSS v4 (`@tailwindcss/vite`), Vite, `recharts`, `lucide-react`
 - **Backend:** Express 4 (`server.ts`), `tsx` (dev runner), Node.js
 - **Database:** PostgreSQL via `pg` (`DATABASE_URL`, NeonDB TLS-ready connection pool; reference DDL in [`schema.sql`](schema.sql))
 
@@ -44,7 +44,7 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 │   ├── lib/
 │   │   └── funnel.ts           # URL/UTM parsing, session ID, telemetry client, formatting & shared API types
 │   └── pages/
-│       ├── ProspectFunnel.tsx  # 3-step prospect registration, video gate & Cal.com booking
+│       ├── ProspectFunnel.tsx  # 3-step prospect registration, video gate, Cal ID & Webinar.gg booking
 │       ├── PartnerGenerator.tsx# 12-digit downline WhatsApp referral link generator
 │       └── AdminDashboard.tsx  # Authenticated analytics, downline roster, ad spend & funnel settings UI
 ├── schema.sql                  # Reference PostgreSQL DDL & indexes
@@ -88,9 +88,7 @@ cp .env.example .env
 | `AISENSY_REMINDER_CAMPAIGN` | Campaign for 24-hour and 1-hour scheduled reminders | Optional |
 | `CRON_SECRET` | Required shared secret for `GET /api/cron/run` | Send in `x-cron-secret` or `?secret=` |
 | `CAL_ID_WEBHOOK_SECRET` | Optional shared secret checked on `/api/webhooks/cal-id` | `x-cal-id-secret` or `x-webhook-secret` header |
-| `CAL_WEBHOOK_SECRET` | Optional Cal.com `x-cal-signature-256` HMAC secret | Unsigned webhooks accepted if unset |
 | `FUNNEL_VIDEO_URL` | Default Step 2 YouTube video URL | Overridden by `/admin` Settings |
-| `FUNNEL_CAL_COM_URL` | Default Step 3 Cal.com event URL | Overridden by `/admin` Settings |
 | `FUNNEL_CAL_ID_URL` | Default Step 3 Cal ID personal 1-on-1 event URL | Overridden by `/admin` Settings |
 | `FUNNEL_WHATSAPP_NUMBER` | Default WhatsApp Business digits (no `+`) | Overridden by `/admin` Settings |
 | `FUNNEL_PREFILLED_MESSAGE` | Default template for Partner Links | Overridden by `/admin` Settings |
@@ -121,7 +119,7 @@ NODE_ENV=production npm start
 
 The root `render.yaml` defines a free Node web service that builds the frontend and runs the Express server, so the site and `/api/*` routes share one origin. In Render, create a **Blueprint** from this repository and provide `DATABASE_URL` (your Neon connection string) and `ADMIN_PASSCODE` when prompted. Render generates `SESSION_SECRET` and sets `FUNNEL_UNLOCK_AT_PERCENT` to `75`.
 
-After the first deploy, verify `https://<your-service>.onrender.com/api/health` returns JSON. Configure the AiSensy campaign variables, `AISENSY_API_KEY`, and `CRON_SECRET` in the service environment. Set an external scheduler to request `/api/cron/run` at least every five minutes with `x-cron-secret: <CRON_SECRET>`. The free web service spins down after inactivity, so its first request after a quiet period can take about a minute. A threshold saved in `/admin` overrides the environment default; set **Funnel & Cal.com** to `75` if the deployed config still reports `90`.
+After the first deploy, verify `https://<your-service>.onrender.com/api/health` returns JSON. Configure the AiSensy campaign variables, `AISENSY_API_KEY`, and `CRON_SECRET` in the service environment. Set an external scheduler to request `/api/cron/run` at least every five minutes with `x-cron-secret: <CRON_SECRET>`. The free web service spins down after inactivity, so its first request after a quiet period can take about a minute. A threshold saved in `/admin` overrides the environment default; set **Funnel & Scheduler** to `75` if the deployed config still reports `90`.
 
 ## API & Webhook Reference
 
@@ -130,9 +128,6 @@ After the first deploy, verify `https://<your-service>.onrender.com/api/health` 
 - `GET /api/config` — Returns effective public funnel settings (SQLite `app_meta` overrides env defaults).
 - `POST /api/telemetry` — Records `funnel_sessions` and idempotent `telemetry_events` (`lpv`, `form_submit`, `video_start`, `milestone_10`–`milestone_100`, `cta_unlock`, `booking_click`). Computes `is_scrubber`.
 - `POST /api/lead` (alias `POST /api/leads`) — Validates and saves the lead, resolves Priority 1 sponsor lock, and asynchronously alerts its matched active downline through AiSensy.
-- `POST /api/cal-webhook` (alias `POST /api/webhooks/cal`) — Handles Cal.com `BOOKING_CREATED` events, verifies `x-cal-signature-256` when `CAL_WEBHOOK_SECRET` is set, matches lead by phone (last 10 digits) or name, and routes booking:
-  - **Priority 1 (`sponsor_lock`):** Keeps pre-linked active downline.
-  - **Priority 2 (Campaign Fallback):** Runs active `assignment_mode` (`round_robin`, `city_match`, or `post_webinar_hold`).
 - `POST /api/webhooks/aisensy` — Converts an inbound WhatsApp sender and optional `[Ref:...]` tag into a tracked funnel link and sends it through AiSensy.
 - `POST /api/webhooks/cal-id` — Matches a Cal ID booking to a lead, stores any supplied appointment start/join URL, and sends a booking template. Configure `CAL_ID_WEBHOOK_SECRET` when Cal ID can send a shared-secret header.
 - `GET /api/cron/run` — Secured by `CRON_SECRET`; sends one-time drop-off nudges and scheduled 24h/1h reminders. Invoke it from an external cron service every five minutes. Webinar reminders require a known scheduled start time.

@@ -20,8 +20,8 @@ This is a TypeScript full-stack webinar lead-generation funnel (`server.ts` + `s
 - **Module Imports:** ESM project (`"type": "module"`). Server files (`server.ts`, `server/*.ts`) use explicit `.ts` extensions in relative imports; client files (`src/`) omit extensions. Path alias `@/*` maps to repo root.
 - **Database Changes:** Keep `server/db.ts` `initDb()` idempotent (`CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`) and update `schema.sql` to match. Use `withTransaction(...)` for multi-query mutations and `$1, $2, ...` parameterized queries.
 - **API & Webhook Contracts:**
-  - Maintain both `/api/lead` + `/api/leads` and `/api/cal-webhook` + `/api/webhooks/cal`.
-  - Keep `rawBody` capture in `express.json` for Cal.com `x-cal-signature-256` verification.
+  - Maintain both `/api/lead` + `/api/leads`; retain `/api/webhooks/cal-id` for Cal ID booking updates.
+  - Keep the Webinar.gg webhook mounted with raw-body parsing before `express.json` for signature verification.
   - Keep AiSensy API credentials server-only; external API failures must not block lead or webhook responses.
   - Protect `/api/cron/run` with `CRON_SECRET` and mark reminder flags only after successful delivery.
   - Keep `src/lib/funnel.ts` response types synchronized with `server/analytics.ts` (`getCampaignAnalytics`).

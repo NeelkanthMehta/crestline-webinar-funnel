@@ -184,8 +184,7 @@ export default function AdminDashboard({
   const [slotsSaving, setSlotsSaving] = useState(false);
   const [slotsFeedback, setSlotsFeedback] = useState('');
 
-  // Funnel, Cal.com & Cal ID embed settings state
-  const [calComUrl, setCalComUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_COM_URL);
+  // Funnel, Cal ID & Webinar.gg settings state
   const [calIdUrl, setCalIdUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
   const [webinarGgUrl, setWebinarGgUrl] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
   const [webinarSeriesId, setWebinarSeriesId] = useState(
@@ -323,7 +322,6 @@ export default function AdminDashboard({
       if (settingsRes.ok) {
         const cfgJson = (await settingsRes.json()) as { settings?: PublicFunnelConfig };
         if (cfgJson.settings) {
-          setCalComUrl(cfgJson.settings.CAL_COM_URL);
           setCalIdUrl(cfgJson.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
           setWebinarGgUrl(cfgJson.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
           setWebinarSeriesId(cfgJson.settings.WEBINAR_GG_SERIES_ID || '');
@@ -600,7 +598,6 @@ export default function AdminDashboard({
         method: 'PUT',
         headers: authHeaders(),
         body: JSON.stringify({
-          CAL_COM_URL: calComUrl.trim(),
           CAL_ID_URL: calIdUrl.trim(),
           WEBINAR_GG_URL: webinarGgUrl.trim(),
           WEBINAR_GG_SERIES_ID: webinarSeriesId.trim(),
@@ -628,7 +625,6 @@ export default function AdminDashboard({
         return;
       }
       if (json.settings) {
-        setCalComUrl(json.settings.CAL_COM_URL);
         setCalIdUrl(json.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
         setWebinarGgUrl(json.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
         setWebinarSeriesId(json.settings.WEBINAR_GG_SERIES_ID || '');
@@ -651,7 +647,7 @@ export default function AdminDashboard({
       }
       setSettingsFeedback({
         type: 'success',
-        message: 'Funnel, Cal.com & Cal ID settings saved. Changes are now live on the prospect funnel.',
+        message: 'Funnel and scheduler settings saved. Changes are now live on the prospect funnel.',
       });
     } catch {
       setSettingsFeedback({
@@ -851,18 +847,6 @@ export default function AdminDashboard({
               <Copy className="w-3.5 h-3.5 shrink-0" />
             )}
           </button>
-          <button
-            type="button"
-            onClick={() => handleCopyUrl('cal', '/api/cal-webhook')}
-            className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-none border border-[var(--color-border-hairline)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:border-[var(--color-border-strong)] hover:bg-[var(--color-bg-canvas)] font-mono text-[11px] transition-colors cursor-pointer"
-          >
-            <span className="truncate">/api/cal-webhook</span>
-            {copiedEndpoint === 'cal' ? (
-              <Check className="w-3.5 h-3.5 text-[var(--color-accent-teal)] shrink-0" />
-            ) : (
-              <Copy className="w-3.5 h-3.5 shrink-0" />
-            )}
-          </button>
         </div>
       </aside>
 
@@ -1013,7 +997,7 @@ export default function AdminDashboard({
                     {formatInr(summary.efficiency_inr.cpbw)}
                   </p>
                   <p className="text-xs text-[var(--color-text-muted)] tabular-nums">
-                    {summary.counts.bookings} Cal.com bookings
+                    {summary.counts.bookings} bookings
                   </p>
                 </div>
 
@@ -1530,7 +1514,7 @@ export default function AdminDashboard({
                       ASL Demographic Breakdown (Age, City/Tier, Gender)
                     </h2>
                     <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
-                      Lead volume and Cal.com booking conversions segmented across prospect demographics
+                      Lead volume and booking conversions segmented across prospect demographics
                     </p>
                   </div>
 
@@ -1659,12 +1643,12 @@ export default function AdminDashboard({
              ============================================================== */}
           {activeTab === 'downlines' && analytics && (
             <div className="space-y-6">
-              {/* Cal.com Routing Priority & Fallback Assignment Mode */}
+              {/* Booking Routing Priority & Fallback Assignment Mode */}
               <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
-                      Cal.com Webhook Routing Priority
+                      Booking Routing Priority
                     </h2>
                     <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
                       Priority 1 locks active Sponsor IDs (?sponsor= / ?ref= / referral_phone) on form submit · Priority 2 applies the fallback mode below for direct campaign traffic on booking
@@ -1924,7 +1908,7 @@ export default function AdminDashboard({
                                   className="min-h-[34px] px-2.5 py-1 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-xs font-semibold text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)]"
                                 >
                                   <option value="lead">Lead Submitted</option>
-                                  <option value="booked">Cal.com Booked</option>
+                                  <option value="booked">Booked</option>
                                   <option value="attended">Webinar Attended</option>
                                   <option value="closed">Closed / Converted</option>
                                 </select>
@@ -2284,34 +2268,23 @@ export default function AdminDashboard({
             </div>
           )}
 
-          {/* TAB 6: FUNNEL & CAL.COM EMBED SETTINGS */}
+          {/* TAB 6: FUNNEL & SCHEDULER SETTINGS */}
           {activeTab === 'settings' && (
             <div className="space-y-6">
               <form onSubmit={handleSaveSettings} className="space-y-6">
-                {/* Cal.com & Cal ID Booking Embed Configuration */}
+                {/* Cal ID & Webinar.gg Booking Configuration */}
                 <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-5 sm:p-6 space-y-5">
                   <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
                     <div>
                       <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
-                        Cal.com & Cal ID Event Links · Step 3 Embeds
+                        Cal ID & Webinar.gg Event Links · Step 3 Scheduling
                       </h2>
                       <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
-                        Configure both the group webinar link (Cal.com) and the personal one-to-one
-                        meeting link (Cal ID). Step 3 embeds both schedulers automatically.
+                        Configure the personal one-to-one meeting link (Cal ID) and the webinar
+                        registration link (Webinar.gg) used by Step 3.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3 shrink-0">
-                      {calComUrl.trim() && !calComUrl.includes('your-handle/free-webinar') && (
-                        <a
-                          href={calComUrl.trim()}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-accent-teal)] hover:text-[var(--color-brand-black)] underline underline-offset-4 whitespace-nowrap"
-                        >
-                          <span>Test Cal.com URL</span>
-                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                        </a>
-                      )}
                       {calIdUrl.trim() && (
                         <a
                           href={calIdUrl.trim()}
@@ -2338,28 +2311,6 @@ export default function AdminDashboard({
                   </div>
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="setting-cal-url"
-                        className="block text-xs font-semibold text-[var(--color-text-primary)]"
-                      >
-                        Cal.com Group Webinar URL
-                      </label>
-                      <input
-                        id="setting-cal-url"
-                        type="url"
-                        required
-                        value={calComUrl}
-                        onChange={(e) => setCalComUrl(e.target.value)}
-                        placeholder="https://cal.com/your-username/free-webinar"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono bg-[var(--color-bg-surface)] border border-[var(--color-border-input)] rounded-none text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
-                      />
-                      <p className="text-xs text-[var(--color-text-muted)]">
-                        Copy directly from Cal.com → Event Types → Copy link (do not include query
-                        parameters).
-                      </p>
-                    </div>
-
                     <div className="space-y-1.5">
                       <label
                         htmlFor="setting-cal-id-url"
@@ -2540,22 +2491,9 @@ export default function AdminDashboard({
                     </p>
                   </div>
 
-                  {/* Live Prefill Query Preview */}
+                  {/* Live Cal ID Link Preview */}
                   <div className="bg-[var(--color-bg-canvas)] border border-[var(--color-border-hairline)] rounded-none p-4 space-y-2">
                     <div>
-                      <p className="text-xs font-semibold text-[var(--color-text-primary)]">
-                        Live Prefilled Cal.com Webinar Preview
-                      </p>
-                      <p className="text-xs font-mono text-[var(--color-text-secondary)] break-all leading-relaxed mt-0.5">
-                        {(calComUrl.trim() || 'https://cal.com/your-handle/free-webinar').replace(
-                          /\/+$/,
-                          ''
-                        )}
-                        ?name=Aarav%20Mehta&amp;notes=Ref%3A%20DL01%20%7C%20Phone%3A%20919876543210%20%7C%20ASL%3A%2028%2FMale%2FMumbai
-                        {calEmbedMode === 'inline' ? '&embed=true&layout=month_view&theme=light' : ''}
-                      </p>
-                    </div>
-                    <div className="pt-2 border-t border-[var(--color-border-hairline)]">
                       <p className="text-xs font-semibold text-[var(--color-text-primary)]">
                         Live Cal ID Personal 1-on-1 Link
                       </p>
@@ -2691,53 +2629,6 @@ export default function AdminDashboard({
                 </section>
               </form>
 
-              {/* Cal.com Webhook Confirmation Checklist */}
-              <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-5 sm:p-6 space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
-                      Cal.com Webhook Endpoint (Automatic Booking & Sponsor Attribution)
-                    </h2>
-                    <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
-                      Connect this endpoint in Cal.com → Settings → Developer → Webhooks to track
-                      confirmed bookings, CPBW, and Priority 1 Sponsor Lock routing automatically.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyUrl('cal_webhook_settings', '/api/cal-webhook')}
-                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 border-2 border-[var(--color-brand-black)] bg-transparent hover:bg-[var(--color-brand-black)] rounded-none text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-brand-black)] hover:text-[var(--color-text-inverse)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    {copiedEndpoint === 'cal_webhook_settings' ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 shrink-0" />
-                        <span>Copied Webhook URL</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5 shrink-0" />
-                        <span>Copy Webhook URL</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-
-                <div className="bg-[var(--color-bg-canvas)] border border-[var(--color-border-hairline)] rounded-none px-4 py-3 font-mono text-xs text-[var(--color-text-primary)] break-all">
-                  {typeof window !== 'undefined' ? `${window.location.origin}/api/cal-webhook` : '/api/cal-webhook'}
-                </div>
-
-                <ol className="list-decimal list-inside space-y-1.5 text-xs text-[var(--color-text-secondary)] leading-relaxed">
-                  <li>
-                    In Cal.com, open <span className="font-semibold text-[var(--color-text-primary)]">Settings → Developer → Webhooks</span> and click <span className="font-semibold text-[var(--color-text-primary)]">+ New</span>.
-                  </li>
-                  <li>
-                    Paste the Subscriber URL above and enable the <span className="font-mono text-[var(--color-text-primary)]">BOOKING_CREATED</span> and <span className="font-mono text-[var(--color-text-primary)]">BOOKING_RESCHEDULED</span> triggers.
-                  </li>
-                  <li>
-                    (Optional) Copy your Cal.com signing secret into the server environment variable <span className="font-mono text-[var(--color-text-primary)]">CAL_WEBHOOK_SECRET</span> for HMAC-SHA256 verification.
-                  </li>
-                </ol>
-              </section>
             </div>
           )}
 
