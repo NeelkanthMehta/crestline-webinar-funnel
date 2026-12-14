@@ -2629,6 +2629,56 @@ export default function AdminDashboard({
                 </section>
               </form>
 
+              <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-5 sm:p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
+                      Cal ID Webhook Endpoint (Automatic Booking &amp; Sponsor Attribution)
+                    </h2>
+                    <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
+                      Connect this endpoint to Cal ID booking events to match confirmed bookings,
+                      save appointment details, and apply sponsor routing automatically.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyUrl('cal_id_webhook_settings', '/api/webhooks/cal-id')}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 border-2 border-[var(--color-brand-black)] bg-transparent hover:bg-[var(--color-brand-black)] rounded-none text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-brand-black)] hover:text-[var(--color-text-inverse)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {copiedEndpoint === 'cal_id_webhook_settings' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 shrink-0" />
+                        <span>Copied Webhook URL</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5 shrink-0" />
+                        <span>Copy Webhook URL</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="bg-[var(--color-bg-canvas)] border border-[var(--color-border-hairline)] rounded-none px-4 py-3 font-mono text-xs text-[var(--color-text-primary)] break-all">
+                  {typeof window !== 'undefined'
+                    ? `${window.location.origin}/api/webhooks/cal-id`
+                    : '/api/webhooks/cal-id'}
+                </div>
+
+                <ol className="list-decimal list-inside space-y-1.5 text-xs text-[var(--color-text-secondary)] leading-relaxed">
+                  <li>Configure Cal ID to send booking-created events to this endpoint.</li>
+                  <li>
+                    Include the attendee phone number or name so the booking can be matched to a
+                    lead. Appointment start time and meeting URL are saved when provided.
+                  </li>
+                  <li>
+                    In production, set <span className="font-mono text-[var(--color-text-primary)]">CAL_ID_WEBHOOK_SECRET</span>{' '}
+                    on the server and configure Cal ID to send it in the <span className="font-mono text-[var(--color-text-primary)]">x-cal-id-secret</span>{' '}
+                    or <span className="font-mono text-[var(--color-text-primary)]">x-webhook-secret</span> header.
+                  </li>
+                </ol>
+              </section>
+
             </div>
           )}
 
