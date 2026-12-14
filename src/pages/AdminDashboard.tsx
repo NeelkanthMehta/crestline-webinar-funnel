@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   IndianRupee,
+  Link2,
   Lock,
   LogOut,
   RefreshCw,
@@ -35,15 +36,26 @@ import {
   type PublicFunnelConfig,
   sanitizeDigitsOnly,
 } from '../lib/funnel';
+import PartnerGenerator from './PartnerGenerator';
 
 interface AdminDashboardProps {
   token: string | null;
+  config: PublicFunnelConfig;
+  initialTab?: AdminTab;
+  initialPartnerRef?: string;
   onSetToken: (token: string | null) => void;
   onNavigate: (url: string) => void;
   onConfigUpdated?: (nextConfig: PublicFunnelConfig) => void;
 }
 
-type AdminTab = 'overview' | 'retention' | 'audience' | 'downlines' | 'spend' | 'settings';
+export type AdminTab =
+  | 'overview'
+  | 'retention'
+  | 'audience'
+  | 'downlines'
+  | 'spend'
+  | 'settings'
+  | 'partner';
 
 interface AuthStatus {
   configuredViaEnv: boolean;
@@ -119,6 +131,9 @@ function getTargetStatus(
 
 export default function AdminDashboard({
   token,
+  config,
+  initialTab,
+  initialPartnerRef,
   onSetToken,
   onNavigate,
   onConfigUpdated,
@@ -129,7 +144,13 @@ export default function AdminDashboard({
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [activeTab, setActiveTab] = useState<AdminTab>(initialTab || 'overview');
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [utmSourceFilter, setUtmSourceFilter] = useState('');
@@ -183,10 +204,9 @@ export default function AdminDashboard({
   const [unlockAtPercent, setUnlockAtPercent] = useState(
     String(DEFAULT_FUNNEL_CONFIG.UNLOCK_AT_PERCENT)
   );
-  const [whatsappNumber, setWhatsappNumber] = useState(DEFAULT_FUNNEL_CONFIG.WHATSAPP_NUMBER);
-  const [prefilledMessage, setPrefilledMessage] = useState(
-    DEFAULT_FUNNEL_CONFIG.PREFILLED_MESSAGE
-  );
+  const [whatsappNumber, setWhatsappNumber] = useState(config.WHATSAPP_NUMBER);
+  const [prefilledMessage, setPrefilledMessage] = useState(config.PREFILLED_MESSAGE);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<{
     type: 'success' | 'error';
@@ -308,6 +328,7 @@ export default function AdminDashboard({
           setUnlockAtPercent(String(cfgJson.settings.UNLOCK_AT_PERCENT));
           setWhatsappNumber(cfgJson.settings.WHATSAPP_NUMBER);
           setPrefilledMessage(cfgJson.settings.PREFILLED_MESSAGE);
+          setSettingsLoaded(true);
         }
       }
     } catch (err) {
@@ -711,7 +732,14 @@ export default function AdminDashboard({
     { id: 'downlines', label: 'Downlines (1–10) & Leads', icon: <ShieldAlert className="w-4 h-4 shrink-0" /> },
     { id: 'spend', label: 'Ad Spend Ledger (INR)', icon: <IndianRupee className="w-4 h-4 shrink-0" /> },
     { id: 'settings', label: 'Funnel & Schedulers', icon: <Calendar className="w-4 h-4 shrink-0" /> },
+    { id: 'partner', label: 'Partner Links', icon: <Link2 className="w-4 h-4 shrink-0" /> },
   ];
+
+  const liveConfig: PublicFunnelConfig = {
+    ...config,
+    WHATSAPP_NUMBER: (settingsLoaded ? whatsappNumber : config.WHATSAPP_NUMBER) || config.WHATSAPP_NUMBER,
+    PREFILLED_MESSAGE: (settingsLoaded ? prefilledMessage : config.PREFILLED_MESSAGE) || config.PREFILLED_MESSAGE,
+  };
 
   const summary = analytics?.summary;
 
@@ -2618,6 +2646,16 @@ export default function AdminDashboard({
                 </ol>
               </section>
             </div>
+          )}
+
+          {/* TAB 7: PARTNER LINKS (DOWNLINE WHATSAPP LINK GENERATOR) */}
+          {activeTab === 'partner' && (
+            <PartnerGenerator
+              config={liveConfig}
+              initialRef={initialPartnerRef}
+              onNavigate={onNavigate}
+              embedded
+            />
           )}
         </div>
       </div>

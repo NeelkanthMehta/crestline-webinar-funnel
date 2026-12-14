@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink } from 'lucide-react';
 import {
   copyTextToClipboard,
@@ -11,18 +11,26 @@ interface PartnerGeneratorProps {
   config: PublicFunnelConfig;
   initialRef?: string;
   onNavigate: (url: string) => void;
+  embedded?: boolean;
 }
 
 export default function PartnerGenerator({
   config,
   initialRef,
   onNavigate,
+  embedded = false,
 }: PartnerGeneratorProps) {
   const [memberName, setMemberName] = useState('');
   const [memberId, setMemberId] = useState(
     initialRef && isValidTwelveDigitId(initialRef) ? initialRef : ''
   );
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (initialRef && isValidTwelveDigitId(initialRef)) {
+      setMemberId(initialRef);
+    }
+  }, [initialRef]);
 
   const isCompleteId = isValidTwelveDigitId(memberId);
   const digitCount = memberId.length;
@@ -45,7 +53,7 @@ export default function PartnerGenerator({
   };
 
   return (
-    <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-8 sm:py-12">
+    <div className={embedded ? 'w-full' : 'max-w-[1200px] mx-auto px-4 sm:px-6 py-8 sm:py-12'}>
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-start">
         {/* Left Guidance Column */}
         <div className="lg:col-span-5 space-y-6">

@@ -11,8 +11,7 @@ import {
   readUrlContext,
 } from './lib/funnel';
 import ProspectFunnel from './pages/ProspectFunnel';
-import PartnerGenerator from './pages/PartnerGenerator';
-import AdminDashboard from './pages/AdminDashboard';
+import AdminDashboard, { type AdminTab } from './pages/AdminDashboard';
 
 export default function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
@@ -44,7 +43,35 @@ export default function App() {
 
   const urlContext = readUrlContext(search);
   const isAdminRoute = pathname.startsWith('/admin');
-  const isPartnerMode = !isAdminRoute && urlContext.mode === 'partner';
+  const adminParams = new URLSearchParams(search);
+  const tabParam = adminParams.get('tab');
+  const validAdminTabs: AdminTab[] = [
+    'overview',
+    'retention',
+    'audience',
+    'downlines',
+    'spend',
+    'settings',
+    'partner',
+  ];
+  const requestedAdminTab: AdminTab | undefined =
+    pathname === '/admin/partner'
+      ? 'partner'
+      : tabParam && validAdminTabs.includes(tabParam as AdminTab)
+        ? (tabParam as AdminTab)
+        : undefined;
+
+  useEffect(() => {
+    if (!isAdminRoute && urlContext.mode === 'partner') {
+      const nextParams = new URLSearchParams();
+      nextParams.set('tab', 'partner');
+      if (urlContext.rawRef) nextParams.set('ref', urlContext.rawRef);
+      const target = `/admin?${nextParams.toString()}`;
+      window.history.replaceState({}, '', target);
+      setPathname('/admin');
+      setSearch(`?${nextParams.toString()}`);
+    }
+  }, [isAdminRoute, urlContext.mode, urlContext.rawRef]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--color-bg-canvas)] text-[var(--color-text-secondary)]">
@@ -75,26 +102,12 @@ export default function App() {
                 navigate('/');
               }}
               className={`pb-1 border-b-2 transition-colors duration-150 whitespace-nowrap shrink-0 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-[3px] ${
-                !isAdminRoute && !isPartnerMode
+                !isAdminRoute
                   ? 'border-[var(--color-brand-black)] text-[var(--color-text-primary)]'
                   : 'border-transparent hover:text-[var(--color-accent-teal)] hover:border-[var(--color-accent-teal)]'
               }`}
             >
               Funnel
-            </a>
-            <a
-              href="/?mode=partner"
-              onClick={(e) => {
-                e.preventDefault();
-                navigate('/?mode=partner');
-              }}
-              className={`pb-1 border-b-2 transition-colors duration-150 whitespace-nowrap shrink-0 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-[3px] ${
-                isPartnerMode
-                  ? 'border-[var(--color-brand-black)] text-[var(--color-text-primary)]'
-                  : 'border-transparent hover:text-[var(--color-accent-teal)] hover:border-[var(--color-accent-teal)]'
-              }`}
-            >
-              Partner Links
             </a>
             <a
               href="/admin"
@@ -118,15 +131,12 @@ export default function App() {
         {isAdminRoute ? (
           <AdminDashboard
             token={adminToken}
+            config={config}
+            initialTab={requestedAdminTab}
+            initialPartnerRef={urlContext.rawRef}
             onSetToken={setAdminToken}
             onNavigate={navigate}
             onConfigUpdated={setConfig}
-          />
-        ) : isPartnerMode ? (
-          <PartnerGenerator
-            config={config}
-            initialRef={urlContext.rawRef}
-            onNavigate={navigate}
           />
         ) : (
           <ProspectFunnel config={config} urlContext={urlContext} />
@@ -149,17 +159,6 @@ export default function App() {
                 className="font-bold text-[var(--color-text-primary)] no-underline hover:underline hover:underline-offset-4 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-brand-black)] focus-visible:outline-offset-2 transition-colors duration-150"
               >
                 Prospect Funnel
-              </a>
-              <span aria-hidden="true" className="text-[var(--color-text-primary)]/45">·</span>
-              <a
-                href="/?mode=partner"
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigate('/?mode=partner');
-                }}
-                className="font-bold text-[var(--color-text-primary)] no-underline hover:underline hover:underline-offset-4 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-brand-black)] focus-visible:outline-offset-2 transition-colors duration-150"
-              >
-                Downline Link Generator
               </a>
               <span aria-hidden="true" className="text-[var(--color-text-primary)]/45">·</span>
               <a
