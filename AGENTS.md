@@ -38,7 +38,7 @@ Full-stack TypeScript monolith serving a React 19 + Tailwind CSS v4 + Vite front
 1. **ESM + `.ts` Server Imports + Erasable TS:** `package.json` uses `"type": "module"` and `"start": "node server.ts"` (Node `>=22.18.0` type stripping); `tsconfig.json` sets `allowImportingTsExtensions: true` and `erasableSyntaxOnly: true`. Keep `.ts` extensions on relative imports in `server.ts` and `server/*.ts` (e.g., `./server/db.ts`) and avoid non-erasable TS syntax (e.g., `enum`, parameter properties) in server files.
 2. **PostgreSQL Migrations & Transactions:** Keep table/column creation idempotent in `server/db.ts` (`CREATE TABLE IF NOT EXISTS`, `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`) and mirror changes in `schema.sql`. Wrap multi-step writes in `withTransaction(...)` and preserve `SERIAL` sequence safety. Never delete `data/funnel.db` without explicit user approval.
 3. **Downline Slots & Two-Tier Routing:**
-   - `downlines` is fixed to slots `1..10` (`DL01`–`DL10`).
+   - `downlines` supports unlimited direct/indirect downlines (`id SERIAL`, `slot_number >= 1` unique; `DL01`–`DL10` seeded initially when empty).
    - Priority 1 (`sponsor_lock`): `POST /api/lead` pre-links `assigned_downline_id` if `sponsor_id`/`ref` matches `sponsor_code` or 12-digit `member_id`, or if `referral_phone` matches `whatsapp_phone`.
    - Priority 2 (fallback on `POST /api/cal-webhook` or `POST /api/webinar/register` via `resolveLeadBookingRouting()` when no active sponsor lock exists): executes `app_meta.assignment_mode` (`round_robin`, `city_match`, or `post_webinar_hold`).
    - Increment `downlines.leads_assigned_count` only once per lead (`downline_counted` guard).

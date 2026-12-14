@@ -392,6 +392,7 @@ async function startServer() {
     // Direct Downline Override: pre-link assigned_downline_id immediately if sponsor_id or referral_phone matches `downlines`
     const matchedSponsor = await findMatchingSponsorDownline(sponsorId, referralPhone);
     const assignedDownlineId = matchedSponsor ? matchedSponsor.id : null;
+    const assignedDownlineSlot = matchedSponsor ? matchedSponsor.slot_number : null;
     const assignmentSource = matchedSponsor ? 'sponsor_lock' : null;
 
     const uaHeader = String(req.headers['user-agent'] || '');
@@ -439,7 +440,7 @@ async function startServer() {
           sponsorId,
           referralPhone,
           assignedDownlineId,
-          assignedDownlineId,
+          assignedDownlineSlot,
           assignmentSource,
           utmSource,
           utmCampaign,
@@ -612,7 +613,7 @@ async function startServer() {
           uid,
           now,
           routing.finalDownlineId,
-          routing.finalDownlineId,
+          routing.finalSlotNumber,
           routing.finalSource,
           routing.shouldIncrementCount,
           matchedLead!.id,
@@ -988,7 +989,7 @@ async function startServer() {
             storedSlotValue,
             storedWebinarId,
             routing.finalDownlineId,
-            routing.finalDownlineId,
+            routing.finalSlotNumber,
             routing.finalSource,
             routing.shouldIncrementCount,
             matchedLead.id,
@@ -1461,19 +1462,31 @@ async function startServer() {
         }
       }
 
-      const slotRaw =
-        body.assigned_downline_id !== undefined ? body.assigned_downline_id : body.downline_slot;
-      let parsedSlot: number | null | undefined;
+      const usingDownlineId = body.assigned_downline_id !== undefined;
+      const slotRaw = usingDownlineId ? body.assigned_downline_id : body.downline_slot;
+      let parsedTarget: { id: number; slot_number: number } | null | undefined;
       if (slotRaw !== undefined) {
         if (slotRaw === null || slotRaw === 0) {
-          parsedSlot = null;
+          parsedTarget = null;
         } else {
-          const slot = parseInt(String(slotRaw), 10);
-          if (!Number.isInteger(slot) || slot < 1 || slot > 10) {
-            res.status(400).json({ error: 'assigned_downline_id must be between 1 and 10 (or null).' });
+          const parsedNum = parseInt(String(slotRaw), 10);
+          if (!Number.isInteger(parsedNum) || parsedNum < 1) {
+            res.status(400).json({
+              error: 'assigned_downline_id must be a positive downline ID (or null).',
+            });
             return;
           }
-          parsedSlot = slot;
+          const dlRes = await query<{ id: number; slot_number: number }>(
+            usingDownlineId
+              ? 'SELECT id, slot_number FROM downlines WHERE id = $1 LIMIT 1'
+              : 'SELECT id, slot_number FROM downlines WHERE slot_number = $1 OR id = $1 ORDER BY (slot_number = $1) DESC LIMIT 1',
+            [parsedNum]
+          );
+          if (!dlRes.rows[0]) {
+            res.status(404).json({ error: 'Selected downline does not exist.' });
+            return;
+          }
+          parsedTarget = dlRes.rows[0];
         }
       }
 
@@ -1491,8 +1504,8 @@ async function startServer() {
           );
         }
 
-        if (parsedSlot !== undefined) {
-          if (parsedSlot === null) {
+        if (parsedTarget !== undefined) {
+          if (parsedTarget === null) {
             await client.query(
               "UPDATE leads SET assigned_downline_id = NULL, downline_slot = NULL, assignment_source = 'post_webinar_hold' WHERE id = $1",
               [id]
@@ -1500,7 +1513,7 @@ async function startServer() {
           } else {
             await client.query(
               "UPDATE leads SET assigned_downline_id = $1, downline_slot = $2, assignment_source = 'manual' WHERE id = $3",
-              [parsedSlot, parsedSlot, id]
+              [parsedTarget.id, parsedTarget.slot_number, id]
             );
           }
         }
@@ -1510,7 +1523,7 @@ async function startServer() {
     })
   );
 
-  // Downlines Roster (Slots 1-10 with sponsor_code, 12-digit member_id, whatsapp_phone, city, active)
+  // Downlines Roster (unlimited direct & indirect downlines with sponsor_code, 12-digit member_id, whatsapp_phone, city, active)
   app.get(
     '/api/admin/downline-slots',
     requireAdminAuth,
@@ -1524,6 +1537,81 @@ async function startServer() {
         getAssignmentMode(),
       ]);
       res.json({ slots: slotsRes.rows, assignment_mode: assignmentMode });
+    })
+  );
+
+  app.post(
+    '/api/admin/downline-slots',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as {
+        slot_number?: number;
+        sponsor_code?: string;
+        member_id?: string;
+        member_name?: string;
+        whatsapp_phone?: string;
+        city?: string;
+        active?: boolean;
+      };
+
+      const maxRes = await query<{ next_slot: number }>(
+        'SELECT COALESCE(MAX(slot_number), 0) + 1 AS next_slot FROM downlines'
+      );
+      const slotNumber =
+        body.slot_number !== undefined ? Number(body.slot_number) : maxRes.rows[0].next_slot;
+
+      if (!Number.isInteger(slotNumber) || slotNumber < 1) {
+        res.status(400).json({ error: 'slot_number must be an integer >= 1.' });
+        return;
+      }
+
+      const code = String(body.sponsor_code || `DL${String(slotNumber).padStart(2, '0')}`)
+        .trim()
+        .toUpperCase();
+      if (!isValidSponsorCode(code)) {
+        res.status(400).json({
+          error: `Slot ${slotNumber} sponsor_code must be alphanumeric (e.g. DL01).`,
+        });
+        return;
+      }
+
+      const trimmedId = String(body.member_id || '').trim();
+      if (trimmedId !== '' && !isValidTwelveDigitId(trimmedId)) {
+        res.status(400).json({
+          error: `Slot ${slotNumber} Member ID must be exactly 12 digits (e.g. 910000847301) or blank.`,
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      try {
+        const insertRes = await query(
+          `INSERT INTO downlines (
+            slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
+          RETURNING id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at`,
+          [
+            slotNumber,
+            code,
+            trimmedId,
+            String(body.member_name || '').trim().slice(0, 100),
+            String(body.whatsapp_phone || '').trim().slice(0, 32),
+            String(body.city || '').trim().slice(0, 80),
+            body.active === false ? 0 : 1,
+            now,
+          ]
+        );
+        res.status(201).json({ ok: true, slot: insertRes.rows[0] });
+      } catch (err) {
+        const pgErr = err as { code?: string };
+        if (pgErr.code === '23505') {
+          res.status(409).json({
+            error: `Slot #${slotNumber} or sponsor_code "${code}" already exists.`,
+          });
+          return;
+        }
+        throw err;
+      }
     })
   );
 
@@ -1547,12 +1635,19 @@ async function startServer() {
         return;
       }
 
+      const seenSlots = new Set<number>();
       const seenCodes = new Set<string>();
       for (const s of body.slots) {
-        if (!Number.isInteger(s.slot_number) || s.slot_number < 1 || s.slot_number > 10) {
-          res.status(400).json({ error: 'Each slot_number must be between 1 and 10.' });
+        if (!Number.isInteger(s.slot_number) || s.slot_number < 1) {
+          res.status(400).json({ error: 'Each slot_number must be an integer >= 1.' });
           return;
         }
+        if (seenSlots.has(s.slot_number)) {
+          res.status(400).json({ error: `Duplicate slot_number #${s.slot_number} in request.` });
+          return;
+        }
+        seenSlots.add(s.slot_number);
+
         const code = String(s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`)
           .trim()
           .toUpperCase();
@@ -1579,35 +1674,86 @@ async function startServer() {
 
       const now = new Date().toISOString();
 
-      await withTransaction(async (client) => {
-        // Avoid transient UNIQUE constraint collision if two slots swap sponsor_codes
-        for (const s of body.slots!) {
-          await client.query('UPDATE downlines SET sponsor_code = $1 WHERE slot_number = $2', [
-            `__TMP_${s.slot_number}_${Date.now()}`,
-            s.slot_number,
-          ]);
-        }
-        for (const s of body.slots!) {
-          const code = String(s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`)
-            .trim()
-            .toUpperCase();
-          await client.query(
-            `UPDATE downlines
-             SET sponsor_code = $1, member_id = $2, member_name = $3, whatsapp_phone = $4, city = $5, active = $6, updated_at = $7
-             WHERE slot_number = $8`,
-            [
-              code,
-              String(s.member_id || '').trim(),
-              String(s.member_name || '').trim().slice(0, 100),
-              String(s.whatsapp_phone || '').trim().slice(0, 32),
-              String(s.city || '').trim().slice(0, 80),
-              s.active === false ? 0 : 1,
-              now,
+      try {
+        await withTransaction(async (client) => {
+          // Avoid transient UNIQUE constraint collision if two slots swap sponsor_codes
+          const ts = Date.now();
+          for (const s of body.slots!) {
+            await client.query('UPDATE downlines SET sponsor_code = $1 WHERE slot_number = $2', [
+              `__TMP_${s.slot_number}_${ts}`,
               s.slot_number,
-            ]
-          );
+            ]);
+          }
+          for (const s of body.slots!) {
+            const code = String(s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`)
+              .trim()
+              .toUpperCase();
+            await client.query(
+              `INSERT INTO downlines (
+                slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
+              ON CONFLICT (slot_number) DO UPDATE SET
+                sponsor_code = EXCLUDED.sponsor_code,
+                member_id = EXCLUDED.member_id,
+                member_name = EXCLUDED.member_name,
+                whatsapp_phone = EXCLUDED.whatsapp_phone,
+                city = EXCLUDED.city,
+                active = EXCLUDED.active,
+                updated_at = EXCLUDED.updated_at`,
+              [
+                s.slot_number,
+                code,
+                String(s.member_id || '').trim(),
+                String(s.member_name || '').trim().slice(0, 100),
+                String(s.whatsapp_phone || '').trim().slice(0, 32),
+                String(s.city || '').trim().slice(0, 80),
+                s.active === false ? 0 : 1,
+                now,
+              ]
+            );
+          }
+        });
+      } catch (err) {
+        const pgErr = err as { code?: string };
+        if (pgErr.code === '23505') {
+          res.status(409).json({
+            error: 'A sponsor_code conflicts with an existing downline record.',
+          });
+          return;
         }
+        throw err;
+      }
+
+      res.json({ ok: true });
+    })
+  );
+
+  app.delete(
+    '/api/admin/downline-slots/:id',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const id = parseInt(req.params.id, 10);
+      if (!Number.isInteger(id) || id < 1) {
+        res.status(400).json({ error: 'Invalid downline ID.' });
+        return;
+      }
+
+      const deleted = await withTransaction(async (client) => {
+        await client.query(
+          'UPDATE leads SET assigned_downline_id = NULL, downline_slot = NULL WHERE assigned_downline_id = $1',
+          [id]
+        );
+        const delRes = await client.query<{ id: number }>(
+          'DELETE FROM downlines WHERE id = $1 RETURNING id',
+          [id]
+        );
+        return (delRes.rowCount ?? 0) > 0;
       });
+
+      if (!deleted) {
+        res.status(404).json({ error: 'Downline not found.' });
+        return;
+      }
 
       res.json({ ok: true });
     })

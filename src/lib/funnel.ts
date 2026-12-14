@@ -412,6 +412,7 @@ export interface AnalyticsResponse {
     }>;
   };
   downline_outcomes: Array<{
+    id: number;
     slot_number: number;
     sponsor_code: string;
     member_id: string;

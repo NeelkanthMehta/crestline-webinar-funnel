@@ -10,6 +10,7 @@ import {
   Link2,
   Lock,
   LogOut,
+  Plus,
   RefreshCw,
   ShieldAlert,
   Trash2,
@@ -102,6 +103,7 @@ interface LeadListRow {
 }
 
 interface SlotEditRow {
+  id?: number;
   slot_number: number;
   sponsor_code: string;
   member_id: string;
@@ -282,6 +284,7 @@ export default function AdminDashboard({
         const slJson = (await slotsRes.json()) as {
           assignment_mode?: AssignmentMode;
           slots: Array<{
+            id: number;
             slot_number: number;
             sponsor_code: string;
             member_id: string;
@@ -296,6 +299,7 @@ export default function AdminDashboard({
         }
         setSlotEdits(
           (slJson.slots || []).map((s) => ({
+            id: s.id,
             slot_number: s.slot_number,
             sponsor_code: s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`,
             member_id: s.member_id || '',
@@ -518,12 +522,62 @@ export default function AdminDashboard({
         setSlotsFeedback(json.error || 'Failed to update slots.');
         return;
       }
-      setSlotsFeedback('Downline slots 1–10 saved.');
+      setSlotsFeedback('Downline roster saved.');
       await loadAllData();
     } catch {
       setSlotsFeedback('Network error saving slots.');
     } finally {
       setSlotsSaving(false);
+    }
+  };
+
+  const handleAddDownlineRow = () => {
+    setSlotsFeedback('');
+    setSlotEdits((prev) => {
+      const nextSlot = prev.reduce((max, row) => Math.max(max, row.slot_number), 0) + 1;
+      return [
+        ...prev,
+        {
+          slot_number: nextSlot,
+          sponsor_code: `DL${String(nextSlot).padStart(2, '0')}`,
+          member_id: '',
+          member_name: '',
+          whatsapp_phone: '',
+          city: '',
+          active: true,
+        },
+      ];
+    });
+  };
+
+  const handleDeleteDownlineRow = async (slot: SlotEditRow) => {
+    setSlotsFeedback('');
+    if (!slot.id) {
+      setSlotEdits((prev) => prev.filter((row) => row.slot_number !== slot.slot_number));
+      return;
+    }
+    if (
+      (slot.member_id.trim() || slot.member_name.trim()) &&
+      !window.confirm(
+        `Remove downline #${slot.slot_number} (${slot.sponsor_code}${slot.member_name ? ` · ${slot.member_name}` : ''})?`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await fetch(`/api/admin/downline-slots/${slot.id}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setSlotsFeedback(json.error || 'Failed to delete downline.');
+        return;
+      }
+      setSlotsFeedback(`Downline #${slot.slot_number} removed.`);
+      await loadAllData();
+    } catch {
+      setSlotsFeedback('Network error removing downline.');
     }
   };
 
@@ -729,7 +783,7 @@ export default function AdminDashboard({
     { id: 'overview', label: 'Overview & Acquisition', icon: <BarChart3 className="w-4 h-4 shrink-0" /> },
     { id: 'retention', label: 'Retention & Integrity', icon: <Activity className="w-4 h-4 shrink-0" /> },
     { id: 'audience', label: 'ASL & Browsers', icon: <Users className="w-4 h-4 shrink-0" /> },
-    { id: 'downlines', label: 'Downlines (1–10) & Leads', icon: <ShieldAlert className="w-4 h-4 shrink-0" /> },
+    { id: 'downlines', label: 'Downlines & Leads', icon: <ShieldAlert className="w-4 h-4 shrink-0" /> },
     { id: 'spend', label: 'Ad Spend Ledger (INR)', icon: <IndianRupee className="w-4 h-4 shrink-0" /> },
     { id: 'settings', label: 'Funnel & Schedulers', icon: <Calendar className="w-4 h-4 shrink-0" /> },
     { id: 'partner', label: 'Partner Links', icon: <Link2 className="w-4 h-4 shrink-0" /> },
@@ -1591,7 +1645,7 @@ export default function AdminDashboard({
           )}
 
           {/* ==============================================================
-              TAB 4: DOWNLINE OUTCOME TRACKING (SLOTS 1-10) & LEAD OUTCOMES
+              TAB 4: DOWNLINE OUTCOME TRACKING & LEAD OUTCOMES
              ============================================================== */}
           {activeTab === 'downlines' && analytics && (
             <div className="space-y-6">
@@ -1617,7 +1671,7 @@ export default function AdminDashboard({
                       {
                         id: 'round_robin',
                         title: 'Round Robin',
-                        desc: 'Cycles campaign bookings evenly across active downline slots 1–10.',
+                        desc: 'Cycles campaign bookings evenly across all active downline slots.',
                       },
                       {
                         id: 'city_match',
@@ -1660,10 +1714,10 @@ export default function AdminDashboard({
               <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none overflow-hidden">
                 <div className="px-5 py-4 border-b border-[var(--color-border-hairline)]">
                   <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
-                    Downline Outcome Tracking (Slots 1–10)
+                    Downline Outcome Tracking
                   </h2>
                   <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
-                    Sponsor codes (DL01–DL10), 12-digit Member IDs, confirmed webhook assignments, attendance rate, and originating utm_campaign
+                    Sponsor codes (e.g. DL01, DL02, …), 12-digit Member IDs, confirmed webhook assignments, attendance rate, and originating utm_campaign
                   </p>
                 </div>
 
@@ -1684,7 +1738,7 @@ export default function AdminDashboard({
                     </thead>
                     <tbody className="divide-y divide-[var(--color-border-hairline)]">
                       {analytics.downline_outcomes.map((slot) => (
-                        <tr key={slot.slot_number} className="hover:bg-[var(--color-bg-canvas)]">
+                        <tr key={slot.id ?? slot.slot_number} className="hover:bg-[var(--color-bg-canvas)]">
                           <td className="py-3 px-4">
                             <div className="font-mono font-bold text-[var(--color-text-primary)] tabular-nums">
                               {slot.sponsor_code}
@@ -1771,7 +1825,7 @@ export default function AdminDashboard({
                         </tr>
                       ) : (
                         leadsList.map((lead) => {
-                          const assignedSlot = lead.assigned_downline_id ?? lead.downline_slot ?? 0;
+                          const assignedDownlineId = lead.assigned_downline_id ?? 0;
                           const routeLabel =
                             lead.assignment_source === 'sponsor_lock'
                               ? 'Sponsor Lock'
@@ -1830,7 +1884,7 @@ export default function AdminDashboard({
                               <td className="py-3 px-3">
                                 <select
                                   aria-label={`Downline slot for ${lead.name}`}
-                                  value={assignedSlot}
+                                  value={assignedDownlineId}
                                   onChange={(e) => {
                                     const val = parseInt(e.target.value, 10);
                                     void handleUpdateLeadOutcome(lead.id, {
@@ -1840,9 +1894,10 @@ export default function AdminDashboard({
                                   className="min-h-[34px] px-2 py-1 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-xs font-mono text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)]"
                                 >
                                   <option value={0}>Unassigned (Hold)</option>
-                                  {Array.from({ length: 10 }, (_, idx) => idx + 1).map((n) => (
-                                    <option key={n} value={n}>
-                                      DL{String(n).padStart(2, '0')} (Slot {n})
+                                  {(analytics.downline_outcomes || []).map((dl) => (
+                                    <option key={dl.id} value={dl.id}>
+                                      {dl.sponsor_code} (Slot {dl.slot_number}
+                                      {dl.member_name ? ` · ${dl.member_name}` : ''})
                                     </option>
                                   ))}
                                 </select>
@@ -1873,36 +1928,46 @@ export default function AdminDashboard({
                 </div>
               </section>
 
-              {/* Configure Downline Roster (Slots 1-10) */}
+              {/* Configure Downline Roster */}
               <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
-                      Configure Downline Roster (Slots 1–10)
+                      Configure Downline Roster ({slotEdits.length})
                     </h2>
                     <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
-                      Set sponsor_code (DL01–DL10), 12-digit Member ID, WhatsApp phone (for referral_phone matching), and City (for city_match routing)
+                      Add unlimited direct and indirect downlines with sponsor codes, 12-digit Member IDs, WhatsApp phones (for referral_phone matching), and City (for city_match routing)
                     </p>
                   </div>
-                  {slotsFeedback && (
-                    <span className="text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-accent-teal)]">{slotsFeedback}</span>
-                  )}
+                  <div className="flex items-center gap-3">
+                    {slotsFeedback && (
+                      <span className="text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-accent-teal)]">{slotsFeedback}</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleAddDownlineRow}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-none border-2 border-[var(--color-brand-black)] bg-transparent hover:bg-[var(--color-brand-black)] text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-brand-black)] hover:text-[var(--color-text-inverse)] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                      <span>Add Downline</span>
+                    </button>
+                  </div>
                 </div>
 
                 <form onSubmit={handleSaveSlots} className="space-y-4">
                   <div className="space-y-2.5">
                     {slotEdits.map((slot, idx) => (
                       <div
-                        key={slot.slot_number}
+                        key={slot.id ?? `slot-${slot.slot_number}`}
                         className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center border border-[var(--color-border-hairline)] rounded-none p-2.5"
                       >
                         <div className="sm:col-span-2 flex items-center gap-2">
-                          <span className="font-mono text-xs text-[var(--color-text-muted)] w-7 shrink-0 tabular-nums">
+                          <span className="font-mono text-xs text-[var(--color-text-muted)] w-8 shrink-0 tabular-nums">
                             #{slot.slot_number}
                           </span>
                           <input
                             type="text"
-                            maxLength={12}
+                            maxLength={20}
                             value={slot.sponsor_code}
                             onChange={(e) => {
                               const val = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
@@ -1969,31 +2034,49 @@ export default function AdminDashboard({
                           className="sm:col-span-2 min-h-[36px] px-2.5 py-1 rounded-none border border-[var(--color-border-input)] text-xs text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)]"
                         />
 
-                        <label className="sm:col-span-1 flex items-center justify-end gap-1.5 text-xs text-[var(--color-text-primary)] cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={slot.active}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setSlotEdits((prev) =>
-                                prev.map((row, i) => (i === idx ? { ...row, active: checked } : row))
-                              );
-                            }}
-                            className="w-4 h-4 accent-[#111111]"
-                          />
-                          <span>On</span>
-                        </label>
+                        <div className="sm:col-span-1 flex items-center justify-end gap-2">
+                          <label className="flex items-center gap-1.5 text-xs text-[var(--color-text-primary)] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={slot.active}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setSlotEdits((prev) =>
+                                  prev.map((row, i) => (i === idx ? { ...row, active: checked } : row))
+                                );
+                              }}
+                              className="w-4 h-4 accent-[#111111]"
+                            />
+                            <span>On</span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteDownlineRow(slot)}
+                            aria-label={`Remove downline slot ${slot.slot_number}`}
+                            className="inline-flex items-center justify-center p-1.5 rounded-none text-[var(--color-text-muted)] hover:text-[var(--color-error)] hover:bg-red-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
 
-                  <div className="flex justify-end">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={handleAddDownlineRow}
+                      className="min-h-[40px] px-4 py-2 rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-surface)] hover:bg-[var(--color-bg-subtle)] text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-text-primary)] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                      <span>Add Another Downline</span>
+                    </button>
                     <button
                       type="submit"
                       disabled={slotsSaving}
                       className="min-h-[44px] px-5 py-2.5 rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] text-xs font-bold uppercase tracking-[0.1em] transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
                     >
-                      {slotsSaving ? 'Saving Roster...' : 'Save Downline Slots 1–10'}
+                      {slotsSaving ? 'Saving Roster...' : 'Save Downline Roster'}
                     </button>
                   </div>
                 </form>

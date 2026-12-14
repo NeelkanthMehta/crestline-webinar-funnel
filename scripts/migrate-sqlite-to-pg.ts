@@ -192,6 +192,9 @@ async function main() {
 
     // Sync SERIAL sequences so subsequent inserts do not collide with migrated IDs
     await client.query(
+      "SELECT setval(pg_get_serial_sequence('downlines', 'id'), COALESCE((SELECT MAX(id) FROM downlines), 1), (SELECT COUNT(*) > 0 FROM downlines))"
+    );
+    await client.query(
       "SELECT setval(pg_get_serial_sequence('leads', 'id'), COALESCE((SELECT MAX(id) FROM leads), 1), (SELECT COUNT(*) > 0 FROM leads))"
     );
     await client.query(

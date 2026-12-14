@@ -2,8 +2,8 @@
 -- Includes Sponsor ID & Direct Downline Override Attribution
 
 CREATE TABLE IF NOT EXISTS downlines (
-  id INTEGER PRIMARY KEY CHECK (id BETWEEN 1 AND 10),
-  slot_number INTEGER NOT NULL UNIQUE CHECK (slot_number BETWEEN 1 AND 10),
+  id SERIAL PRIMARY KEY,
+  slot_number INTEGER NOT NULL UNIQUE CHECK (slot_number >= 1),
   sponsor_code TEXT UNIQUE,
   member_id TEXT NOT NULL DEFAULT '',
   member_name TEXT NOT NULL DEFAULT '',

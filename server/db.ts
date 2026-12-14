@@ -84,8 +84,8 @@ export async function initDb(): Promise<void> {
   await withTransaction(async (client) => {
     await client.query(`
       CREATE TABLE IF NOT EXISTS downlines (
-        id INTEGER PRIMARY KEY CHECK (id BETWEEN 1 AND 10),
-        slot_number INTEGER NOT NULL UNIQUE CHECK (slot_number BETWEEN 1 AND 10),
+        id SERIAL PRIMARY KEY,
+        slot_number INTEGER NOT NULL UNIQUE CHECK (slot_number >= 1),
         sponsor_code TEXT UNIQUE,
         member_id TEXT NOT NULL DEFAULT '',
         member_name TEXT NOT NULL DEFAULT '',
@@ -225,16 +225,57 @@ export async function initDb(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);
     `);
 
-    // Seed slots 1..10 in downlines with sponsor_code 'DL01'..'DL10'
-    const nowIso = new Date().toISOString();
-    for (let slot = 1; slot <= 10; slot++) {
-      const code = `DL${String(slot).padStart(2, '0')}`;
+    // Remove legacy 1..10 CHECK constraints and attach a serial sequence on pre-existing downlines tables
+    const checkConstraints = await client.query<{ conname: string; def: string }>(
+      `SELECT conname, pg_get_constraintdef(oid) AS def
+       FROM pg_constraint
+       WHERE conrelid = 'downlines'::regclass AND contype = 'c'`
+    );
+    let hasPositiveSlotCheck = false;
+    for (const c of checkConstraints.rows) {
+      if (/\b10\b/i.test(c.def) || /\bbetween\b/i.test(c.def)) {
+        const escapedName = c.conname.replace(/"/g, '""');
+        await client.query(`ALTER TABLE downlines DROP CONSTRAINT IF EXISTS "${escapedName}"`);
+      } else if (/slot_number\s*>=\s*1/i.test(c.def)) {
+        hasPositiveSlotCheck = true;
+      }
+    }
+    if (!hasPositiveSlotCheck) {
       await client.query(
-        `INSERT INTO downlines (
-          id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
-        ) VALUES ($1, $2, $3, '', '', '', '', 1, 0, $4)
-        ON CONFLICT (id) DO NOTHING`,
-        [slot, slot, code, nowIso]
+        'ALTER TABLE downlines ADD CONSTRAINT downlines_slot_number_check CHECK (slot_number >= 1)'
+      );
+    }
+
+    const seqRes = await client.query<{ seq: string | null }>(
+      "SELECT pg_get_serial_sequence('downlines', 'id') AS seq"
+    );
+    if (!seqRes.rows[0]?.seq) {
+      await client.query('CREATE SEQUENCE IF NOT EXISTS downlines_id_seq OWNED BY downlines.id');
+      await client.query(
+        "ALTER TABLE downlines ALTER COLUMN id SET DEFAULT nextval('downlines_id_seq')"
+      );
+    }
+    await client.query(
+      "SELECT setval(pg_get_serial_sequence('downlines', 'id'), COALESCE((SELECT MAX(id) FROM downlines), 1), (SELECT COUNT(*) > 0 FROM downlines))"
+    );
+
+    // Seed initial slots 1..10 when downlines table is empty
+    const downlineCountRes = await client.query<{ cnt: string }>(
+      'SELECT COUNT(*) AS cnt FROM downlines'
+    );
+    if (parseInt(downlineCountRes.rows[0]?.cnt || '0', 10) === 0) {
+      const nowIso = new Date().toISOString();
+      for (let slot = 1; slot <= 10; slot++) {
+        const code = `DL${String(slot).padStart(2, '0')}`;
+        await client.query(
+          `INSERT INTO downlines (
+            slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
+          ) VALUES ($1, $2, '', '', '', '', 1, 0, $3)`,
+          [slot, code, nowIso]
+        );
+      }
+      await client.query(
+        "SELECT setval(pg_get_serial_sequence('downlines', 'id'), COALESCE((SELECT MAX(id) FROM downlines), 1), true)"
       );
     }
 
@@ -274,7 +315,7 @@ export function isValidSponsorCode(raw: unknown): boolean {
 /**
  * Normalizes sponsor/ref ID from ?sponsor= or ?ref=:
  * - Accepts 12-digit numeric IDs (e.g. 910000847301)
- * - Accepts sponsor codes (e.g. DL01 - DL10)
+ * - Accepts sponsor codes (e.g. DL01, DL02, ...)
  * - Falls back to 'DIRECT' if missing or invalid
  */
 export function normalizeRefId(raw: unknown): string {
@@ -383,7 +424,7 @@ export async function setAssignmentMode(mode: AssignmentMode): Promise<void> {
 
 /**
  * Matches a sponsor in `downlines` by:
- * 1. `sponsor_code` (e.g., 'DL01'..'DL10')
+ * 1. `sponsor_code` (e.g., 'DL01', 'DL02', ...)
  * 2. 12-digit `member_id` (e.g., '910000847301')
  * 3. `whatsapp_phone` matching `referral_phone` (normalized digits or trailing 10 digits)
  */
@@ -427,12 +468,13 @@ export async function pickCampaignFallbackDownline(
   runner: QueryRunner = getPool()
 ): Promise<{
   downlineId: number | null;
+  slotNumber: number | null;
   assignmentSource: AssignmentMode;
 }> {
   const mode = await getAssignmentMode(runner);
 
   if (mode === 'post_webinar_hold') {
-    return { downlineId: null, assignmentSource: 'post_webinar_hold' };
+    return { downlineId: null, slotNumber: null, assignmentSource: 'post_webinar_hold' };
   }
 
   const activeRes = await runner.query<DownlineRecord>(
@@ -441,7 +483,7 @@ export async function pickCampaignFallbackDownline(
   const activeDownlines = activeRes.rows;
 
   if (activeDownlines.length === 0) {
-    return { downlineId: null, assignmentSource: mode };
+    return { downlineId: null, slotNumber: null, assignmentSource: mode };
   }
 
   if (mode === 'city_match') {
@@ -460,7 +502,11 @@ export async function pickCampaignFallbackDownline(
         cityMatches.sort(
           (a, b) => a.leads_assigned_count - b.leads_assigned_count || a.slot_number - b.slot_number
         );
-        return { downlineId: cityMatches[0].id, assignmentSource: 'city_match' };
+        return {
+          downlineId: cityMatches[0].id,
+          slotNumber: cityMatches[0].slot_number,
+          assignmentSource: 'city_match',
+        };
       }
     }
   }
@@ -484,7 +530,11 @@ export async function pickCampaignFallbackDownline(
     [String(nextCandidate.slot_number)]
   );
 
-  return { downlineId: nextCandidate.id, assignmentSource: 'round_robin' };
+  return {
+    downlineId: nextCandidate.id,
+    slotNumber: nextCandidate.slot_number,
+    assignmentSource: 'round_robin',
+  };
 }
 
 export interface MatchedLeadBookingRow {
@@ -517,11 +567,13 @@ export async function resolveLeadBookingRouting(
   now: string
 ): Promise<{
   finalDownlineId: number | null;
+  finalSlotNumber: number | null;
   finalSource: string | null;
   routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback';
   shouldIncrementCount: boolean;
 }> {
   let finalDownlineId: number | null = matchedLead.assigned_downline_id;
+  let finalSlotNumber: number | null = null;
   let finalSource: string | null = matchedLead.assignment_source;
   let routingPriority: 'priority_1_sponsor_lock' | 'priority_2_campaign_fallback' =
     'priority_2_campaign_fallback';
@@ -535,6 +587,7 @@ export async function resolveLeadBookingRouting(
 
     if (sponsorRes.rows[0]) {
       routingPriority = 'priority_1_sponsor_lock';
+      finalSlotNumber = sponsorRes.rows[0].slot_number;
       finalSource = 'sponsor_lock';
     } else {
       // Sponsor is inactive — fall back cleanly to Priority 2
@@ -547,6 +600,7 @@ export async function resolveLeadBookingRouting(
     routingPriority = 'priority_2_campaign_fallback';
     const fallback = await pickCampaignFallbackDownline(matchedLead.location, client);
     finalDownlineId = fallback.downlineId;
+    finalSlotNumber = fallback.slotNumber;
     finalSource = fallback.assignmentSource;
   }
 
@@ -559,7 +613,13 @@ export async function resolveLeadBookingRouting(
     );
   }
 
-  return { finalDownlineId, finalSource, routingPriority, shouldIncrementCount };
+  return {
+    finalDownlineId,
+    finalSlotNumber,
+    finalSource,
+    routingPriority,
+    shouldIncrementCount,
+  };
 }
 
 /**

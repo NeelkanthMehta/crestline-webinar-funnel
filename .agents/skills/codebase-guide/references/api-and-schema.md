@@ -4,7 +4,7 @@
 
 | Table | Key Columns & Constraints | Notes |
 | :--- | :--- | :--- |
-| `downlines` | `id` (`1..10`), `slot_number` (`UNIQUE 1..10`), `sponsor_code` (`UNIQUE`, seeded `DL01`–`DL10`), `member_id`, `member_name`, `whatsapp_phone`, `city`, `active` (`1`/`0`), `leads_assigned_count` | Seeded idempotently by `initDb()` |
+| `downlines` | `id` (`SERIAL PK`), `slot_number` (`UNIQUE >= 1`), `sponsor_code` (`UNIQUE`, initial `DL01`–`DL10` seeded when empty), `member_id`, `member_name`, `whatsapp_phone`, `city`, `active` (`1`/`0`), `leads_assigned_count` | Supports unlimited direct/indirect downlines |
 | `funnel_sessions` | `session_id` (`PK`), `utm_source`, `utm_campaign`, `utm_content`, `ref_id`, `browser_env`, `browser_group` (`in_app`/`standard`), `user_agent`, `created_at` | `ON CONFLICT (session_id) DO NOTHING` |
 | `leads` | `id` (`SERIAL PK`), `session_id`, `name`, `age`, `age_bracket`, `sex`, `location`, `city_tier`, `phone`, `ref_id`, `sponsor_id`, `referral_phone`, `assigned_downline_id` (`FK downlines`), `downline_slot`, `assignment_source`, `downline_counted`, `utm_*`, `booking_status` (`lead`/`booked`/`attended`/`closed`), `cal_booking_uid`, `webinar_slot`, `webinar_id`, `booked_at`, `attended_at`, `closed_at`, `created_at` | `downline_counted` prevents double-counting `leads_assigned_count` |
 | `telemetry_events` | `id` (`SERIAL PK`), `session_id`, `lead_id` (`FK leads`), `event_type`, `video_duration_sec`, `time_to_unlock_sec`, `is_scrubber`, `created_at`, `UNIQUE(session_id, event_type)` | Deduplicated per session + event |
@@ -34,7 +34,7 @@
   - `GET|PUT /api/admin/settings` (validates `CAL_ID_URL` on `cal.id`/`www.cal.id` and normalizes to `https://cal.id/<path>`, `WEBINAR_GG_URL` on `webinar.gg`/`www.webinar.gg` with `/embed/<id>` path, `WEBINAR_GG_SERIES_ID`, `WEBINAR_GG_SLOT_1_ID`/`_LABEL`, `WEBINAR_GG_SLOT_2_ID`/`_LABEL`, `CAL_COM_URL`/`VIDEO_URL` as `http(s)://`, `CAL_EMBED_MODE` in `inline|new_tab`, `WHATSAPP_NUMBER` 7–15 digits, `UNLOCK_AT_PERCENT` 1–100)
   - `GET|POST /api/admin/ad-spend`, `DELETE /api/admin/ad-spend/:id`
   - `GET /api/admin/leads` (`limit` 1..200, default 100), `PATCH /api/admin/leads/:id/outcome`
-  - `GET|PUT /api/admin/downline-slots`
+  - `GET|POST|PUT /api/admin/downline-slots`, `DELETE /api/admin/downline-slots/:id`
 
 ## Analytics & KPI Rules (`server/analytics.ts` ↔ `src/lib/funnel.ts`)
 

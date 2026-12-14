@@ -584,7 +584,7 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
         now,
         cleanWebinarId,
         routing.finalDownlineId,
-        routing.finalDownlineId,
+        routing.finalSlotNumber,
         routing.finalSource,
         routing.shouldIncrementCount,
         matchedLead!.id,

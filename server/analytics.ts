@@ -618,10 +618,12 @@ export async function getCampaignAnalytics(filters: AnalyticsFilters = {}) {
       { lpv: 0, form_submits: 0, cta_unlocks: 0, bookings: 0 }
     );
 
-  // Downline outcome tracking across slots 1-10 mapped back to originating utm_campaign
+  // Downline outcome tracking mapped back to originating utm_campaign
   const downlineOutcomes = slotDefs.map((slot) => {
-    const slotLeads = leads.filter(
-      (l) => (l.assigned_downline_id ?? l.downline_slot) === slot.slot_number
+    const slotLeads = leads.filter((l) =>
+      l.assigned_downline_id !== null
+        ? l.assigned_downline_id === slot.id
+        : l.downline_slot === slot.slot_number
     );
     const sponsorLocked = slotLeads.filter((l) => l.assignment_source === 'sponsor_lock').length;
     const booked = slotLeads.filter((l) => isBookedStatus(l.booking_status)).length;
@@ -648,6 +650,7 @@ export async function getCampaignAnalytics(filters: AnalyticsFilters = {}) {
     }
 
     return {
+      id: slot.id,
       slot_number: slot.slot_number,
       sponsor_code: slot.sponsor_code,
       member_id: slot.member_id,
