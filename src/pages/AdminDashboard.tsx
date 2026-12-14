@@ -110,7 +110,7 @@ interface SlotEditRow {
   member_name: string;
   whatsapp_phone: string;
   city: string;
-  active: boolean;
+  is_active: boolean;
 }
 
 type AssignmentMode = 'round_robin' | 'city_match' | 'post_webinar_hold';
@@ -257,7 +257,7 @@ export default function AdminDashboard({
         fetch(`/api/admin/analytics${queryStr}`, { headers: authHeaders() }),
         fetch('/api/admin/ad-spend', { headers: authHeaders() }),
         fetch('/api/admin/leads?limit=150', { headers: authHeaders() }),
-        fetch('/api/admin/downline-slots', { headers: authHeaders() }),
+        fetch('/api/admin/downlines', { headers: authHeaders() }),
         fetch('/api/admin/settings', { headers: authHeaders() }),
       ]);
 
@@ -283,7 +283,7 @@ export default function AdminDashboard({
       if (slotsRes.ok) {
         const slJson = (await slotsRes.json()) as {
           assignment_mode?: AssignmentMode;
-          slots: Array<{
+          downlines?: Array<{
             id: number;
             slot_number: number;
             sponsor_code: string;
@@ -291,14 +291,24 @@ export default function AdminDashboard({
             member_name: string;
             whatsapp_phone: string;
             city: string;
-            active: number;
+            is_active: boolean;
+          }>;
+          slots?: Array<{
+            id: number;
+            slot_number: number;
+            sponsor_code: string;
+            member_id: string;
+            member_name: string;
+            whatsapp_phone: string;
+            city: string;
+            is_active: boolean;
           }>;
         };
         if (slJson.assignment_mode) {
           setAssignmentMode(slJson.assignment_mode);
         }
         setSlotEdits(
-          (slJson.slots || []).map((s) => ({
+          (slJson.downlines || slJson.slots || []).map((s) => ({
             id: s.id,
             slot_number: s.slot_number,
             sponsor_code: s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`,
@@ -306,7 +316,7 @@ export default function AdminDashboard({
             member_name: s.member_name || '',
             whatsapp_phone: s.whatsapp_phone || '',
             city: s.city || '',
-            active: s.active === 1,
+            is_active: s.is_active,
           }))
         );
       }
@@ -512,10 +522,10 @@ export default function AdminDashboard({
     }
     setSlotsSaving(true);
     try {
-      const res = await fetch('/api/admin/downline-slots', {
+      const res = await fetch('/api/admin/downlines', {
         method: 'PUT',
         headers: authHeaders(),
-        body: JSON.stringify({ slots: slotEdits }),
+        body: JSON.stringify({ downlines: slotEdits }),
       });
       const json = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok) {
@@ -544,7 +554,7 @@ export default function AdminDashboard({
           member_name: '',
           whatsapp_phone: '',
           city: '',
-          active: true,
+          is_active: true,
         },
       ];
     });
@@ -565,7 +575,7 @@ export default function AdminDashboard({
       return;
     }
     try {
-      const res = await fetch(`/api/admin/downline-slots/${slot.id}`, {
+      const res = await fetch(`/api/admin/downlines/${slot.id}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
@@ -2038,11 +2048,11 @@ export default function AdminDashboard({
                           <label className="flex items-center gap-1.5 text-xs text-[var(--color-text-primary)] cursor-pointer select-none">
                             <input
                               type="checkbox"
-                              checked={slot.active}
+                              checked={slot.is_active}
                               onChange={(e) => {
                                 const checked = e.target.checked;
                                 setSlotEdits((prev) =>
-                                  prev.map((row, i) => (i === idx ? { ...row, active: checked } : row))
+                                  prev.map((row, i) => (i === idx ? { ...row, is_active: checked } : row))
                                 );
                               }}
                               className="w-4 h-4 accent-[#111111]"

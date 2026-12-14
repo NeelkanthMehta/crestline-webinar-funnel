@@ -15,7 +15,7 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
    - **Overview & Acquisition:** INR spend efficiency (`CPL`, `CPU`, `CPBW`, `CPA`), micro-funnel conversion benchmarks, and campaign breakdown matrix.
    - **Retention & Integrity:** Video retention curve (`10%`–`100%`) and flagged scrubber detection (`time_to_unlock_sec < 0.8 * threshold_seconds`).
    - **ASL & Browsers:** In-app WebView (Instagram, Facebook `FBAN`/`FBAV`, WhatsApp) vs. standard browser split, plus Age Bracket, City Tier, Gender, and Top Cities breakdowns.
-   - **Downlines (1–10) & Leads:** Configure 10 downline slots (`DL01`–`DL10`), switch Priority 2 fallback routing (`round_robin`, `city_match`, `post_webinar_hold`), and reconcile lead lifecycle statuses (`lead` → `booked` → `attended` → `closed`).
+   - **Downlines & Leads:** Manage an unlimited roster of active downlines, switch Priority 2 fallback routing (`round_robin`, `city_match`, `post_webinar_hold`), and reconcile lead lifecycle statuses (`lead` → `booked` → `attended` → `closed`).
    - **Ad Spend Ledger (INR):** Log and delete daily INR ad spend entries joined against UTMs.
    - **Funnel & Scheduler Settings:** Live runtime configuration of video URL, unlock threshold, Cal.com URL, Cal ID URL, embed mode, WhatsApp number, and prefilled message (persisted in PostgreSQL `app_meta`, overriding env defaults).
 
@@ -28,13 +28,14 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 ## Project Structure
 
 ```text
-├── server.ts                   # Express API, Cal.com/Make webhooks, Vite dev middleware & prod static serving
+├── server.ts                   # Express API, AiSensy/Cal ID webhooks, cron, Vite dev middleware & prod static serving
 ├── server/
-│   ├── db.ts                   # pg.Pool connection, async initDb() migrations/seeding, classifiers, downline routing
+│   ├── db.ts                   # pg.Pool connection, async initDb() migrations, classifiers, downline routing
+│   ├── aisensy.ts              # AiSensy WhatsApp template delivery client
 │   ├── auth.ts                 # Admin passcode setup/login (scrypt) & HMAC-SHA256 Bearer token middleware
 │   └── analytics.ts            # Campaign KPI aggregation, retention curve, ASL demographics, downline outcomes
 ├── scripts/
-│   ├── init-pg-schema.ts       # Initialize PostgreSQL schema & seed DL01-DL10 (`npm run db:init`)
+│   ├── init-pg-schema.ts       # Initialize PostgreSQL schema (`npm run db:init`)
 │   └── migrate-sqlite-to-pg.ts # Copy existing rows from data/funnel.db into NeonDB (`npm run db:migrate`)
 ├── src/
 │   ├── main.tsx                # React root mount
@@ -79,7 +80,14 @@ cp .env.example .env
 | `NODE_ENV` | Set to `production` to serve `dist/` | Development uses Vite middleware |
 | `ADMIN_PASSCODE` | Passcode for `/admin` and `/api/admin/*` | If unset, `/admin` offers a one-time first-run passcode setup stored in `admin_auth` |
 | `SESSION_SECRET` | HMAC secret for admin Bearer tokens | Ephemeral random key if unset (tokens reset on restart) |
-| `MAKE_WEBHOOK_URL` | Optional Make.com webhook for async lead forwarding | Validated against loopback/private IPs |
+| `AISENSY_API_KEY` | AiSensy API key for WhatsApp template campaigns | Server-only secret |
+| `AISENSY_ALERT_CAMPAIGN` | Campaign notifying an attributed downline about a new lead | Optional |
+| `AISENSY_FUNNEL_CAMPAIGN` | Campaign sending the prospect funnel link to an inbound WhatsApp sender | Optional |
+| `AISENSY_BOOKING_CAMPAIGN` | Campaign confirming a Cal ID or Webinar.gg booking | Optional |
+| `AISENSY_NUDGE_CAMPAIGN` | Campaign nudging leads still in `lead` status after 30 minutes | Optional |
+| `AISENSY_REMINDER_CAMPAIGN` | Campaign for 24-hour and 1-hour scheduled reminders | Optional |
+| `CRON_SECRET` | Required shared secret for `GET /api/cron/run` | Send in `x-cron-secret` or `?secret=` |
+| `CAL_ID_WEBHOOK_SECRET` | Optional shared secret checked on `/api/webhooks/cal-id` | `x-cal-id-secret` or `x-webhook-secret` header |
 | `CAL_WEBHOOK_SECRET` | Optional Cal.com `x-cal-signature-256` HMAC secret | Unsigned webhooks accepted if unset |
 | `FUNNEL_VIDEO_URL` | Default Step 2 YouTube video URL | Overridden by `/admin` Settings |
 | `FUNNEL_CAL_COM_URL` | Default Step 3 Cal.com event URL | Overridden by `/admin` Settings |
@@ -88,18 +96,18 @@ cp .env.example .env
 | `FUNNEL_PREFILLED_MESSAGE` | Default template for Partner Links | Overridden by `/admin` Settings |
 | `FUNNEL_UNLOCK_AT_PERCENT` | Watch percentage (`1`–`100`) to unlock Step 3 | `75` (overridden by `/admin` Settings) |
 | `GEMINI_API_KEY` | Reserved for Gemini API integrations | Not currently wired into runtime routes |
-| `APP_URL` | Public deployment URL | Optional metadata |
+| `APP_URL` | Public website URL used when building AiSensy funnel links | `https://crestline-webinar-funnel.onrender.com` |
 | `DISABLE_HMR` | Set `true` to disable Vite HMR & file watching | Used in automated environments |
 
 ### 3. Initialize NeonDB & run in development
 
 ```bash
-npm run db:init    # Optional: verify connection & initialize schema/seeds
+npm run db:init    # Optional: verify connection & initialize schema/migrations
 npm run db:migrate # Optional: copy existing rows from data/funnel.db into NeonDB
 npm run dev        # Starts tsx server.ts on http://localhost:3000
 ```
 
-Starts `tsx server.ts` on `http://localhost:3000` (with Vite HMR middleware) and ensures the PostgreSQL schema and downline slots `DL01`–`DL10` exist in NeonDB.
+Starts `tsx server.ts` on `http://localhost:3000` (with Vite HMR middleware). `db:init` creates/migrates the schema without seeding dummy downlines.
 
 ### 4. Type-check & production build
 
@@ -113,7 +121,7 @@ NODE_ENV=production npm start
 
 The root `render.yaml` defines a free Node web service that builds the frontend and runs the Express server, so the site and `/api/*` routes share one origin. In Render, create a **Blueprint** from this repository and provide `DATABASE_URL` (your Neon connection string) and `ADMIN_PASSCODE` when prompted. Render generates `SESSION_SECRET` and sets `FUNNEL_UNLOCK_AT_PERCENT` to `75`.
 
-After the first deploy, verify `https://<your-service>.onrender.com/api/health` returns JSON. The free web service spins down after inactivity, so its first request after a quiet period can take about a minute. A threshold saved in `/admin` overrides the environment default; set **Funnel & Cal.com** to `75` if the deployed config still reports `90`.
+After the first deploy, verify `https://<your-service>.onrender.com/api/health` returns JSON. Configure the AiSensy campaign variables, `AISENSY_API_KEY`, and `CRON_SECRET` in the service environment. Set an external scheduler to request `/api/cron/run` at least every five minutes with `x-cron-secret: <CRON_SECRET>`. The free web service spins down after inactivity, so its first request after a quiet period can take about a minute. A threshold saved in `/admin` overrides the environment default; set **Funnel & Cal.com** to `75` if the deployed config still reports `90`.
 
 ## API & Webhook Reference
 
@@ -121,14 +129,18 @@ After the first deploy, verify `https://<your-service>.onrender.com/api/health` 
 
 - `GET /api/config` — Returns effective public funnel settings (SQLite `app_meta` overrides env defaults).
 - `POST /api/telemetry` — Records `funnel_sessions` and idempotent `telemetry_events` (`lpv`, `form_submit`, `video_start`, `milestone_10`–`milestone_100`, `cta_unlock`, `booking_click`). Computes `is_scrubber`.
-- `POST /api/lead` (alias `POST /api/leads`) — Validates lead payload, classifies `age_bracket` and `city_tier`, resolves Priority 1 sponsor lock (`sponsor_id` / `ref` / `referral_phone` against `downlines`), saves lead, and asynchronously forwards to `MAKE_WEBHOOK_URL`.
+- `POST /api/lead` (alias `POST /api/leads`) — Validates and saves the lead, resolves Priority 1 sponsor lock, and asynchronously alerts its matched active downline through AiSensy.
 - `POST /api/cal-webhook` (alias `POST /api/webhooks/cal`) — Handles Cal.com `BOOKING_CREATED` events, verifies `x-cal-signature-256` when `CAL_WEBHOOK_SECRET` is set, matches lead by phone (last 10 digits) or name, and routes booking:
   - **Priority 1 (`sponsor_lock`):** Keeps pre-linked active downline.
   - **Priority 2 (Campaign Fallback):** Runs active `assignment_mode` (`round_robin`, `city_match`, or `post_webinar_hold`).
+- `POST /api/webhooks/aisensy` — Converts an inbound WhatsApp sender and optional `[Ref:...]` tag into a tracked funnel link and sends it through AiSensy.
+- `POST /api/webhooks/cal-id` — Matches a Cal ID booking to a lead, stores any supplied appointment start/join URL, and sends a booking template. Configure `CAL_ID_WEBHOOK_SECRET` when Cal ID can send a shared-secret header.
+- `GET /api/cron/run` — Secured by `CRON_SECRET`; sends one-time drop-off nudges and scheduled 24h/1h reminders. Invoke it from an external cron service every five minutes. Webinar reminders require a known scheduled start time.
+- `GET /api/downlines/validate-member/:memberId` — Checks whether a 12-digit member ID belongs to an active downline without returning roster details.
 
 ### Protected Admin Endpoints (`Authorization: Bearer <token>`)
 
 - Auth: `GET /api/admin/auth/status`, `POST /api/admin/auth/setup`, `POST /api/admin/auth/login`
 - Analytics: `GET /api/admin/analytics` (supports `startDate`, `endDate`, `utm_source`, `utm_campaign`, `utm_content`)
-- Leads & Routing: `GET /api/admin/leads`, `PATCH /api/admin/leads/:id/outcome`, `GET|PUT /api/admin/routing-mode`, `GET|PUT /api/admin/downline-slots`
+- Leads & Routing: `GET /api/admin/leads`, `PATCH /api/admin/leads/:id/outcome`, `GET|PUT /api/admin/routing-mode`, `GET|POST|PUT /api/admin/downlines`, `PUT|PATCH|DELETE /api/admin/downlines/:id` (legacy `/api/admin/downline-slots` aliases retained)
 - Ad Spend & Settings: `GET|POST /api/admin/ad-spend`, `DELETE /api/admin/ad-spend/:id`, `GET|PUT /api/admin/settings`

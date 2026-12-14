@@ -3,13 +3,13 @@
 
 CREATE TABLE IF NOT EXISTS downlines (
   id SERIAL PRIMARY KEY,
-  slot_number INTEGER NOT NULL UNIQUE CHECK (slot_number >= 1),
+  slot_number INTEGER NOT NULL UNIQUE,
   sponsor_code TEXT UNIQUE,
   member_id TEXT NOT NULL DEFAULT '',
   member_name TEXT NOT NULL DEFAULT '',
   whatsapp_phone TEXT NOT NULL DEFAULT '',
   city TEXT NOT NULL DEFAULT '',
-  active INTEGER NOT NULL DEFAULT 1,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
   leads_assigned_count INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL
 );
@@ -49,9 +49,14 @@ CREATE TABLE IF NOT EXISTS leads (
   utm_content TEXT NOT NULL DEFAULT 'default',
   booking_status TEXT NOT NULL DEFAULT 'lead',
   cal_booking_uid TEXT,
+  appointment_start_at TIMESTAMPTZ,
+  appointment_join_url TEXT,
   webinar_slot TEXT DEFAULT NULL,
   webinar_id TEXT DEFAULT NULL,
   booked_at TEXT,
+  dropoff_nudge_sent BOOLEAN NOT NULL DEFAULT FALSE,
+  reminder_24h_sent BOOLEAN NOT NULL DEFAULT FALSE,
+  reminder_1h_sent BOOLEAN NOT NULL DEFAULT FALSE,
   attended_at TEXT,
   closed_at TEXT,
   created_at TEXT NOT NULL

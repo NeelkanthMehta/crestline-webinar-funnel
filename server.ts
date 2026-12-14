@@ -9,6 +9,7 @@ import {
   classifyCityTier,
   closePool,
   findMatchingSponsorDownline,
+  getPool,
   getAssignmentMode,
   getSavedFunnelSettings,
   initDb,
@@ -17,7 +18,6 @@ import {
   type MatchedLeadBookingRow,
   normalizeRefId,
   parseBrowserEnv,
-  postToMakeWebhook,
   query,
   resolveLeadBookingRouting,
   sanitizeUtm,
@@ -25,6 +25,7 @@ import {
   setAssignmentMode,
   withTransaction,
 } from './server/db.ts';
+import { sendAiSensyTemplate } from './server/aisensy.ts';
 import {
   getAdminAuthStatus,
   issueAdminToken,
@@ -46,7 +47,6 @@ import {
   handleGetUpcomingWebinars,
   handleRegisterWebinar,
   handleWebinarWebhook,
-  startWebinarReminderScheduler,
 } from './server/webinar.ts';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -69,6 +69,79 @@ function safeHttpUrl(raw: string | undefined, fallback: string): string {
   } catch {
     return fallback;
   }
+}
+
+function collectWebhookRecords(root: unknown): Array<Record<string, unknown>> {
+  const records: Array<Record<string, unknown>> = [];
+  const queue: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }];
+  const visited = new WeakSet<object>();
+
+  while (queue.length > 0 && records.length < 200) {
+    const current = queue.shift()!;
+    if (!current.value || typeof current.value !== 'object' || current.depth > 5) continue;
+    if (visited.has(current.value)) continue;
+    visited.add(current.value);
+
+    if (Array.isArray(current.value)) {
+      for (const item of current.value) queue.push({ value: item, depth: current.depth + 1 });
+      continue;
+    }
+
+    const record = current.value as Record<string, unknown>;
+    records.push(record);
+    for (const value of Object.values(record)) {
+      if (value && typeof value === 'object') {
+        queue.push({ value, depth: current.depth + 1 });
+      }
+    }
+  }
+  return records;
+}
+
+function webhookScalar(value: unknown): string {
+  if (typeof value === 'string' || typeof value === 'number') return String(value).trim();
+  if (!value || typeof value !== 'object') return '';
+  const record = value as Record<string, unknown>;
+  for (const key of ['value', 'phone', 'number', 'url', 'link', 'text', 'name']) {
+    const nested = record[key];
+    if (typeof nested === 'string' || typeof nested === 'number') return String(nested).trim();
+  }
+  return '';
+}
+
+function webhookText(records: Array<Record<string, unknown>>, keys: string[]): string {
+  for (const record of records) {
+    for (const key of keys) {
+      const value = webhookScalar(record[key]);
+      if (value) return value;
+    }
+  }
+  return '';
+}
+
+function secretsMatch(expected: string, provided: string): boolean {
+  const expectedBuffer = Buffer.from(expected);
+  const providedBuffer = Buffer.from(provided);
+  return (
+    expectedBuffer.length === providedBuffer.length &&
+    crypto.timingSafeEqual(expectedBuffer, providedBuffer)
+  );
+}
+
+function formatReminderTime(value: Date | string): string {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const formatted = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(date);
+  return `${formatted} IST`;
 }
 
 // Public funnel configuration (non-secret; DB admin settings override env defaults)
@@ -240,6 +313,22 @@ async function startServer() {
     '/api/config',
     asyncHandler(async (_req, res) => {
       res.json(await getPublicFunnelConfig());
+    })
+  );
+
+  app.get(
+    '/api/downlines/validate-member/:memberId',
+    asyncHandler(async (req, res) => {
+      const memberId = String(req.params.memberId || '').trim();
+      if (!isValidTwelveDigitId(memberId)) {
+        res.status(400).json({ ok: false, is_active: false });
+        return;
+      }
+      const result = await query(
+        'SELECT 1 FROM downlines WHERE member_id = $1 AND is_active = TRUE LIMIT 1',
+        [memberId]
+      );
+      res.json({ ok: true, is_active: result.rowCount !== 0 });
     })
   );
 
@@ -461,32 +550,14 @@ async function startServer() {
       return createdId;
     });
 
-    // Forward to Make.com asynchronously (non-blocking)
-    void postToMakeWebhook({
-      lead_id: leadId,
-      full_name: name,
-      name,
-      age,
-      age_bracket: ageBracket,
-      gender: sex,
-      sex,
-      city: location,
-      location,
-      city_tier: cityTier,
-      whatsapp_phone: phone,
-      phone,
-      email: email || null,
-      ref: normalizedRef,
-      sponsor_id: sponsorId,
-      referral_phone: referralPhone,
-      assigned_downline_id: assignedDownlineId,
-      assigned_sponsor_code: matchedSponsor?.sponsor_code ?? null,
-      assignment_source: assignmentSource,
-      utm_source: utmSource,
-      utm_campaign: utmCampaign,
-      utm_content: utmContent,
-      submitted_at: now,
-    });
+    if (matchedSponsor?.is_active && matchedSponsor.whatsapp_phone) {
+      void sendAiSensyTemplate({
+        campaignName: process.env.AISENSY_ALERT_CAMPAIGN || '',
+        destinationPhone: matchedSponsor.whatsapp_phone,
+        userName: matchedSponsor.member_name,
+        templateParams: [name, String(age), location],
+      });
+    }
 
     res.status(201).json({
       ok: true,
@@ -634,6 +705,374 @@ async function startServer() {
 
   app.post('/api/cal-webhook', handleCalWebhook);
   app.post('/api/webhooks/cal', handleCalWebhook);
+
+  app.post(
+    '/api/webhooks/aisensy',
+    asyncHandler(async (req, res) => {
+      const records = collectWebhookRecords(req.body);
+      const rawPhone = webhookText(records, [
+        'sender',
+        'phone',
+        'phoneNumber',
+        'phone_number',
+        'waId',
+        'wa_id',
+        'from',
+      ]);
+      const cleanPhone = rawPhone.replace(/\D/g, '');
+      const refMatch = JSON.stringify(req.body || {}).match(/\[Ref:([A-Za-z0-9_-]+)\]/i);
+      const refId = refMatch?.[1] || 'DIRECT';
+
+      if (cleanPhone) {
+        const appBase = safeHttpUrl(
+          process.env.APP_URL,
+          `${req.protocol}://${req.get('host') || 'localhost'}`
+        );
+        const funnelUrl = new URL('/', appBase);
+        funnelUrl.searchParams.set('phone', cleanPhone);
+        funnelUrl.searchParams.set('ref', refId);
+        void sendAiSensyTemplate({
+          campaignName: process.env.AISENSY_FUNNEL_CAMPAIGN || '',
+          destinationPhone: cleanPhone,
+          userName: 'Prospect',
+          templateParams: [funnelUrl.toString()],
+        });
+      }
+
+      res.status(200).json({ ok: true });
+    })
+  );
+
+  app.post(
+    '/api/webhooks/cal-id',
+    asyncHandler(async (req, res) => {
+      const configuredSecret = (process.env.CAL_ID_WEBHOOK_SECRET || '').trim();
+      if (!configuredSecret && IS_PROD) {
+        res.status(503).json({ error: 'CAL_ID_WEBHOOK_SECRET is not configured.' });
+        return;
+      }
+      if (configuredSecret) {
+        const providedSecret = String(
+          req.headers['x-cal-id-secret'] || req.headers['x-webhook-secret'] || ''
+        ).trim();
+        if (!secretsMatch(configuredSecret, providedSecret)) {
+          res.status(401).json({ error: 'Invalid Cal ID webhook secret.' });
+          return;
+        }
+      }
+
+      const records = collectWebhookRecords(req.body);
+      const event = webhookText(records.slice(0, 3), ['triggerEvent', 'event', 'type']);
+      const normalizedEvent = event.toUpperCase().replace(/[\s.-]+/g, '_');
+      if (normalizedEvent && !normalizedEvent.includes('BOOKING_CREATED')) {
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      const phoneRaw = webhookText(records, [
+        'phone',
+        'phoneNumber',
+        'phone_number',
+        'whatsappPhone',
+        'whatsapp_phone',
+        'waId',
+        'attendeePhone',
+        'attendee_phone',
+      ]);
+      const phoneDigits = phoneRaw.replace(/\D/g, '');
+      const attendeeName = webhookText(records, [
+        'attendeeName',
+        'attendee_name',
+        'fullName',
+        'full_name',
+        'name',
+      ]);
+      const firstName = webhookText(records, ['firstName', 'first_name']);
+      const lastName = webhookText(records, ['lastName', 'last_name']);
+      const name = attendeeName || [firstName, lastName].filter(Boolean).join(' ');
+      const startRaw = webhookText(records, [
+        'startTime',
+        'start_time',
+        'startAt',
+        'start_at',
+        'scheduledStart',
+        'scheduled_start',
+        'dateTime',
+        'datetime',
+      ]);
+      const parsedStart = startRaw ? new Date(startRaw) : null;
+      const appointmentStart =
+        parsedStart && Number.isFinite(parsedStart.getTime()) ? parsedStart.toISOString() : null;
+      const joinCandidate = webhookText(records, [
+        'meetingUrl',
+        'meeting_url',
+        'joinUrl',
+        'join_url',
+        'videoCallUrl',
+        'video_call_url',
+      ]);
+      const joinUrl = safeHttpUrl(joinCandidate, '');
+      const bookingUid = webhookText(records, [
+        'uid',
+        'bookingUid',
+        'booking_uid',
+        'bookingId',
+        'booking_id',
+      ]);
+
+      let matchedLead: MatchedLeadBookingRow | undefined;
+      if (phoneDigits.length >= 7) {
+        const lastTen = phoneDigits.slice(-10);
+        const phoneRes = await query<MatchedLeadBookingRow>(
+          `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+                  assigned_downline_id, assignment_source, downline_counted,
+                  utm_source, utm_campaign, utm_content, ref_id
+           FROM leads
+           WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), length($1)) = $1
+           ORDER BY id DESC LIMIT 1`,
+          [lastTen]
+        );
+        matchedLead = phoneRes.rows[0];
+      }
+      if (!matchedLead && name) {
+        const nameRes = await query<MatchedLeadBookingRow>(
+          `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+                  assigned_downline_id, assignment_source, downline_counted,
+                  utm_source, utm_campaign, utm_content, ref_id
+           FROM leads
+           WHERE lower(name) = lower($1)
+           ORDER BY id DESC LIMIT 1`,
+          [name]
+        );
+        matchedLead = nameRes.rows[0];
+      }
+
+      if (!matchedLead) {
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      await withTransaction(async (client) => {
+        const routing = await resolveLeadBookingRouting(client, matchedLead!, now);
+        await client.query(
+          `UPDATE leads
+           SET booking_status = 'booked',
+               cal_booking_uid = COALESCE(NULLIF($1::text, ''), cal_booking_uid),
+               booked_at = COALESCE(booked_at, $2::text),
+               appointment_start_at = COALESCE($3::timestamptz, appointment_start_at),
+               appointment_join_url = COALESCE(NULLIF($4::text, ''), appointment_join_url),
+               assigned_downline_id = $5,
+               downline_slot = $6,
+               assignment_source = $7,
+               downline_counted = CASE WHEN $8::boolean THEN 1 ELSE downline_counted END
+           WHERE id = $9`,
+          [
+            bookingUid,
+            now,
+            appointmentStart,
+            joinUrl,
+            routing.finalDownlineId,
+            routing.finalSlotNumber,
+            routing.finalSource,
+            routing.shouldIncrementCount,
+            matchedLead!.id,
+          ]
+        );
+      });
+
+      void sendAiSensyTemplate({
+        campaignName: process.env.AISENSY_BOOKING_CAMPAIGN || '',
+        destinationPhone: matchedLead.phone,
+        userName: matchedLead.name,
+        templateParams: [
+          matchedLead.name,
+          appointmentStart ? formatReminderTime(appointmentStart) : startRaw,
+          joinUrl,
+        ],
+      });
+
+      res.status(200).json({ ok: true });
+    })
+  );
+
+  app.get(
+    '/api/cron/run',
+    asyncHandler(async (req, res) => {
+      const expectedSecret = (process.env.CRON_SECRET || '').trim();
+      if (!expectedSecret) {
+        res.status(503).json({ error: 'CRON_SECRET is not configured.' });
+        return;
+      }
+      const providedSecret = String(req.headers['x-cron-secret'] || req.query.secret || '');
+      if (!secretsMatch(expectedSecret, providedSecret)) {
+        res.status(401).json({ error: 'Invalid cron secret.' });
+        return;
+      }
+
+      const lockClient = await getPool().connect();
+      let lockAcquired = false;
+      let nudges = 0;
+      let reminders = 0;
+      try {
+        const lockResult = await lockClient.query<{ locked: boolean }>(
+          'SELECT pg_try_advisory_lock(724190317::bigint) AS locked'
+        );
+        lockAcquired = lockResult.rows[0]?.locked === true;
+        if (!lockAcquired) {
+          res.status(409).json({ ok: false, skipped: true });
+          return;
+        }
+
+        const nudgeRows = await query<{
+          id: number;
+          name: string;
+          phone: string;
+        }>(
+          `SELECT id, name, phone
+           FROM leads
+           WHERE booking_status = 'lead'
+             AND created_at::timestamptz <= NOW() - INTERVAL '30 minutes'
+             AND dropoff_nudge_sent = FALSE
+           ORDER BY created_at ASC
+           LIMIT 200`
+        );
+        for (const lead of nudgeRows.rows) {
+          const delivered = await sendAiSensyTemplate({
+            campaignName: process.env.AISENSY_NUDGE_CAMPAIGN || '',
+            destinationPhone: lead.phone,
+            userName: lead.name,
+            templateParams: [lead.name],
+          });
+          if (!delivered) continue;
+          const marked = await query(
+            `UPDATE leads SET dropoff_nudge_sent = TRUE
+             WHERE id = $1 AND dropoff_nudge_sent = FALSE`,
+            [lead.id]
+          );
+          if ((marked.rowCount ?? 0) > 0) nudges += 1;
+        }
+
+        const appointmentRows = await query<{
+          id: number;
+          name: string;
+          phone: string;
+          appointment_start_at: Date | string;
+          appointment_join_url: string | null;
+          reminder_24h_sent: boolean;
+          reminder_1h_sent: boolean;
+        }>(
+          `SELECT id, name, phone, appointment_start_at, appointment_join_url,
+                  reminder_24h_sent, reminder_1h_sent
+           FROM leads
+           WHERE booking_status = 'booked'
+             AND appointment_start_at > NOW()
+             AND (reminder_24h_sent = FALSE OR reminder_1h_sent = FALSE)
+           ORDER BY appointment_start_at ASC
+           LIMIT 200`
+        );
+
+        const oneHourMs = 60 * 60 * 1000;
+        const twentyFourHoursMs = 24 * oneHourMs;
+        const deliverReminder = async (input: {
+          name: string;
+          phone: string;
+          start: Date | string;
+          joinUrl: string;
+          flagSql: string;
+          id: number;
+        }) => {
+          const delivered = await sendAiSensyTemplate({
+            campaignName: process.env.AISENSY_REMINDER_CAMPAIGN || '',
+            destinationPhone: input.phone,
+            userName: input.name,
+            templateParams: [input.name, formatReminderTime(input.start), input.joinUrl],
+          });
+          if (!delivered) return false;
+          const marked = await query(input.flagSql, [input.id]);
+          if ((marked.rowCount ?? 0) > 0) reminders += 1;
+          return (marked.rowCount ?? 0) > 0;
+        };
+
+        for (const booking of appointmentRows.rows) {
+          const remainingMs = new Date(booking.appointment_start_at).getTime() - Date.now();
+          if (remainingMs <= 0) continue;
+          if (remainingMs <= oneHourMs && !booking.reminder_1h_sent) {
+            await deliverReminder({
+              name: booking.name,
+              phone: booking.phone,
+              start: booking.appointment_start_at,
+              joinUrl: booking.appointment_join_url || '',
+              flagSql:
+                'UPDATE leads SET reminder_1h_sent = TRUE WHERE id = $1 AND reminder_1h_sent = FALSE',
+              id: booking.id,
+            });
+          } else if (remainingMs <= twentyFourHoursMs && !booking.reminder_24h_sent) {
+            await deliverReminder({
+              name: booking.name,
+              phone: booking.phone,
+              start: booking.appointment_start_at,
+              joinUrl: booking.appointment_join_url || '',
+              flagSql:
+                'UPDATE leads SET reminder_24h_sent = TRUE WHERE id = $1 AND reminder_24h_sent = FALSE',
+              id: booking.id,
+            });
+          }
+        }
+
+        const webinarRows = await query<{
+          id: number;
+          webinar_start_utc: Date | string;
+          webinar_url: string;
+          phone: string;
+          full_name: string;
+          reminder_24h_sent: boolean;
+          reminder_1h_sent: boolean;
+        }>(
+          `SELECT id, webinar_start_utc, webinar_url, phone, full_name,
+                  reminder_24h_sent, reminder_1h_sent
+           FROM webinar_registrations
+           WHERE webinar_start_utc > NOW()
+             AND (COALESCE(reminder_24h_sent, FALSE) = FALSE
+               OR COALESCE(reminder_1h_sent, FALSE) = FALSE)
+           ORDER BY webinar_start_utc ASC
+           LIMIT 200`
+        );
+
+        for (const booking of webinarRows.rows) {
+          const remainingMs = new Date(booking.webinar_start_utc).getTime() - Date.now();
+          if (remainingMs <= 0) continue;
+          const shared = {
+            name: booking.full_name,
+            phone: booking.phone,
+            start: booking.webinar_start_utc,
+            joinUrl: booking.webinar_url,
+            id: booking.id,
+          };
+          if (remainingMs <= oneHourMs && !booking.reminder_1h_sent) {
+            await deliverReminder({
+              ...shared,
+              flagSql:
+                'UPDATE webinar_registrations SET reminder_1h_sent = TRUE WHERE id = $1 AND COALESCE(reminder_1h_sent, FALSE) = FALSE',
+            });
+          } else if (remainingMs <= twentyFourHoursMs && !booking.reminder_24h_sent) {
+            await deliverReminder({
+              ...shared,
+              flagSql:
+                'UPDATE webinar_registrations SET reminder_24h_sent = TRUE WHERE id = $1 AND COALESCE(reminder_24h_sent, FALSE) = FALSE',
+            });
+          }
+        }
+
+        res.status(200).json({ ok: true, nudges, reminders });
+      } finally {
+        if (lockAcquired) {
+          await lockClient.query('SELECT pg_advisory_unlock(724190317::bigint)');
+        }
+        lockClient.release();
+      }
+    })
+  );
 
   /**
    * Dynamic Webinar.gg Recurring Options (GET /api/webinar/options)
@@ -997,6 +1436,34 @@ async function startServer() {
         );
       }
 
+      if (matchedLead && matchedDateTime && storedWebinarId) {
+        await client.query(
+          `INSERT INTO webinar_registrations (
+            lead_id, session_id, webinar_id, webinar_title, webinar_start_utc,
+            webinar_url, email, phone, full_name
+          ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9)
+          ON CONFLICT (webinar_id, email) DO UPDATE SET
+            lead_id = EXCLUDED.lead_id,
+            session_id = EXCLUDED.session_id,
+            webinar_title = EXCLUDED.webinar_title,
+            webinar_start_utc = EXCLUDED.webinar_start_utc,
+            webinar_url = EXCLUDED.webinar_url,
+            phone = EXCLUDED.phone,
+            full_name = EXCLUDED.full_name`,
+          [
+            matchedLead.id,
+            effectiveSessionId || null,
+            storedWebinarId,
+            'Live Training Webinar',
+            matchedDateTime,
+            joinUrl || '',
+            resolvedEmail.toLowerCase(),
+            phoneDigits || matchedLead.phone,
+            effectiveName,
+          ]
+        );
+      }
+
       if (effectiveSessionId) {
         await client.query(
           `INSERT INTO funnel_sessions (
@@ -1025,6 +1492,19 @@ async function startServer() {
         );
       }
     });
+
+    if (matchedLead) {
+      void sendAiSensyTemplate({
+        campaignName: process.env.AISENSY_BOOKING_CAMPAIGN || '',
+        destinationPhone: matchedLead.phone,
+        userName: matchedLead.name,
+        templateParams: [
+          matchedLead.name,
+          matchedDateTime ? formatReminderTime(matchedDateTime) : slotLabel,
+          joinUrl || '',
+        ],
+      });
+    }
 
     res.json({
       success: true,
@@ -1523,25 +2003,25 @@ async function startServer() {
     })
   );
 
-  // Downlines Roster (unlimited direct & indirect downlines with sponsor_code, 12-digit member_id, whatsapp_phone, city, active)
+  // Downline roster supports an unbounded number of records; slot_number is ordering only.
   app.get(
-    '/api/admin/downline-slots',
+    ['/api/admin/downlines', '/api/admin/downline-slots'],
     requireAdminAuth,
     asyncHandler(async (_req, res) => {
       const [slotsRes, assignmentMode] = await Promise.all([
         query(
-          `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
+          `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at
            FROM downlines
            ORDER BY slot_number ASC`
         ),
         getAssignmentMode(),
       ]);
-      res.json({ slots: slotsRes.rows, assignment_mode: assignmentMode });
+      res.json({ downlines: slotsRes.rows, slots: slotsRes.rows, assignment_mode: assignmentMode });
     })
   );
 
   app.post(
-    '/api/admin/downline-slots',
+    ['/api/admin/downlines', '/api/admin/downline-slots'],
     requireAdminAuth,
     asyncHandler(async (req, res) => {
       const body = (req.body || {}) as {
@@ -1551,7 +2031,7 @@ async function startServer() {
         member_name?: string;
         whatsapp_phone?: string;
         city?: string;
-        active?: boolean;
+        is_active?: boolean;
       };
 
       const maxRes = await query<{ next_slot: number }>(
@@ -1587,9 +2067,9 @@ async function startServer() {
       try {
         const insertRes = await query(
           `INSERT INTO downlines (
-            slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
+            slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
-          RETURNING id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at`,
+          RETURNING id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at`,
           [
             slotNumber,
             code,
@@ -1597,11 +2077,11 @@ async function startServer() {
             String(body.member_name || '').trim().slice(0, 100),
             String(body.whatsapp_phone || '').trim().slice(0, 32),
             String(body.city || '').trim().slice(0, 80),
-            body.active === false ? 0 : 1,
+            body.is_active !== false,
             now,
           ]
         );
-        res.status(201).json({ ok: true, slot: insertRes.rows[0] });
+        res.status(201).json({ ok: true, downline: insertRes.rows[0], slot: insertRes.rows[0] });
       } catch (err) {
         const pgErr = err as { code?: string };
         if (pgErr.code === '23505') {
@@ -1616,10 +2096,19 @@ async function startServer() {
   );
 
   app.put(
-    '/api/admin/downline-slots',
+    ['/api/admin/downlines', '/api/admin/downline-slots'],
     requireAdminAuth,
     asyncHandler(async (req, res) => {
       const body = (req.body || {}) as {
+        downlines?: Array<{
+          slot_number: number;
+          sponsor_code?: string;
+          member_id: string;
+          member_name: string;
+          whatsapp_phone?: string;
+          city?: string;
+          is_active?: boolean;
+        }>;
         slots?: Array<{
           slot_number: number;
           sponsor_code?: string;
@@ -1627,17 +2116,18 @@ async function startServer() {
           member_name: string;
           whatsapp_phone?: string;
           city?: string;
-          active?: boolean;
+          is_active?: boolean;
         }>;
       };
-      if (!Array.isArray(body.slots)) {
-        res.status(400).json({ error: 'slots array is required.' });
+      const roster = body.downlines ?? body.slots;
+      if (!Array.isArray(roster)) {
+        res.status(400).json({ error: 'downlines array is required.' });
         return;
       }
 
       const seenSlots = new Set<number>();
       const seenCodes = new Set<string>();
-      for (const s of body.slots) {
+      for (const s of roster) {
         if (!Number.isInteger(s.slot_number) || s.slot_number < 1) {
           res.status(400).json({ error: 'Each slot_number must be an integer >= 1.' });
           return;
@@ -1678,19 +2168,19 @@ async function startServer() {
         await withTransaction(async (client) => {
           // Avoid transient UNIQUE constraint collision if two slots swap sponsor_codes
           const ts = Date.now();
-          for (const s of body.slots!) {
+          for (const s of roster) {
             await client.query('UPDATE downlines SET sponsor_code = $1 WHERE slot_number = $2', [
               `__TMP_${s.slot_number}_${ts}`,
               s.slot_number,
             ]);
           }
-          for (const s of body.slots!) {
+          for (const s of roster) {
             const code = String(s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`)
               .trim()
               .toUpperCase();
             await client.query(
               `INSERT INTO downlines (
-                slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
+                slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at
               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
               ON CONFLICT (slot_number) DO UPDATE SET
                 sponsor_code = EXCLUDED.sponsor_code,
@@ -1698,7 +2188,7 @@ async function startServer() {
                 member_name = EXCLUDED.member_name,
                 whatsapp_phone = EXCLUDED.whatsapp_phone,
                 city = EXCLUDED.city,
-                active = EXCLUDED.active,
+                is_active = EXCLUDED.is_active,
                 updated_at = EXCLUDED.updated_at`,
               [
                 s.slot_number,
@@ -1707,7 +2197,7 @@ async function startServer() {
                 String(s.member_name || '').trim().slice(0, 100),
                 String(s.whatsapp_phone || '').trim().slice(0, 32),
                 String(s.city || '').trim().slice(0, 80),
-                s.active === false ? 0 : 1,
+                s.is_active !== false,
                 now,
               ]
             );
@@ -1724,12 +2214,92 @@ async function startServer() {
         throw err;
       }
 
-      res.json({ ok: true });
+      res.json({ ok: true, count: roster.length });
     })
   );
 
+  const updateDownlineHandler = asyncHandler(async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      res.status(400).json({ error: 'Invalid downline ID.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      sponsor_code?: string;
+      member_id?: string;
+      member_name?: string;
+      whatsapp_phone?: string;
+      city?: string;
+      is_active?: boolean;
+    };
+    const code =
+      body.sponsor_code === undefined ? null : String(body.sponsor_code).trim().toUpperCase();
+    if (code !== null && !isValidSponsorCode(code)) {
+      res.status(400).json({ error: 'sponsor_code must be alphanumeric, 2–20 characters.' });
+      return;
+    }
+
+    const memberId = body.member_id === undefined ? null : String(body.member_id).trim();
+    if (memberId !== null && memberId !== '' && !isValidTwelveDigitId(memberId)) {
+      res.status(400).json({ error: 'member_id must be exactly 12 digits or blank.' });
+      return;
+    }
+
+    try {
+      const updated = await query(
+        `UPDATE downlines
+         SET sponsor_code = COALESCE($2, sponsor_code),
+             member_id = COALESCE($3, member_id),
+             member_name = COALESCE($4, member_name),
+             whatsapp_phone = COALESCE($5, whatsapp_phone),
+             city = COALESCE($6, city),
+             is_active = COALESCE($7, is_active),
+             updated_at = $8
+         WHERE id = $1
+         RETURNING id, slot_number, sponsor_code, member_id, member_name,
+                   whatsapp_phone, city, is_active, leads_assigned_count, updated_at`,
+        [
+          id,
+          code,
+          memberId,
+          body.member_name === undefined ? null : String(body.member_name).trim().slice(0, 100),
+          body.whatsapp_phone === undefined
+            ? null
+            : String(body.whatsapp_phone).trim().slice(0, 32),
+          body.city === undefined ? null : String(body.city).trim().slice(0, 80),
+          typeof body.is_active === 'boolean' ? body.is_active : null,
+          new Date().toISOString(),
+        ]
+      );
+      if (!updated.rows[0]) {
+        res.status(404).json({ error: 'Downline not found.' });
+        return;
+      }
+      res.json({ ok: true, downline: updated.rows[0] });
+    } catch (err) {
+      const pgErr = err as { code?: string };
+      if (pgErr.code === '23505') {
+        res.status(409).json({ error: 'sponsor_code is already assigned to another downline.' });
+        return;
+      }
+      throw err;
+    }
+  });
+
+  app.put(
+    '/api/admin/downlines/:id',
+    requireAdminAuth,
+    updateDownlineHandler
+  );
+  app.patch(
+    '/api/admin/downlines/:id',
+    requireAdminAuth,
+    updateDownlineHandler
+  );
+
   app.delete(
-    '/api/admin/downline-slots/:id',
+    ['/api/admin/downlines/:id', '/api/admin/downline-slots/:id'],
     requireAdminAuth,
     asyncHandler(async (req, res) => {
       const id = parseInt(req.params.id, 10);
@@ -1794,14 +2364,11 @@ async function startServer() {
     }
   });
 
-  const stopReminderScheduler = startWebinarReminderScheduler();
-
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Rajiv's Forever Webinar Funnel server listening on http://0.0.0.0:${PORT}`);
   });
 
   const shutdown = async () => {
-    stopReminderScheduler();
     server.close(async () => {
       await closePool();
       process.exit(0);

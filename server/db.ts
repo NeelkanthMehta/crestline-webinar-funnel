@@ -77,7 +77,7 @@ export async function closePool(): Promise<void> {
 }
 
 /**
- * Idempotent PostgreSQL schema creation, safe column migrations, indexes, and initial seeding.
+ * Idempotent PostgreSQL schema creation, safe column migrations, and indexes.
  * Mirrors schema.sql.
  */
 export async function initDb(): Promise<void> {
@@ -85,13 +85,13 @@ export async function initDb(): Promise<void> {
     await client.query(`
       CREATE TABLE IF NOT EXISTS downlines (
         id SERIAL PRIMARY KEY,
-        slot_number INTEGER NOT NULL UNIQUE CHECK (slot_number >= 1),
+        slot_number INTEGER NOT NULL UNIQUE,
         sponsor_code TEXT UNIQUE,
         member_id TEXT NOT NULL DEFAULT '',
         member_name TEXT NOT NULL DEFAULT '',
         whatsapp_phone TEXT NOT NULL DEFAULT '',
         city TEXT NOT NULL DEFAULT '',
-        active INTEGER NOT NULL DEFAULT 1,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
         leads_assigned_count INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
@@ -131,9 +131,14 @@ export async function initDb(): Promise<void> {
         utm_content TEXT NOT NULL DEFAULT 'default',
         booking_status TEXT NOT NULL DEFAULT 'lead',
         cal_booking_uid TEXT,
+        appointment_start_at TIMESTAMPTZ,
+        appointment_join_url TEXT,
         webinar_slot TEXT DEFAULT NULL,
         webinar_id TEXT DEFAULT NULL,
         booked_at TEXT,
+        dropoff_nudge_sent BOOLEAN NOT NULL DEFAULT FALSE,
+        reminder_24h_sent BOOLEAN NOT NULL DEFAULT FALSE,
+        reminder_1h_sent BOOLEAN NOT NULL DEFAULT FALSE,
         attended_at TEXT,
         closed_at TEXT,
         created_at TEXT NOT NULL
@@ -196,6 +201,7 @@ export async function initDb(): Promise<void> {
 
     // Safe idempotent column migrations for pre-existing tables
     await client.query(`
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS email TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS sponsor_id TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS referral_phone TEXT DEFAULT NULL;
@@ -204,6 +210,38 @@ export async function initDb(): Promise<void> {
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS downline_counted INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS webinar_slot TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS webinar_id TEXT DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS appointment_start_at TIMESTAMPTZ;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS appointment_join_url TEXT;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS dropoff_nudge_sent BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS reminder_24h_sent BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS reminder_1h_sent BOOLEAN NOT NULL DEFAULT FALSE;
+    `);
+
+    await client.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'downlines' AND column_name = 'active'
+        ) THEN
+          UPDATE downlines SET is_active = (active <> 0);
+          ALTER TABLE downlines DROP COLUMN active;
+        END IF;
+      END $$;
+
+      ALTER TABLE downlines DROP CONSTRAINT IF EXISTS downlines_id_check;
+      ALTER TABLE downlines DROP CONSTRAINT IF EXISTS downlines_slot_number_check;
+
+      DO $$
+      DECLARE constraint_name TEXT;
+      BEGIN
+        FOR constraint_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'downlines'::regclass AND contype = 'c'
+        LOOP
+          EXECUTE format('ALTER TABLE downlines DROP CONSTRAINT %I', constraint_name);
+        END LOOP;
+      END $$;
     `);
 
     await client.query(`
@@ -225,27 +263,7 @@ export async function initDb(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);
     `);
 
-    // Remove legacy 1..10 CHECK constraints and attach a serial sequence on pre-existing downlines tables
-    const checkConstraints = await client.query<{ conname: string; def: string }>(
-      `SELECT conname, pg_get_constraintdef(oid) AS def
-       FROM pg_constraint
-       WHERE conrelid = 'downlines'::regclass AND contype = 'c'`
-    );
-    let hasPositiveSlotCheck = false;
-    for (const c of checkConstraints.rows) {
-      if (/\b10\b/i.test(c.def) || /\bbetween\b/i.test(c.def)) {
-        const escapedName = c.conname.replace(/"/g, '""');
-        await client.query(`ALTER TABLE downlines DROP CONSTRAINT IF EXISTS "${escapedName}"`);
-      } else if (/slot_number\s*>=\s*1/i.test(c.def)) {
-        hasPositiveSlotCheck = true;
-      }
-    }
-    if (!hasPositiveSlotCheck) {
-      await client.query(
-        'ALTER TABLE downlines ADD CONSTRAINT downlines_slot_number_check CHECK (slot_number >= 1)'
-      );
-    }
-
+    // Attach a serial sequence on pre-existing downlines tables.
     const seqRes = await client.query<{ seq: string | null }>(
       "SELECT pg_get_serial_sequence('downlines', 'id') AS seq"
     );
@@ -258,26 +276,6 @@ export async function initDb(): Promise<void> {
     await client.query(
       "SELECT setval(pg_get_serial_sequence('downlines', 'id'), COALESCE((SELECT MAX(id) FROM downlines), 1), (SELECT COUNT(*) > 0 FROM downlines))"
     );
-
-    // Seed initial slots 1..10 when downlines table is empty
-    const downlineCountRes = await client.query<{ cnt: string }>(
-      'SELECT COUNT(*) AS cnt FROM downlines'
-    );
-    if (parseInt(downlineCountRes.rows[0]?.cnt || '0', 10) === 0) {
-      const nowIso = new Date().toISOString();
-      for (let slot = 1; slot <= 10; slot++) {
-        const code = `DL${String(slot).padStart(2, '0')}`;
-        await client.query(
-          `INSERT INTO downlines (
-            slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count, updated_at
-          ) VALUES ($1, $2, '', '', '', '', 1, 0, $3)`,
-          [slot, code, nowIso]
-        );
-      }
-      await client.query(
-        "SELECT setval(pg_get_serial_sequence('downlines', 'id'), COALESCE((SELECT MAX(id) FROM downlines), 1), true)"
-      );
-    }
 
     await client.query(
       `INSERT INTO app_meta (key, value)
@@ -299,7 +297,7 @@ export interface DownlineRecord {
   member_name: string;
   whatsapp_phone: string;
   city: string;
-  active: number;
+  is_active: boolean;
   leads_assigned_count: number;
   updated_at: string;
 }
@@ -423,7 +421,7 @@ export async function setAssignmentMode(mode: AssignmentMode): Promise<void> {
 }
 
 /**
- * Matches a sponsor in `downlines` by:
+ * Matches an active sponsor in `downlines` by:
  * 1. `sponsor_code` (e.g., 'DL01', 'DL02', ...)
  * 2. 12-digit `member_id` (e.g., '910000847301')
  * 3. `whatsapp_phone` matching `referral_phone` (normalized digits or trailing 10 digits)
@@ -436,7 +434,8 @@ export async function findMatchingSponsorDownline(
     const cleanCode = sponsorId.trim().toUpperCase();
     const res = await query<DownlineRecord>(
       `SELECT * FROM downlines
-       WHERE upper(sponsor_code) = $1 OR (member_id <> '' AND member_id = $2)
+       WHERE is_active = TRUE
+         AND (upper(sponsor_code) = $1 OR (member_id <> '' AND upper(member_id) = $2))
        LIMIT 1`,
       [cleanCode, cleanCode]
     );
@@ -447,13 +446,15 @@ export async function findMatchingSponsorDownline(
   if (refDigits.length >= 7) {
     const lastTen = refDigits.slice(-10);
     const res = await query<DownlineRecord>(
-      "SELECT * FROM downlines WHERE whatsapp_phone <> ''"
+      `SELECT * FROM downlines
+       WHERE is_active = TRUE
+         AND whatsapp_phone <> ''
+         AND right(regexp_replace(whatsapp_phone, '[^0-9]', '', 'g'), length($1)) = $1
+       ORDER BY id ASC
+       LIMIT 1`,
+      [lastTen]
     );
-    const matched = res.rows.find((d) => {
-      const dDigits = normalizePhoneDigits(d.whatsapp_phone);
-      return dDigits.length >= 7 && (dDigits === refDigits || dDigits.slice(-10) === lastTen);
-    });
-    if (matched) return matched;
+    if (res.rows[0]) return res.rows[0];
   }
 
   return null;
@@ -478,7 +479,7 @@ export async function pickCampaignFallbackDownline(
   }
 
   const activeRes = await runner.query<DownlineRecord>(
-    'SELECT * FROM downlines WHERE active = 1 ORDER BY slot_number ASC'
+    'SELECT * FROM downlines WHERE is_active = TRUE ORDER BY slot_number ASC'
   );
   const activeDownlines = activeRes.rows;
 
@@ -581,7 +582,7 @@ export async function resolveLeadBookingRouting(
   // Priority 1 (Sponsor Lock): Check if pre-linked assigned_downline_id exists AND that downline is active
   if (finalDownlineId !== null) {
     const sponsorRes = await client.query<DownlineRecord>(
-      'SELECT * FROM downlines WHERE id = $1 AND active = 1',
+      'SELECT * FROM downlines WHERE id = $1 AND is_active = TRUE',
       [finalDownlineId]
     );
 
@@ -620,64 +621,6 @@ export async function resolveLeadBookingRouting(
     routingPriority,
     shouldIncrementCount,
   };
-}
-
-/**
- * Validates outbound webhook URLs to prevent SSRF to loopback / private IP ranges.
- */
-export function isSafeExternalWebhookUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '0.0.0.0' ||
-      host.startsWith('169.254.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      host.endsWith('.internal') ||
-      host.endsWith('.local')
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Posts a JSON payload to `MAKE_WEBHOOK_URL` when configured and SSRF-safe.
- * Returns true if delivered with HTTP 2xx, false otherwise.
- */
-export async function postToMakeWebhook(payload: Record<string, unknown>): Promise<boolean> {
-  const webhookUrl = (process.env.MAKE_WEBHOOK_URL || '').trim();
-  if (!webhookUrl || !isSafeExternalWebhookUrl(webhookUrl)) return false;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
-  try {
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      console.warn(`[Make Webhook] HTTP ${res.status} response from Make.com webhook.`);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.warn('[Make Webhook] Forward skipped/failed gracefully:', (err as Error).message);
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 // --- Editable Non-Secret Funnel & Cal.com Settings (persisted in app_meta) ---

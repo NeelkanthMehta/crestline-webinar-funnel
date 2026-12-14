@@ -4,20 +4,17 @@ import {
   getSavedFunnelSettings,
   type MatchedLeadBookingRow,
   parseBrowserEnv,
-  postToMakeWebhook,
   query,
   resolveLeadBookingRouting,
   withTransaction,
 } from './db.ts';
+import { sendAiSensyTemplate } from './aisensy.ts';
 import { getWebinarGgToken, isValidWebinarOccurrenceId } from './webinarGg.ts';
 
 const WEBINAR_API_BASE = (
   process.env.WEBINAR_GG_API_BASE || 'https://webinar-api.webinar.gg/api/v1'
 ).replace(/\/+$/, '');
 const UPCOMING_CACHE_TTL_MS = 60_000;
-const REMINDER_INTERVAL_MS = 5 * 60 * 1000;
-const ONE_HOUR_MS = 60 * 60 * 1000;
-const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
 export interface UpcomingWebinarSession {
   id: string;
@@ -652,23 +649,11 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
     };
   });
 
-  // Forward registration event asynchronously to Make.com for WhatsApp confirmation
-  void postToMakeWebhook({
-    event: 'webinar_registered',
-    registration_id: txResult.registrationId,
-    lead_id: matchedLead.id,
-    session_id: effectiveSessionId,
-    webinar_id: cleanWebinarId,
-    phone: matchedLead.phone,
-    email: normalizedEmail,
-    full_name: matchedLead.name,
-    webinar_title: webinarTitle,
-    webinar_start_utc: webinarStartIst,
-    webinar_start_utc_iso: webinarStartUtc,
-    webinar_start_ist: webinarStartIst,
-    webinar_url: finalWebinarUrl,
-    assigned_downline_id: txResult.routing.finalDownlineId,
-    assignment_source: txResult.routing.finalSource,
+  void sendAiSensyTemplate({
+    campaignName: process.env.AISENSY_BOOKING_CAMPAIGN || '',
+    destinationPhone: matchedLead.phone,
+    userName: matchedLead.name,
+    templateParams: [matchedLead.name, webinarStartIst, finalWebinarUrl],
   });
 
   res.json({
@@ -890,98 +875,4 @@ function extractAttendeesList(payload: unknown): unknown[] {
   return [];
 }
 
-interface PendingReminderRow {
-  id: number;
-  lead_id: number | null;
-  webinar_id: string;
-  webinar_title: string;
-  webinar_start_utc: Date | string;
-  webinar_url: string;
-  email: string;
-  phone: string;
-  full_name: string;
-  reminder_24h_sent: boolean;
-  reminder_1h_sent: boolean;
-}
-
-let reminderSweepRunning = false;
-
-export async function runWebinarReminderSweep(): Promise<void> {
-  if (reminderSweepRunning) return;
-  if (!(process.env.MAKE_WEBHOOK_URL || '').trim()) return;
-
-  reminderSweepRunning = true;
-  try {
-    const res = await query<PendingReminderRow>(
-      `SELECT id, lead_id, webinar_id, webinar_title, webinar_start_utc, webinar_url,
-              email, phone, full_name, reminder_24h_sent, reminder_1h_sent
-       FROM webinar_registrations
-       WHERE webinar_start_utc > NOW()
-         AND (reminder_24h_sent = FALSE OR reminder_1h_sent = FALSE)
-       ORDER BY webinar_start_utc ASC
-       LIMIT 200`
-    );
-
-    const nowMs = Date.now();
-    for (const row of res.rows) {
-      const startDate = new Date(row.webinar_start_utc);
-      const startMs = startDate.getTime();
-      if (!Number.isFinite(startMs)) continue;
-
-      const diffMs = startMs - nowMs;
-      if (diffMs <= 0) continue;
-
-      const startIst = formatIstDateTime(startDate);
-
-      if (diffMs <= ONE_HOUR_MS && !row.reminder_1h_sent) {
-        const delivered = await postToMakeWebhook({
-          event: 'webinar_reminder_1h',
-          registration_id: row.id,
-          lead_id: row.lead_id,
-          webinar_id: row.webinar_id,
-          phone: row.phone,
-          email: row.email,
-          full_name: row.full_name,
-          webinar_title: row.webinar_title,
-          webinar_start_ist: startIst,
-          webinar_url: row.webinar_url,
-        });
-        if (delivered) {
-          await query('UPDATE webinar_registrations SET reminder_1h_sent = TRUE WHERE id = $1', [
-            row.id,
-          ]);
-        }
-      } else if (diffMs > ONE_HOUR_MS && diffMs <= TWENTY_FOUR_HOURS_MS && !row.reminder_24h_sent) {
-        const delivered = await postToMakeWebhook({
-          event: 'webinar_reminder_24h',
-          registration_id: row.id,
-          lead_id: row.lead_id,
-          webinar_id: row.webinar_id,
-          phone: row.phone,
-          email: row.email,
-          full_name: row.full_name,
-          webinar_title: row.webinar_title,
-          webinar_start_ist: startIst,
-          webinar_url: row.webinar_url,
-        });
-        if (delivered) {
-          await query('UPDATE webinar_registrations SET reminder_24h_sent = TRUE WHERE id = $1', [
-            row.id,
-          ]);
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('[Webinar Reminder Scheduler] Sweep error:', (err as Error).message);
-  } finally {
-    reminderSweepRunning = false;
-  }
-}
-
-export function startWebinarReminderScheduler(): () => void {
-  const interval = setInterval(() => {
-    void runWebinarReminderSweep();
-  }, REMINDER_INTERVAL_MS);
-  interval.unref();
-  return () => clearInterval(interval);
-}
+// Scheduled reminders are handled by /api/cron/run in server.ts.

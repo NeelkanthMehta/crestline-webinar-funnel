@@ -8,7 +8,7 @@ This is a TypeScript full-stack webinar lead-generation funnel (`server.ts` + `s
 
 ## Development & Verification
 
-- `npm run db:init` — Initializes NeonDB PostgreSQL schema & seeds `DL01`–`DL10`.
+- `npm run db:init` — Initializes/migrates the NeonDB PostgreSQL schema; does not seed dummy downlines.
 - `npm run db:migrate` — Copies existing `data/funnel.db` rows to NeonDB (optional).
 - `npm run dev` — Starts Express + Vite dev middleware via `tsx server.ts`.
 - `npm run lint` — Runs `tsc --noEmit` across server and client code.
@@ -22,7 +22,8 @@ This is a TypeScript full-stack webinar lead-generation funnel (`server.ts` + `s
 - **API & Webhook Contracts:**
   - Maintain both `/api/lead` + `/api/leads` and `/api/cal-webhook` + `/api/webhooks/cal`.
   - Keep `rawBody` capture in `express.json` for Cal.com `x-cal-signature-256` verification.
-  - Keep `isSafeExternalWebhookUrl` SSRF protection when calling `MAKE_WEBHOOK_URL`.
+  - Keep AiSensy API credentials server-only; external API failures must not block lead or webhook responses.
+  - Protect `/api/cron/run` with `CRON_SECRET` and mark reminder flags only after successful delivery.
   - Keep `src/lib/funnel.ts` response types synchronized with `server/analytics.ts` (`getCampaignAnalytics`).
 - **Funnel Routing & Telemetry:**
   - Preserve Priority 1 (`sponsor_lock`) over Priority 2 (`round_robin`, `city_match`, `post_webinar_hold`) and the `downline_counted` single-increment guard.

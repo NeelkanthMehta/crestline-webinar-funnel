@@ -23,7 +23,7 @@ Full-stack TypeScript monolith (`server.ts` + `server/` + `src/`) backed by Post
      - **Option 2 · Webinar.gg ("I am out of Mumbai"):** Fetches `GET /api/webinar/options` (dynamic next-2 recurring occurrences from `WEBINAR_GG_SERIES_ID` formatted in IST `Asia/Kolkata`, or static `slot_1`/`slot_2` fallback), requires a valid email in the UI form, registers via `POST /api/webinar/register` (API also retains `<digits>@crestline-lead.local` fallback if email omitted), and shows `inviteAccepted`-aware confirmation, join URL, **Add to Google Calendar** link, and optional inline live room `<iframe>` (`CAL_EMBED_MODE === 'inline'`, listens for `webinar:ended` `postMessage`).
 
 2. **Partner Link Generator (`/?mode=partner`)** — `src/pages/PartnerGenerator.tsx`
-   - Requires exact 12-digit numeric Member ID (`isValidTwelveDigitId`), builds `https://wa.me/<WHATSAPP_NUMBER>?text=<PREFILLED_MESSAGE> [Ref:<12-digit-ID>]`, and offers a `/?ref=<ID>` funnel preview link.
+  - Verifies an active 12-digit numeric Member ID, then provides a WhatsApp bot URL and a direct `/?ref=<ID>` funnel URL.
 
 3. **Admin Console (`/admin`)** — `src/pages/AdminDashboard.tsx`
    - Auth state via `/api/admin/auth/status` (`ADMIN_PASSCODE` env override or one-time `admin_auth` row `id = 1` using `crypto.scryptSync`).
@@ -38,14 +38,14 @@ Read [API, Schema & Metrics Reference](./references/api-and-schema.md) when edit
   - Priority 1 (`sponsor_lock`) runs during `POST /api/lead` via `findMatchingSponsorDownline(sponsorId, referralPhone)` matching `sponsor_code`, 12-digit `member_id`, or `whatsapp_phone` (full digits or trailing 10 digits).
   - Priority 2 (`round_robin`, `city_match`, `post_webinar_hold`) runs via `resolveLeadBookingRouting()` on `POST /api/cal-webhook` (`BOOKING_CREATED`) or `POST /api/webinar/register` when no active sponsor lock exists, via `pickCampaignFallbackDownline()`.
   - `round_robin` locks `app_meta` key `'last_assigned_slot'` with `SELECT ... FOR UPDATE` inside `withTransaction()`.
-  - `PUT /api/admin/downline-slots` temporarily rewrites `sponsor_code` to `__TMP_<slot>_<ts>` inside a transaction before updating so slot swaps do not violate `UNIQUE(sponsor_code)`.
+  - Admin CRUD is exposed at `/api/admin/downlines`; legacy `/api/admin/downline-slots` routes remain aliases. The roster has no fixed count limit.
 
 - **NeonDB TLS Pool (`server/db.ts`):**
   - `buildPoolConfig()` rewrites `?sslmode=require` on non-local hosts to `verify-full` to avoid `pg` v8 deprecation warnings.
 
-- **Webinar Attendance Webhook & Reminder Scheduler (`server/webinar.ts`):**
+- **Webinar Attendance Webhook (`server/webinar.ts`) and Reminders (`server.ts`):**
   - `POST /api/webinar-webhook` (mounted before `express.json()`) handles `webinar.attendance.ready`, fetches `/webinar/:id/attendees`, updates `webinar_registrations.attended` / `watch_duration_seconds`, and promotes `leads.booking_status` to `'attended'`.
-  - `startWebinarReminderScheduler()` sweeps `webinar_registrations` every 5 minutes to dispatch Make.com `webinar_reminder_24h` and `webinar_reminder_1h` webhooks.
+  - Secured `GET /api/cron/run` handles one-time lead nudges and scheduled AiSensy reminders; an external scheduler should call it every five minutes.
 
 - **Visual Design System (`STYLE.md` & `src/index.css`):**
   - Forever Living India palette (`#f4f4f4` canvas, `#111111` primary ink/CTAs, `#164e52` teal eyebrow, `#f7d117` Forever Gold footer), `0px` sharp corners, flat shadows, `Playfair Display` + `Montserrat`.
