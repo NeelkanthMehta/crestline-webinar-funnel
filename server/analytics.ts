@@ -72,7 +72,7 @@ interface SlotRow {
   member_name: string;
   whatsapp_phone: string;
   city: string;
-  active: number;
+  is_active: boolean;
   leads_assigned_count: number;
 }
 
@@ -291,7 +291,7 @@ export async function getCampaignAnalytics(filters: AnalyticsFilters = {}) {
       query<LeadRow>(leadSql, leadParams),
       query<SpendRow>(spendSql, spendParams),
       query<SlotRow>(
-        `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, active, leads_assigned_count
+        `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count
          FROM downlines
          ORDER BY slot_number ASC`
       ),
@@ -657,7 +657,7 @@ export async function getCampaignAnalytics(filters: AnalyticsFilters = {}) {
       member_name: slot.member_name,
       whatsapp_phone: slot.whatsapp_phone,
       city: slot.city,
-      active: slot.active === 1,
+      active: slot.is_active,
       leads_assigned_count: slot.leads_assigned_count,
       sponsor_locked_leads: sponsorLocked,
       assigned_leads: slotLeads.length,
