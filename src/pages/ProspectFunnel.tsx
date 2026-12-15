@@ -412,6 +412,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     persistLeadContact({ name: cleanName, email: cleanEmail });
     setSubmitting(true);
     let createdLeadId: number | undefined;
+    let resolvedRef = urlContext.ref;
 
     try {
       const controller = new AbortController();
@@ -438,8 +439,11 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       });
       clearTimeout(timer);
       if (res.ok) {
-        const data = (await res.json()) as { lead_id?: number };
+        const data = (await res.json()) as { lead_id?: number; ref?: string };
         createdLeadId = data.lead_id;
+        if (typeof data.ref === 'string' && data.ref.trim()) {
+          resolvedRef = data.ref.trim();
+        }
       }
     } catch {
       // Proceed gracefully if network stalls
@@ -455,7 +459,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       location: cleanLocation,
       phone: cleanPhone,
       email: cleanEmail,
-      ref: urlContext.ref,
+      ref: resolvedRef,
     });
 
     setStep(2);

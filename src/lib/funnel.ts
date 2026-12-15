@@ -123,15 +123,27 @@ export interface UrlContext {
   utm_content: string;
 }
 
+const INVALID_REF_TOKENS = new Set(['DIRECT', 'NULL', 'UNDEFINED', 'NONE', 'NAN']);
+const URL_CONTEXT_STORAGE_KEY = 'rajivs_forever_funnel_url_ctx';
+
 export function isValidTwelveDigitId(value: string): boolean {
   return /^\d{12}$/.test(value.trim());
 }
 
+function unwrapSponsorTag(raw: string): string {
+  const bracketMatch = raw.match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
+  if (bracketMatch?.[1]) return bracketMatch[1];
+  const prefixMatch = raw.match(/^Ref:\s*([A-Za-z0-9_-]{2,20})$/i);
+  if (prefixMatch?.[1]) return prefixMatch[1];
+  return raw;
+}
+
 export function normalizeTwelveDigitRef(raw: string | null): string {
   if (!raw) return 'DIRECT';
-  const trimmed = raw.trim().toUpperCase();
+  const trimmed = unwrapSponsorTag(raw.trim()).trim().toUpperCase();
+  if (!trimmed || INVALID_REF_TOKENS.has(trimmed)) return 'DIRECT';
   if (/^\d{12}$/.test(trimmed)) return trimmed;
-  if (/^DL\d{2}$/.test(trimmed) || /^[A-Z]{2,6}\d{1,6}$/.test(trimmed)) return trimmed;
+  if (/^[A-Z0-9_-]{2,20}$/.test(trimmed)) return trimmed;
   return 'DIRECT';
 }
 
@@ -141,10 +153,19 @@ export function sanitizeDigitsOnly(raw: string, maxLen = 12): string {
 
 export function readUrlContext(search: string): UrlContext {
   const params = new URLSearchParams(search);
-  const rawSponsor = (params.get('sponsor') || params.get('ref') || '').trim();
-  const normalizedRef = normalizeTwelveDigitRef(rawSponsor);
+  const directSponsorParam = (params.get('sponsor') || params.get('ref') || '').trim();
+  const textParam = (params.get('text') || '').trim();
+  const textRefMatch = textParam.match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
+
+  let rawSponsor = directSponsorParam;
+  let normalizedRef = normalizeTwelveDigitRef(rawSponsor);
+  if (normalizedRef === 'DIRECT' && textRefMatch?.[1]) {
+    rawSponsor = textRefMatch[1];
+    normalizedRef = normalizeTwelveDigitRef(rawSponsor);
+  }
+
   const phoneParam = (params.get('phone') || '').trim();
-  const referralPhoneParam = (params.get('referral_phone') || phoneParam).trim();
+  const referralPhoneParam = (params.get('referral_phone') || '').trim();
   return {
     phone: phoneParam,
     email: (params.get('email') || '').trim(),
@@ -157,6 +178,84 @@ export function readUrlContext(search: string): UrlContext {
     utm_campaign: (params.get('utm_campaign') || '').trim() || 'unassigned',
     utm_content: (params.get('utm_content') || '').trim() || 'default',
   };
+}
+
+let cachedUrlContext: Omit<UrlContext, 'mode'> | null = null;
+
+function readStoredUrlContext(): Omit<UrlContext, 'mode'> | null {
+  if (cachedUrlContext) return cachedUrlContext;
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(URL_CONTEXT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const rec = parsed as Partial<UrlContext>;
+    const ref = normalizeTwelveDigitRef(typeof rec.ref === 'string' ? rec.ref : null);
+    const restored: Omit<UrlContext, 'mode'> = {
+      phone: typeof rec.phone === 'string' ? rec.phone : '',
+      email: typeof rec.email === 'string' ? rec.email : '',
+      referral_phone: typeof rec.referral_phone === 'string' ? rec.referral_phone : '',
+      rawRef: typeof rec.rawRef === 'string' ? rec.rawRef : '',
+      ref,
+      sponsor_id: ref !== 'DIRECT' ? ref : null,
+      utm_source: typeof rec.utm_source === 'string' && rec.utm_source ? rec.utm_source : 'direct',
+      utm_campaign:
+        typeof rec.utm_campaign === 'string' && rec.utm_campaign ? rec.utm_campaign : 'unassigned',
+      utm_content:
+        typeof rec.utm_content === 'string' && rec.utm_content ? rec.utm_content : 'default',
+    };
+    cachedUrlContext = restored;
+    return restored;
+  } catch {
+    return null;
+  }
+}
+
+export function resolvePersistedUrlContext(search: string): UrlContext {
+  const current = readUrlContext(search);
+  const stored = readStoredUrlContext();
+  const hasSponsor = current.ref !== 'DIRECT';
+
+  const merged: UrlContext = {
+    phone: current.phone || stored?.phone || '',
+    email: current.email || stored?.email || '',
+    referral_phone: current.referral_phone || stored?.referral_phone || '',
+    rawRef: hasSponsor ? current.rawRef : stored?.rawRef || current.rawRef,
+    ref: hasSponsor ? current.ref : stored?.ref || 'DIRECT',
+    sponsor_id: hasSponsor ? current.sponsor_id : stored?.sponsor_id || null,
+    mode: current.mode,
+    utm_source:
+      current.utm_source !== 'direct' ? current.utm_source : stored?.utm_source || 'direct',
+    utm_campaign:
+      current.utm_campaign !== 'unassigned'
+        ? current.utm_campaign
+        : stored?.utm_campaign || 'unassigned',
+    utm_content:
+      current.utm_content !== 'default' ? current.utm_content : stored?.utm_content || 'default',
+  };
+
+  const toPersist: Omit<UrlContext, 'mode'> = {
+    phone: merged.phone,
+    email: merged.email,
+    referral_phone: merged.referral_phone,
+    rawRef: merged.rawRef,
+    ref: merged.ref,
+    sponsor_id: merged.sponsor_id,
+    utm_source: merged.utm_source,
+    utm_campaign: merged.utm_campaign,
+    utm_content: merged.utm_content,
+  };
+  cachedUrlContext = toPersist;
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(URL_CONTEXT_STORAGE_KEY, JSON.stringify(toPersist));
+    } catch {
+      // sessionStorage unavailable in restricted WebViews
+    }
+  }
+
+  return merged;
 }
 
 let cachedSessionId: string | null = null;

@@ -116,6 +116,14 @@ CREATE TABLE IF NOT EXISTS webinar_registrations (
   UNIQUE(webinar_id, email)
 );
 
+CREATE TABLE IF NOT EXISTS whatsapp_referrals (
+  phone_key TEXT PRIMARY KEY,
+  raw_phone TEXT NOT NULL DEFAULT '',
+  ref_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_downlines_sponsor_code ON downlines(sponsor_code);
 CREATE INDEX IF NOT EXISTS idx_downlines_member_id ON downlines(member_id);
@@ -133,3 +141,4 @@ CREATE INDEX IF NOT EXISTS idx_spend_utm ON ad_spend_logs(utm_source, utm_campai
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_lead_id ON webinar_registrations(lead_id);
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_webinar_id ON webinar_registrations(webinar_id);
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_referrals_updated ON whatsapp_referrals(updated_at);

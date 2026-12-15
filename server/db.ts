@@ -197,6 +197,14 @@ export async function initDb(): Promise<void> {
         created_at TIMESTAMPTZ DEFAULT NOW(),
         UNIQUE(webinar_id, email)
       );
+
+      CREATE TABLE IF NOT EXISTS whatsapp_referrals (
+        phone_key TEXT PRIMARY KEY,
+        raw_phone TEXT NOT NULL DEFAULT '',
+        ref_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Safe idempotent column migrations for pre-existing tables
@@ -261,6 +269,7 @@ export async function initDb(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_lead_id ON webinar_registrations(lead_id);
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_webinar_id ON webinar_registrations(webinar_id);
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_referrals_updated ON whatsapp_referrals(updated_at);
     `);
 
     // Attach a serial sequence on pre-existing downlines tables.
@@ -302,31 +311,50 @@ export interface DownlineRecord {
   updated_at: string;
 }
 
+const INVALID_REF_TOKENS = new Set(['DIRECT', 'NULL', 'UNDEFINED', 'NONE', 'NAN']);
+
 export function isValidTwelveDigitId(raw: unknown): boolean {
   return typeof raw === 'string' && /^\d{12}$/.test(raw.trim());
 }
 
 export function isValidSponsorCode(raw: unknown): boolean {
-  return typeof raw === 'string' && /^[A-Z0-9_-]{2,20}$/i.test(raw.trim());
+  if (typeof raw !== 'string') return false;
+  const cleaned = raw.trim().toUpperCase();
+  return /^[A-Z0-9_-]{2,20}$/.test(cleaned) && !INVALID_REF_TOKENS.has(cleaned);
+}
+
+function unwrapSponsorTag(raw: string): string {
+  const bracketMatch = raw.match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
+  if (bracketMatch?.[1]) return bracketMatch[1];
+  const prefixMatch = raw.match(/^Ref:\s*([A-Za-z0-9_-]{2,20})$/i);
+  if (prefixMatch?.[1]) return prefixMatch[1];
+  return raw;
 }
 
 /**
- * Normalizes sponsor/ref ID from ?sponsor= or ?ref=:
+ * Normalizes sponsor/ref ID from ?sponsor=, ?ref=, or [Ref:...]:
  * - Accepts 12-digit numeric IDs (e.g. 910000847301)
- * - Accepts sponsor codes (e.g. DL01, DL02, ...)
- * - Falls back to 'DIRECT' if missing or invalid
+ * - Accepts valid sponsor codes matching /^[A-Z0-9_-]{2,20}$/ (e.g. DL01, RAJIV, TEAM_1)
+ * - Falls back to 'DIRECT' if missing, reserved, or invalid
  */
 export function normalizeRefId(raw: unknown): string {
   if (typeof raw !== 'string') return 'DIRECT';
-  const cleaned = raw.trim().toUpperCase();
+  const cleaned = unwrapSponsorTag(raw.trim()).trim().toUpperCase();
+  if (!cleaned || INVALID_REF_TOKENS.has(cleaned)) return 'DIRECT';
   if (/^\d{12}$/.test(cleaned)) return cleaned;
-  if (/^DL\d{2}$/.test(cleaned) || /^[A-Z]{2,6}\d{1,6}$/.test(cleaned)) return cleaned;
+  if (/^[A-Z0-9_-]{2,20}$/.test(cleaned)) return cleaned;
   return 'DIRECT';
 }
 
 export function normalizePhoneDigits(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw.replace(/\D/g, '');
+}
+
+export function normalizePhoneKey(raw: unknown): string {
+  const digits = normalizePhoneDigits(raw);
+  if (digits.length < 7) return '';
+  return digits.length >= 10 ? digits.slice(-10) : digits;
 }
 
 export function sanitizeUtm(raw: unknown, fallback: string): string {
@@ -458,6 +486,41 @@ export async function findMatchingSponsorDownline(
   }
 
   return null;
+}
+
+/**
+ * Stores or updates the latest inbound WhatsApp [Ref:...] tag keyed by normalized phone digits.
+ */
+export async function upsertWhatsAppReferral(rawPhone: string, rawRefId: string): Promise<void> {
+  const phoneKey = normalizePhoneKey(rawPhone);
+  const refId = normalizeRefId(rawRefId);
+  if (!phoneKey || refId === 'DIRECT') return;
+
+  const now = new Date().toISOString();
+  await query(
+    `INSERT INTO whatsapp_referrals (phone_key, raw_phone, ref_id, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $4)
+     ON CONFLICT (phone_key) DO UPDATE
+     SET raw_phone = EXCLUDED.raw_phone,
+         ref_id = EXCLUDED.ref_id,
+         updated_at = EXCLUDED.updated_at`,
+    [phoneKey, rawPhone.trim().slice(0, 32), refId, now]
+  );
+}
+
+/**
+ * Looks up the latest inbound WhatsApp referral tag for a prospect's phone number.
+ */
+export async function findWhatsAppReferralByPhone(rawPhone: string): Promise<string | null> {
+  const phoneKey = normalizePhoneKey(rawPhone);
+  if (!phoneKey) return null;
+
+  const res = await query<{ ref_id: string }>(
+    'SELECT ref_id FROM whatsapp_referrals WHERE phone_key = $1 LIMIT 1',
+    [phoneKey]
+  );
+  const candidate = normalizeRefId(res.rows[0]?.ref_id);
+  return candidate !== 'DIRECT' ? candidate : null;
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   classifyCityTier,
   closePool,
   findMatchingSponsorDownline,
+  findWhatsAppReferralByPhone,
   getPool,
   getAssignmentMode,
   getSavedFunnelSettings,
@@ -23,6 +24,7 @@ import {
   sanitizeUtm,
   saveFunnelSettings,
   setAssignmentMode,
+  upsertWhatsAppReferral,
   withTransaction,
 } from './server/db.ts';
 import { sendAiSensyTemplate } from './server/aisensy.ts';
@@ -102,9 +104,69 @@ function webhookScalar(value: unknown): string {
   if (typeof value === 'string' || typeof value === 'number') return String(value).trim();
   if (!value || typeof value !== 'object') return '';
   const record = value as Record<string, unknown>;
-  for (const key of ['value', 'phone', 'number', 'url', 'link', 'text', 'name']) {
+  for (const key of [
+    'phone_number',
+    'phoneNumber',
+    'phone',
+    'wa_id',
+    'waId',
+    'mobile',
+    'number',
+    'value',
+    'url',
+    'link',
+    'text',
+    'name',
+  ]) {
     const nested = record[key];
     if (typeof nested === 'string' || typeof nested === 'number') return String(nested).trim();
+  }
+  return '';
+}
+
+function extractPhoneDigitsCandidate(value: unknown): string {
+  if (typeof value === 'string' || typeof value === 'number') {
+    const digits = String(value).replace(/\D/g, '');
+    return digits.length >= 7 && digits.length <= 15 ? digits : '';
+  }
+  if (!value || typeof value !== 'object') return '';
+  const record = value as Record<string, unknown>;
+  for (const key of [
+    'phone_number',
+    'phoneNumber',
+    'phone',
+    'wa_id',
+    'waId',
+    'mobile',
+    'number',
+    'value',
+    'id',
+  ]) {
+    const nested = record[key];
+    if (typeof nested === 'string' || typeof nested === 'number') {
+      const digits = String(nested).replace(/\D/g, '');
+      if (digits.length >= 7 && digits.length <= 15) return digits;
+    }
+  }
+  return '';
+}
+
+function extractWebhookPhone(records: Array<Record<string, unknown>>): string {
+  const keys = [
+    'phone_number',
+    'phoneNumber',
+    'phone',
+    'wa_id',
+    'waId',
+    'mobile',
+    'from',
+    'sender',
+  ];
+  for (const record of records) {
+    for (const key of keys) {
+      const digits = extractPhoneDigitsCandidate(record[key]);
+      if (digits) return digits;
+    }
   }
   return '';
 }
@@ -511,7 +573,13 @@ async function startServer() {
       return;
     }
 
-    const normalizedRef = normalizeRefId(sponsorIdRaw);
+    let normalizedRef = normalizeRefId(sponsorIdRaw);
+    if (normalizedRef === 'DIRECT') {
+      const recoveredWhatsAppRef = await findWhatsAppReferralByPhone(phone);
+      if (recoveredWhatsAppRef) {
+        normalizedRef = recoveredWhatsAppRef;
+      }
+    }
     const sponsorId = normalizedRef !== 'DIRECT' ? normalizedRef : null;
     const referralPhone =
       typeof referralPhoneRaw === 'string' && referralPhoneRaw.trim().length > 0
@@ -540,7 +608,11 @@ async function startServer() {
           session_id, utm_source, utm_campaign, utm_content, ref_id,
           browser_env, browser_group, user_agent, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        ON CONFLICT (session_id) DO NOTHING`,
+        ON CONFLICT (session_id) DO UPDATE
+        SET ref_id = CASE
+          WHEN funnel_sessions.ref_id = 'DIRECT' AND EXCLUDED.ref_id <> 'DIRECT' THEN EXCLUDED.ref_id
+          ELSE funnel_sessions.ref_id
+        END`,
         [
           sessionId,
           utmSource,
@@ -632,27 +704,26 @@ async function startServer() {
         return;
       }
 
-      const rawPhone = webhookText(records, [
-        'sender',
-        'phone',
-        'phoneNumber',
-        'phone_number',
-        'waId',
-        'wa_id',
-        'from',
-      ]);
-      const cleanPhone = rawPhone.replace(/\D/g, '');
-      const refMatch = JSON.stringify(req.body || {}).match(/\[Ref:([A-Za-z0-9_-]+)\]/i);
-      const refId = refMatch?.[1] || 'DIRECT';
+      const cleanPhone = extractWebhookPhone(records);
+      const refMatch = JSON.stringify(req.body || {}).match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
+      const parsedRefId = normalizeRefId(refMatch?.[1] ?? '');
 
       if (cleanPhone) {
+        let effectiveRefId = parsedRefId;
+        if (effectiveRefId !== 'DIRECT') {
+          await upsertWhatsAppReferral(cleanPhone, effectiveRefId);
+        } else {
+          const existingRef = await findWhatsAppReferralByPhone(cleanPhone);
+          if (existingRef) effectiveRefId = existingRef;
+        }
+
         const appBase = safeHttpUrl(
           process.env.APP_URL,
           `${req.protocol}://${req.get('host') || 'localhost'}`
         );
         const funnelUrl = new URL('/', appBase);
         funnelUrl.searchParams.set('phone', cleanPhone);
-        funnelUrl.searchParams.set('ref', refId);
+        funnelUrl.searchParams.set('ref', effectiveRefId);
         void sendAiSensyTemplate({
           campaignName: process.env.AISENSY_FUNNEL_CAMPAIGN || '',
           destinationPhone: cleanPhone,

@@ -8,7 +8,7 @@ import {
   DEFAULT_FUNNEL_CONFIG,
   fetchPublicConfig,
   type PublicFunnelConfig,
-  readUrlContext,
+  resolvePersistedUrlContext,
 } from './lib/funnel';
 import ProspectFunnel from './pages/ProspectFunnel';
 import AdminDashboard, { type AdminTab } from './pages/AdminDashboard';
@@ -41,7 +41,7 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
-  const urlContext = readUrlContext(search);
+  const urlContext = resolvePersistedUrlContext(search);
   const isAdminRoute = pathname.startsWith('/admin');
   const adminParams = new URLSearchParams(search);
   const tabParam = adminParams.get('tab');
