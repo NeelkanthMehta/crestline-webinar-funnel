@@ -185,29 +185,52 @@ export default function AdminDashboard({
   const [slotsFeedback, setSlotsFeedback] = useState('');
 
   // Funnel, Cal ID & Webinar.gg settings state
-  const [calIdUrl, setCalIdUrl] = useState(DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
-  const [webinarGgUrl, setWebinarGgUrl] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
-  const [webinarSeriesId, setWebinarSeriesId] = useState(
-    DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SERIES_ID
+  const [calIdUrl, setCalIdUrl] = useState(config.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
+  const [webinarGgUrl, setWebinarGgUrl] = useState(
+    config.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL
   );
-  const [webinarSlot1Id, setWebinarSlot1Id] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_ID);
+  const [webinarSeriesId, setWebinarSeriesId] = useState(config.WEBINAR_GG_SERIES_ID || '');
+  const [webinarSlot1Id, setWebinarSlot1Id] = useState(config.WEBINAR_GG_SLOT_1_ID || '');
   const [webinarSlot1Label, setWebinarSlot1Label] = useState(
-    DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
+    config.WEBINAR_GG_SLOT_1_LABEL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
   );
-  const [webinarSlot2Id, setWebinarSlot2Id] = useState(DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_ID);
+  const [webinarSlot2Id, setWebinarSlot2Id] = useState(config.WEBINAR_GG_SLOT_2_ID || '');
   const [webinarSlot2Label, setWebinarSlot2Label] = useState(
-    DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL
+    config.WEBINAR_GG_SLOT_2_LABEL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL
   );
   const [calEmbedMode, setCalEmbedMode] = useState<'inline' | 'new_tab'>(
-    DEFAULT_FUNNEL_CONFIG.CAL_EMBED_MODE
+    config.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline'
   );
-  const [videoUrl, setVideoUrl] = useState(DEFAULT_FUNNEL_CONFIG.VIDEO_URL);
-  const [unlockAtPercent, setUnlockAtPercent] = useState(
-    String(DEFAULT_FUNNEL_CONFIG.UNLOCK_AT_PERCENT)
-  );
+  const [videoUrl, setVideoUrl] = useState(config.VIDEO_URL);
+  const [unlockAtPercent, setUnlockAtPercent] = useState(String(config.UNLOCK_AT_PERCENT));
   const [whatsappNumber, setWhatsappNumber] = useState(config.WHATSAPP_NUMBER);
   const [prefilledMessage, setPrefilledMessage] = useState(config.PREFILLED_MESSAGE);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+
+  const applyFunnelSettings = useCallback((settings: PublicFunnelConfig) => {
+    setCalIdUrl(settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
+    setWebinarGgUrl(settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
+    setWebinarSeriesId(settings.WEBINAR_GG_SERIES_ID || '');
+    setWebinarSlot1Id(settings.WEBINAR_GG_SLOT_1_ID || '');
+    setWebinarSlot1Label(
+      settings.WEBINAR_GG_SLOT_1_LABEL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
+    );
+    setWebinarSlot2Id(settings.WEBINAR_GG_SLOT_2_ID || '');
+    setWebinarSlot2Label(
+      settings.WEBINAR_GG_SLOT_2_LABEL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL
+    );
+    setCalEmbedMode(settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
+    setVideoUrl(settings.VIDEO_URL);
+    setUnlockAtPercent(String(settings.UNLOCK_AT_PERCENT));
+    setWhatsappNumber(settings.WHATSAPP_NUMBER);
+    setPrefilledMessage(settings.PREFILLED_MESSAGE);
+  }, []);
+
+  useEffect(() => {
+    if (!settingsLoaded) {
+      applyFunnelSettings(config);
+    }
+  }, [config, settingsLoaded, applyFunnelSettings]);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<{
     type: 'success' | 'error';
@@ -322,24 +345,7 @@ export default function AdminDashboard({
       if (settingsRes.ok) {
         const cfgJson = (await settingsRes.json()) as { settings?: PublicFunnelConfig };
         if (cfgJson.settings) {
-          setCalIdUrl(cfgJson.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
-          setWebinarGgUrl(cfgJson.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
-          setWebinarSeriesId(cfgJson.settings.WEBINAR_GG_SERIES_ID || '');
-          setWebinarSlot1Id(cfgJson.settings.WEBINAR_GG_SLOT_1_ID || '');
-          setWebinarSlot1Label(
-            cfgJson.settings.WEBINAR_GG_SLOT_1_LABEL ||
-              DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
-          );
-          setWebinarSlot2Id(cfgJson.settings.WEBINAR_GG_SLOT_2_ID || '');
-          setWebinarSlot2Label(
-            cfgJson.settings.WEBINAR_GG_SLOT_2_LABEL ||
-              DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL
-          );
-          setCalEmbedMode(cfgJson.settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
-          setVideoUrl(cfgJson.settings.VIDEO_URL);
-          setUnlockAtPercent(String(cfgJson.settings.UNLOCK_AT_PERCENT));
-          setWhatsappNumber(cfgJson.settings.WHATSAPP_NUMBER);
-          setPrefilledMessage(cfgJson.settings.PREFILLED_MESSAGE);
+          applyFunnelSettings(cfgJson.settings);
           setSettingsLoaded(true);
         }
       }
@@ -608,7 +614,7 @@ export default function AdminDashboard({
           CAL_EMBED_MODE: calEmbedMode,
           VIDEO_URL: videoUrl.trim(),
           UNLOCK_AT_PERCENT: Number(unlockAtPercent),
-          WHATSAPP_NUMBER: sanitizeDigitsOnly(whatsappNumber),
+          WHATSAPP_NUMBER: sanitizeDigitsOnly(whatsappNumber, 15),
           PREFILLED_MESSAGE: prefilledMessage.trim(),
         }),
       });
@@ -625,24 +631,7 @@ export default function AdminDashboard({
         return;
       }
       if (json.settings) {
-        setCalIdUrl(json.settings.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL);
-        setWebinarGgUrl(json.settings.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL);
-        setWebinarSeriesId(json.settings.WEBINAR_GG_SERIES_ID || '');
-        setWebinarSlot1Id(json.settings.WEBINAR_GG_SLOT_1_ID || '');
-        setWebinarSlot1Label(
-          json.settings.WEBINAR_GG_SLOT_1_LABEL ||
-            DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_1_LABEL
-        );
-        setWebinarSlot2Id(json.settings.WEBINAR_GG_SLOT_2_ID || '');
-        setWebinarSlot2Label(
-          json.settings.WEBINAR_GG_SLOT_2_LABEL ||
-            DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_SLOT_2_LABEL
-        );
-        setCalEmbedMode(json.settings.CAL_EMBED_MODE === 'new_tab' ? 'new_tab' : 'inline');
-        setVideoUrl(json.settings.VIDEO_URL);
-        setUnlockAtPercent(String(json.settings.UNLOCK_AT_PERCENT));
-        setWhatsappNumber(json.settings.WHATSAPP_NUMBER);
-        setPrefilledMessage(json.settings.PREFILLED_MESSAGE);
+        applyFunnelSettings(json.settings);
         onConfigUpdated?.(json.settings);
       }
       setSettingsFeedback({
@@ -2572,7 +2561,7 @@ export default function AdminDashboard({
                         inputMode="numeric"
                         required
                         value={whatsappNumber}
-                        onChange={(e) => setWhatsappNumber(sanitizeDigitsOnly(e.target.value))}
+                        onChange={(e) => setWhatsappNumber(sanitizeDigitsOnly(e.target.value, 15))}
                         placeholder="919876543210"
                         className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono tabular-nums bg-[var(--color-bg-surface)] border border-[var(--color-border-input)] rounded-none text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                       />

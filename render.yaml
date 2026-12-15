@@ -40,5 +40,7 @@ services:
         generateValue: true
       - key: ADMIN_PASSCODE
         sync: false
+      - key: FUNNEL_WHATSAPP_NUMBER
+        sync: false
       - key: FUNNEL_UNLOCK_AT_PERCENT
         value: "75"
