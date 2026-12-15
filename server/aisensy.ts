@@ -22,6 +22,10 @@ export async function sendAiSensyTemplate({
   if (!campaign || !digits) return false;
 
   const normalizedPhone = `91${digits.slice(-10)}`;
+  const sanitizedParams = templateParams.map((param) => {
+    const cleaned = typeof param === 'string' ? param.trim() : String(param ?? '').trim();
+    return cleaned || 'See details';
+  });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -34,13 +38,16 @@ export async function sendAiSensyTemplate({
         campaignName: campaign,
         destination: normalizedPhone,
         userName: userName?.trim() || 'Prospect',
-        templateParams,
+        templateParams: sanitizedParams,
       }),
       signal: controller.signal,
     });
 
     if (!response.ok) {
-      console.warn(`[AiSensy] Campaign request failed with HTTP ${response.status}.`);
+      const errorText = await response.text().catch(() => '');
+      console.warn(
+        `[AiSensy] Campaign "${campaign}" failed with HTTP ${response.status}${errorText ? `: ${errorText.slice(0, 200)}` : '.'}`
+      );
       return false;
     }
     return true;

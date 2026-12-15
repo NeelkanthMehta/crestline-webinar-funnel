@@ -14,6 +14,28 @@ services:
         sync: false
       - key: WEBINAR_GG_TOKEN
         sync: false
+      - key: WEBINAR_GG_WEBHOOK_SECRET
+        sync: false
+      - key: WEBINAR_GG_SERIES_ID
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: AISENSY_API_KEY
+        sync: false
+      - key: AISENSY_FUNNEL_CAMPAIGN
+        value: "funnel_link_reply"
+      - key: AISENSY_ALERT_CAMPAIGN
+        value: "downline_lead_alert"
+      - key: AISENSY_NUDGE_CAMPAIGN
+        value: "video_dropoff_nudge"
+      - key: AISENSY_BOOKING_CAMPAIGN
+        value: "booking_confirmed"
+      - key: AISENSY_REMINDER_CAMPAIGN
+        value: "session_reminder"
+      - key: CRON_SECRET
+        sync: false
+      - key: CAL_ID_WEBHOOK_SECRET
+        sync: false
       - key: SESSION_SECRET
         generateValue: true
       - key: ADMIN_PASSCODE

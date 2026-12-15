@@ -119,6 +119,42 @@ function webhookText(records: Array<Record<string, unknown>>, keys: string[]): s
   return '';
 }
 
+function isNonInboundAiSensyWebhook(records: Array<Record<string, unknown>>): boolean {
+  const eventHint = webhookText(records.slice(0, 4), [
+    'topic',
+    'event',
+    'eventType',
+    'event_type',
+    'webhookType',
+    'webhook_type',
+    'type',
+  ]).toLowerCase();
+  if (
+    eventHint &&
+    /(?:status|deliver|read|failed|ack|message-event|message\.sender\.api|outbound)/.test(eventHint)
+  ) {
+    return true;
+  }
+
+  const direction = webhookText(records.slice(0, 4), ['direction']).toLowerCase();
+  if (direction === 'outbound' || direction === 'outgoing') return true;
+
+  for (const record of records.slice(0, 4)) {
+    for (const key of ['fromMe', 'isFromMe', 'is_from_me']) {
+      if (record[key] === true || String(record[key]).toLowerCase() === 'true') {
+        return true;
+      }
+    }
+  }
+
+  const msgStatus = webhookText(records.slice(0, 4), [
+    'status',
+    'messageStatus',
+    'message_status',
+  ]).toUpperCase();
+  return ['SENT', 'DELIVERED', 'READ', 'FAILED', 'ENQUEUED', 'SUBMITTED'].includes(msgStatus);
+}
+
 function secretsMatch(expected: string, provided: string): boolean {
   const expectedBuffer = Buffer.from(expected);
   const providedBuffer = Buffer.from(provided);
@@ -126,6 +162,22 @@ function secretsMatch(expected: string, provided: string): boolean {
     expectedBuffer.length === providedBuffer.length &&
     crypto.timingSafeEqual(expectedBuffer, providedBuffer)
   );
+}
+
+function firstHeaderOrQueryValue(value: unknown): string {
+  if (Array.isArray(value)) return String(value[0] || '').trim();
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function verifyCalIdSignature(rawBody: Buffer, signatureHeader: string, secret: string): boolean {
+  const cleanedSignature = signatureHeader.trim().replace(/^sha256=/i, '').toLowerCase();
+  if (!cleanedSignature) return false;
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(rawBody)
+    .digest('hex')
+    .toLowerCase();
+  return secretsMatch(expectedHex, cleanedSignature);
 }
 
 function formatReminderTime(value: Date | string): string {
@@ -283,7 +335,14 @@ async function startServer() {
     asyncHandler(handleWebinarWebhook)
   );
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        (req as { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
 
   // =========================================================================
   // PUBLIC FUNNEL & TELEMETRY ENDPOINTS
@@ -568,6 +627,11 @@ async function startServer() {
     '/api/webhooks/aisensy',
     asyncHandler(async (req, res) => {
       const records = collectWebhookRecords(req.body);
+      if (isNonInboundAiSensyWebhook(records)) {
+        res.status(200).json({ ok: true, ignored: true });
+        return;
+      }
+
       const rawPhone = webhookText(records, [
         'sender',
         'phone',
@@ -604,24 +668,56 @@ async function startServer() {
   app.post(
     '/api/webhooks/cal-id',
     asyncHandler(async (req, res) => {
+      const records = collectWebhookRecords(req.body);
+      const event = webhookText(records.slice(0, 3), ['triggerEvent', 'event', 'type']);
+      const normalizedEvent = event.toUpperCase().replace(/[\s.-]+/g, '_');
+
       const configuredSecret = (process.env.CAL_ID_WEBHOOK_SECRET || '').trim();
       if (!configuredSecret && IS_PROD) {
         res.status(503).json({ error: 'CAL_ID_WEBHOOK_SECRET is not configured.' });
         return;
       }
       if (configuredSecret) {
-        const providedSecret = String(
-          req.headers['x-cal-id-secret'] || req.headers['x-webhook-secret'] || ''
-        ).trim();
-        if (!secretsMatch(configuredSecret, providedSecret)) {
+        const rawBodyCandidate = (req as { rawBody?: Buffer }).rawBody;
+        const rawBody = Buffer.isBuffer(rawBodyCandidate)
+          ? rawBodyCandidate
+          : Buffer.from(
+              typeof req.body === 'string'
+                ? req.body
+                : req.body && typeof req.body === 'object'
+                  ? JSON.stringify(req.body)
+                  : '',
+              'utf8'
+            );
+
+        const signatureHeader = firstHeaderOrQueryValue(req.headers['x-cal-signature-256']);
+        const directSecret =
+          firstHeaderOrQueryValue(req.headers['x-webhook-secret']) ||
+          firstHeaderOrQueryValue(req.headers['x-cal-id-secret']) ||
+          firstHeaderOrQueryValue(req.query.secret);
+
+        if (signatureHeader) {
+          if (!verifyCalIdSignature(rawBody, signatureHeader, configuredSecret)) {
+            res.status(401).json({ error: 'Invalid Cal ID webhook secret.' });
+            return;
+          }
+        } else if (directSecret) {
+          if (!secretsMatch(configuredSecret, directSecret)) {
+            res.status(401).json({ error: 'Invalid Cal ID webhook secret.' });
+            return;
+          }
+        } else if (normalizedEvent === 'PING') {
+          console.info(
+            '[Cal ID Webhook] Unsigned PING test event received without x-cal-signature-256; returning 200 ok.'
+          );
+          res.status(200).json({ ok: true });
+          return;
+        } else {
           res.status(401).json({ error: 'Invalid Cal ID webhook secret.' });
           return;
         }
       }
 
-      const records = collectWebhookRecords(req.body);
-      const event = webhookText(records.slice(0, 3), ['triggerEvent', 'event', 'type']);
-      const normalizedEvent = event.toUpperCase().replace(/[\s.-]+/g, '_');
       if (normalizedEvent && !normalizedEvent.includes('BOOKING_CREATED')) {
         res.status(200).json({ ok: true });
         return;
@@ -739,15 +835,16 @@ async function startServer() {
         );
       });
 
+      const bookingFallbackUrl = joinUrl || (await getPublicFunnelConfig()).CAL_ID_URL;
+      const bookingTimeLabel = appointmentStart
+        ? formatReminderTime(appointmentStart)
+        : startRaw || 'Confirmed';
+
       void sendAiSensyTemplate({
         campaignName: process.env.AISENSY_BOOKING_CAMPAIGN || '',
         destinationPhone: matchedLead.phone,
         userName: matchedLead.name,
-        templateParams: [
-          matchedLead.name,
-          appointmentStart ? formatReminderTime(appointmentStart) : startRaw,
-          joinUrl,
-        ],
+        templateParams: [matchedLead.name, bookingTimeLabel, bookingFallbackUrl],
       });
 
       res.status(200).json({ ok: true });
@@ -830,6 +927,7 @@ async function startServer() {
            LIMIT 200`
         );
 
+        const funnelConfig = await getPublicFunnelConfig();
         const oneHourMs = 60 * 60 * 1000;
         const twentyFourHoursMs = 24 * oneHourMs;
         const deliverReminder = async (input: {
@@ -860,7 +958,7 @@ async function startServer() {
               name: booking.name,
               phone: booking.phone,
               start: booking.appointment_start_at,
-              joinUrl: booking.appointment_join_url || '',
+              joinUrl: booking.appointment_join_url || funnelConfig.CAL_ID_URL,
               flagSql:
                 'UPDATE leads SET reminder_1h_sent = TRUE WHERE id = $1 AND reminder_1h_sent = FALSE',
               id: booking.id,
@@ -870,7 +968,7 @@ async function startServer() {
               name: booking.name,
               phone: booking.phone,
               start: booking.appointment_start_at,
-              joinUrl: booking.appointment_join_url || '',
+              joinUrl: booking.appointment_join_url || funnelConfig.CAL_ID_URL,
               flagSql:
                 'UPDATE leads SET reminder_24h_sent = TRUE WHERE id = $1 AND reminder_24h_sent = FALSE',
               id: booking.id,
@@ -904,7 +1002,7 @@ async function startServer() {
             name: booking.full_name,
             phone: booking.phone,
             start: booking.webinar_start_utc,
-            joinUrl: booking.webinar_url,
+            joinUrl: booking.webinar_url || funnelConfig.WEBINAR_GG_URL,
             id: booking.id,
           };
           if (remainingMs <= oneHourMs && !booking.reminder_1h_sent) {
@@ -1358,8 +1456,8 @@ async function startServer() {
         userName: matchedLead.name,
         templateParams: [
           matchedLead.name,
-          matchedDateTime ? formatReminderTime(matchedDateTime) : slotLabel,
-          joinUrl || '',
+          matchedDateTime ? formatReminderTime(matchedDateTime) : slotLabel || 'Confirmed',
+          joinUrl || config.WEBINAR_GG_URL,
         ],
       });
     }
