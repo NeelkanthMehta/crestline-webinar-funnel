@@ -80,7 +80,7 @@ function collectWebhookRecords(root: unknown): Array<Record<string, unknown>> {
 
   while (queue.length > 0 && records.length < 200) {
     const current = queue.shift()!;
-    if (!current.value || typeof current.value !== 'object' || current.depth > 5) continue;
+    if (!current.value || typeof current.value !== 'object' || current.depth > 12) continue;
     if (visited.has(current.value)) continue;
     visited.add(current.value);
 
@@ -158,7 +158,14 @@ function extractWebhookPhone(records: Array<Record<string, unknown>>): string {
     'phone',
     'wa_id',
     'waId',
+    'mobile_number',
+    'mobileNumber',
     'mobile',
+    'user_phone',
+    'userPhone',
+    'whatsapp_phone',
+    'whatsappPhone',
+    'contact_number',
     'from',
     'sender',
   ];
@@ -181,7 +188,28 @@ function webhookText(records: Array<Record<string, unknown>>, keys: string[]): s
   return '';
 }
 
-function isNonInboundAiSensyWebhook(records: Array<Record<string, unknown>>): boolean {
+function hasInboundAiSensyMessage(records: Array<Record<string, unknown>>, rawJson: string): boolean {
+  if (/\[Ref:\s*[A-Za-z0-9_-]{2,20}\s*\]/i.test(rawJson)) return true;
+  const senderText = webhookText(records.slice(0, 6), ['sender']).toUpperCase();
+  if (senderText === 'USER') return true;
+  const topicText = webhookText(records.slice(0, 4), ['topic', 'event', 'event_type']).toLowerCase();
+  if (topicText.includes('message.sender.user') || topicText.includes('message_received')) {
+    return true;
+  }
+  const msgBody = webhookText(records.slice(0, 12), [
+    'message_content',
+    'message',
+    'body',
+    'text',
+    'caption',
+  ]);
+  return msgBody.length > 0;
+}
+
+function isNonInboundAiSensyWebhook(
+  records: Array<Record<string, unknown>>,
+  rawJson = ''
+): boolean {
   const eventHint = webhookText(records.slice(0, 4), [
     'topic',
     'event',
@@ -207,6 +235,10 @@ function isNonInboundAiSensyWebhook(records: Array<Record<string, unknown>>): bo
         return true;
       }
     }
+  }
+
+  if (hasInboundAiSensyMessage(records, rawJson)) {
+    return false;
   }
 
   const msgStatus = webhookText(records.slice(0, 4), [
@@ -405,6 +437,7 @@ async function startServer() {
       },
     })
   );
+  app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
   // =========================================================================
   // PUBLIC FUNNEL & TELEMETRY ENDPOINTS
@@ -698,41 +731,63 @@ async function startServer() {
   app.post(
     '/api/webhooks/aisensy',
     asyncHandler(async (req, res) => {
-      const records = collectWebhookRecords(req.body);
-      if (isNonInboundAiSensyWebhook(records)) {
+      let payload: unknown = req.body;
+      if (typeof payload === 'string' && payload.trim()) {
+        try {
+          payload = JSON.parse(payload);
+        } catch {
+          // Keep raw string fallback for regex extraction
+        }
+      }
+      const rawJson = typeof payload === 'string' ? payload : JSON.stringify(payload || {});
+      const records = collectWebhookRecords(payload);
+      if (isNonInboundAiSensyWebhook(records, rawJson)) {
+        console.info('[AiSensy Webhook] Ignored non-inbound webhook event.');
         res.status(200).json({ ok: true, ignored: true });
         return;
       }
 
       const cleanPhone = extractWebhookPhone(records);
-      const refMatch = JSON.stringify(req.body || {}).match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
+      const refMatch = rawJson.match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
       const parsedRefId = normalizeRefId(refMatch?.[1] ?? '');
 
-      if (cleanPhone) {
-        let effectiveRefId = parsedRefId;
-        if (effectiveRefId !== 'DIRECT') {
-          await upsertWhatsAppReferral(cleanPhone, effectiveRefId);
-        } else {
-          const existingRef = await findWhatsAppReferralByPhone(cleanPhone);
-          if (existingRef) effectiveRefId = existingRef;
-        }
-
-        const appBase = safeHttpUrl(
-          process.env.APP_URL,
-          `${req.protocol}://${req.get('host') || 'localhost'}`
+      if (!cleanPhone) {
+        const topKeys =
+          payload && typeof payload === 'object' ? Object.keys(payload as Record<string, unknown>) : [];
+        console.warn(
+          `[AiSensy Webhook] Missing valid phone in payload (keys: ${topKeys.join(', ') || 'none'}, parsedRef: ${parsedRefId}).`
         );
-        const funnelUrl = new URL('/', appBase);
-        funnelUrl.searchParams.set('phone', cleanPhone);
-        funnelUrl.searchParams.set('ref', effectiveRefId);
-        void sendAiSensyTemplate({
-          campaignName: process.env.AISENSY_FUNNEL_CAMPAIGN || '',
-          destinationPhone: cleanPhone,
-          userName: 'Prospect',
-          templateParams: [funnelUrl.toString()],
-        });
+        res.status(200).json({ ok: true, warning: 'phone_not_found' });
+        return;
       }
 
-      res.status(200).json({ ok: true });
+      let effectiveRefId = parsedRefId;
+      if (effectiveRefId !== 'DIRECT') {
+        await upsertWhatsAppReferral(cleanPhone, effectiveRefId);
+      } else {
+        const existingRef = await findWhatsAppReferralByPhone(cleanPhone);
+        if (existingRef) effectiveRefId = existingRef;
+      }
+
+      const appBase = safeHttpUrl(
+        process.env.APP_URL,
+        `${req.protocol}://${req.get('host') || 'localhost'}`
+      );
+      const funnelUrl = new URL('/', appBase);
+      funnelUrl.searchParams.set('phone', cleanPhone);
+      funnelUrl.searchParams.set('ref', effectiveRefId);
+      const campaignName = process.env.AISENSY_FUNNEL_CAMPAIGN || '';
+      console.info(
+        `[AiSensy Webhook] Inbound phone=***${cleanPhone.slice(-4)} parsedRef=${parsedRefId} effectiveRef=${effectiveRefId} campaign=${campaignName || 'UNSET'}`
+      );
+      void sendAiSensyTemplate({
+        campaignName,
+        destinationPhone: cleanPhone,
+        userName: 'Prospect',
+        templateParams: [funnelUrl.toString()],
+      });
+
+      res.status(200).json({ ok: true, ref: effectiveRefId });
     })
   );
 

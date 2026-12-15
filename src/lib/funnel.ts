@@ -153,7 +153,13 @@ export function sanitizeDigitsOnly(raw: string, maxLen = 12): string {
 
 export function readUrlContext(search: string): UrlContext {
   const params = new URLSearchParams(search);
-  const directSponsorParam = (params.get('sponsor') || params.get('ref') || '').trim();
+  const directSponsorParam = (
+    params.get('sponsor') ||
+    params.get('sponsor_id') ||
+    params.get('ref') ||
+    params.get('ref_id') ||
+    ''
+  ).trim();
   const textParam = (params.get('text') || '').trim();
   const textRefMatch = textParam.match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
 
