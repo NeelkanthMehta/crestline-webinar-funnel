@@ -1,3 +1,5 @@
+import { normalizePhoneKey } from './db.ts';
+
 export interface AiSensyTemplateRequest {
   campaignName: string;
   destinationPhone: string;
@@ -18,10 +20,10 @@ export async function sendAiSensyTemplate({
   if (!apiKey || !campaignName || !destinationPhone) return false;
 
   const campaign = campaignName.trim();
-  const digits = destinationPhone.replace(/\D/g, '');
-  if (!campaign || !digits) return false;
+  const phoneKey = normalizePhoneKey(destinationPhone);
+  if (!campaign || !phoneKey) return false;
 
-  const normalizedPhone = `91${digits.slice(-10)}`;
+  const normalizedPhone = `91${phoneKey}`;
   const sanitizedParams = templateParams.map((param) => {
     const cleaned = typeof param === 'string' ? param.trim() : String(param ?? '').trim();
     return cleaned || 'See details';

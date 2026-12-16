@@ -324,9 +324,11 @@ export function isValidSponsorCode(raw: unknown): boolean {
 }
 
 function unwrapSponsorTag(raw: string): string {
-  const bracketMatch = raw.match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
+  const bracketMatch = raw.match(/\[\s*Ref\s*:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
   if (bracketMatch?.[1]) return bracketMatch[1];
-  const prefixMatch = raw.match(/^Ref:\s*([A-Za-z0-9_-]{2,20})$/i);
+  const refBracketMatch = raw.match(/^Ref\s*:\s*\[\s*([A-Za-z0-9_-]{2,20})\s*\]$/i);
+  if (refBracketMatch?.[1]) return refBracketMatch[1];
+  const prefixMatch = raw.match(/^Ref\s*:\s*([A-Za-z0-9_-]{2,20})$/i);
   if (prefixMatch?.[1]) return prefixMatch[1];
   return raw;
 }
@@ -347,14 +349,41 @@ export function normalizeRefId(raw: unknown): string {
 }
 
 export function normalizePhoneDigits(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return String(Math.trunc(raw)).replace(/\D/g, '');
+  }
   if (typeof raw !== 'string') return '';
   return raw.replace(/\D/g, '');
 }
 
+/**
+ * Normalizes Indian WhatsApp phone numbers to a 10-digit key (e.g., 9876543210).
+ * Accepts 10-digit numbers and Indian prefixed variants (0..., 91..., 091..., 0091...).
+ * Rejects insufficient, overlong, or invalid numbers by returning ''.
+ */
 export function normalizePhoneKey(raw: unknown): string {
   const digits = normalizePhoneDigits(raw);
-  if (digits.length < 7) return '';
-  return digits.length >= 10 ? digits.slice(-10) : digits;
+  if (!digits) return '';
+
+  let national = '';
+  if (digits.length === 10) {
+    national = digits;
+  } else if (digits.length === 11 && digits.startsWith('0')) {
+    national = digits.slice(1);
+  } else if (digits.length === 12 && digits.startsWith('91')) {
+    national = digits.slice(2);
+  } else if (digits.length === 13 && digits.startsWith('091')) {
+    national = digits.slice(3);
+  } else if (digits.length === 14 && digits.startsWith('0091')) {
+    national = digits.slice(4);
+  } else {
+    return '';
+  }
+
+  if (!/^\d{10}$/.test(national) || /^0{10}$/.test(national)) {
+    return '';
+  }
+  return national;
 }
 
 export function sanitizeUtm(raw: unknown, fallback: string): string {
@@ -426,7 +455,12 @@ export function parseBrowserEnv(userAgentRaw: string): {
 
 // --- Sponsor Lookup & Assignment Mode Helpers ---
 
-type QueryRunner = Pick<PoolClient, 'query'>;
+export interface QueryRunner {
+  query<T extends QueryResultRow = QueryResultRow>(
+    text: string,
+    params?: unknown[]
+  ): Promise<{ rows: T[]; rowCount: number | null }>;
+}
 
 export async function getAssignmentMode(runner: QueryRunner = getPool()): Promise<AssignmentMode> {
   const res = await runner.query<{ value: string }>(
@@ -456,11 +490,12 @@ export async function setAssignmentMode(mode: AssignmentMode): Promise<void> {
  */
 export async function findMatchingSponsorDownline(
   sponsorId: string | null,
-  referralPhone: string | null
+  referralPhone: string | null,
+  runner: QueryRunner = getPool()
 ): Promise<DownlineRecord | null> {
   if (sponsorId && sponsorId !== 'DIRECT') {
     const cleanCode = sponsorId.trim().toUpperCase();
-    const res = await query<DownlineRecord>(
+    const res = await runner.query<DownlineRecord>(
       `SELECT * FROM downlines
        WHERE is_active = TRUE
          AND (upper(sponsor_code) = $1 OR (member_id <> '' AND upper(member_id) = $2))
@@ -473,7 +508,7 @@ export async function findMatchingSponsorDownline(
   const refDigits = normalizePhoneDigits(referralPhone);
   if (refDigits.length >= 7) {
     const lastTen = refDigits.slice(-10);
-    const res = await query<DownlineRecord>(
+    const res = await runner.query<DownlineRecord>(
       `SELECT * FROM downlines
        WHERE is_active = TRUE
          AND whatsapp_phone <> ''
@@ -489,33 +524,49 @@ export async function findMatchingSponsorDownline(
 }
 
 /**
- * Stores or updates the latest inbound WhatsApp [Ref:...] tag keyed by normalized phone digits.
+ * Stores or updates the latest inbound WhatsApp referral tag keyed by normalized 10-digit phone.
+ * Rejects invalid phones and never stores or overwrites with 'DIRECT'.
  */
-export async function upsertWhatsAppReferral(rawPhone: string, rawRefId: string): Promise<void> {
+export async function upsertWhatsAppReferral(
+  rawPhone: string,
+  rawRefId: string,
+  runner: QueryRunner = getPool()
+): Promise<boolean> {
   const phoneKey = normalizePhoneKey(rawPhone);
   const refId = normalizeRefId(rawRefId);
-  if (!phoneKey || refId === 'DIRECT') return;
+  if (!phoneKey || refId === 'DIRECT') return false;
 
+  const cleanRawPhone =
+    typeof rawPhone === 'string'
+      ? rawPhone.trim().slice(0, 32)
+      : normalizePhoneDigits(rawPhone).slice(0, 32);
   const now = new Date().toISOString();
-  await query(
+  await runner.query(
     `INSERT INTO whatsapp_referrals (phone_key, raw_phone, ref_id, created_at, updated_at)
      VALUES ($1, $2, $3, $4, $4)
      ON CONFLICT (phone_key) DO UPDATE
      SET raw_phone = EXCLUDED.raw_phone,
-         ref_id = EXCLUDED.ref_id,
+         ref_id = CASE
+           WHEN EXCLUDED.ref_id <> 'DIRECT' THEN EXCLUDED.ref_id
+           ELSE whatsapp_referrals.ref_id
+         END,
          updated_at = EXCLUDED.updated_at`,
-    [phoneKey, rawPhone.trim().slice(0, 32), refId, now]
+    [phoneKey, cleanRawPhone || phoneKey, refId, now]
   );
+  return true;
 }
 
 /**
  * Looks up the latest inbound WhatsApp referral tag for a prospect's phone number.
  */
-export async function findWhatsAppReferralByPhone(rawPhone: string): Promise<string | null> {
+export async function findWhatsAppReferralByPhone(
+  rawPhone: string,
+  runner: QueryRunner = getPool()
+): Promise<string | null> {
   const phoneKey = normalizePhoneKey(rawPhone);
   if (!phoneKey) return null;
 
-  const res = await query<{ ref_id: string }>(
+  const res = await runner.query<{ ref_id: string }>(
     'SELECT ref_id FROM whatsapp_referrals WHERE phone_key = $1 LIMIT 1',
     [phoneKey]
   );
@@ -626,7 +677,7 @@ export interface MatchedLeadBookingRow {
  * and increments `downlines.leads_assigned_count` once per lead.
  */
 export async function resolveLeadBookingRouting(
-  client: PoolClient,
+  client: QueryRunner,
   matchedLead: MatchedLeadBookingRow,
   now: string
 ): Promise<{
@@ -650,12 +701,38 @@ export async function resolveLeadBookingRouting(
     );
 
     if (sponsorRes.rows[0]) {
-      routingPriority = 'priority_1_sponsor_lock';
+      const hasSponsorAttribution =
+        matchedLead.assignment_source === 'sponsor_lock' ||
+        Boolean(matchedLead.sponsor_id && matchedLead.sponsor_id !== 'DIRECT') ||
+        Boolean(matchedLead.referral_phone);
+      routingPriority = hasSponsorAttribution
+        ? 'priority_1_sponsor_lock'
+        : 'priority_2_campaign_fallback';
       finalSlotNumber = sponsorRes.rows[0].slot_number;
-      finalSource = 'sponsor_lock';
+      finalSource = hasSponsorAttribution
+        ? 'sponsor_lock'
+        : matchedLead.assignment_source || 'round_robin';
     } else {
-      // Sponsor is inactive — fall back cleanly to Priority 2
+      // Pre-linked downline is inactive — fall back cleanly
       finalDownlineId = null;
+    }
+  }
+
+  // If no active pre-link exists yet, honor explicit sponsor_id / referral_phone before Priority 2 fallback
+  if (
+    finalDownlineId === null &&
+    ((matchedLead.sponsor_id && matchedLead.sponsor_id !== 'DIRECT') || matchedLead.referral_phone)
+  ) {
+    const matchedSponsor = await findMatchingSponsorDownline(
+      matchedLead.sponsor_id,
+      matchedLead.referral_phone,
+      client
+    );
+    if (matchedSponsor) {
+      routingPriority = 'priority_1_sponsor_lock';
+      finalDownlineId = matchedSponsor.id;
+      finalSlotNumber = matchedSponsor.slot_number;
+      finalSource = 'sponsor_lock';
     }
   }
 

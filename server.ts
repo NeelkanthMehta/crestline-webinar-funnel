@@ -5,11 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import {
   type AssignmentMode,
-  classifyAgeBracket,
-  classifyCityTier,
   closePool,
-  findMatchingSponsorDownline,
-  findWhatsAppReferralByPhone,
   getPool,
   getAssignmentMode,
   getSavedFunnelSettings,
@@ -24,10 +20,16 @@ import {
   sanitizeUtm,
   saveFunnelSettings,
   setAssignmentMode,
-  upsertWhatsAppReferral,
   withTransaction,
 } from './server/db.ts';
 import { sendAiSensyTemplate } from './server/aisensy.ts';
+import {
+  collectWebhookRecords,
+  createAiSensyWebhookHandler,
+  safeHttpUrl,
+  webhookText,
+} from './server/aisensyWebhook.ts';
+import { createLeadCaptureHandler } from './server/leadCapture.ts';
 import {
   getAdminAuthStatus,
   issueAdminToken,
@@ -60,193 +62,6 @@ function asyncHandler(
   return (req, res, next) => {
     Promise.resolve(fn(req, res, next)).catch(next);
   };
-}
-
-function safeHttpUrl(raw: string | undefined, fallback: string): string {
-  const candidate = (raw || '').trim();
-  if (!candidate) return fallback;
-  try {
-    const parsed = new URL(candidate);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function collectWebhookRecords(root: unknown): Array<Record<string, unknown>> {
-  const records: Array<Record<string, unknown>> = [];
-  const queue: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }];
-  const visited = new WeakSet<object>();
-
-  while (queue.length > 0 && records.length < 200) {
-    const current = queue.shift()!;
-    if (!current.value || typeof current.value !== 'object' || current.depth > 12) continue;
-    if (visited.has(current.value)) continue;
-    visited.add(current.value);
-
-    if (Array.isArray(current.value)) {
-      for (const item of current.value) queue.push({ value: item, depth: current.depth + 1 });
-      continue;
-    }
-
-    const record = current.value as Record<string, unknown>;
-    records.push(record);
-    for (const value of Object.values(record)) {
-      if (value && typeof value === 'object') {
-        queue.push({ value, depth: current.depth + 1 });
-      }
-    }
-  }
-  return records;
-}
-
-function webhookScalar(value: unknown): string {
-  if (typeof value === 'string' || typeof value === 'number') return String(value).trim();
-  if (!value || typeof value !== 'object') return '';
-  const record = value as Record<string, unknown>;
-  for (const key of [
-    'phone_number',
-    'phoneNumber',
-    'phone',
-    'wa_id',
-    'waId',
-    'mobile',
-    'number',
-    'value',
-    'url',
-    'link',
-    'text',
-    'name',
-  ]) {
-    const nested = record[key];
-    if (typeof nested === 'string' || typeof nested === 'number') return String(nested).trim();
-  }
-  return '';
-}
-
-function extractPhoneDigitsCandidate(value: unknown): string {
-  if (typeof value === 'string' || typeof value === 'number') {
-    const digits = String(value).replace(/\D/g, '');
-    return digits.length >= 7 && digits.length <= 15 ? digits : '';
-  }
-  if (!value || typeof value !== 'object') return '';
-  const record = value as Record<string, unknown>;
-  for (const key of [
-    'phone_number',
-    'phoneNumber',
-    'phone',
-    'wa_id',
-    'waId',
-    'mobile',
-    'number',
-    'value',
-    'id',
-  ]) {
-    const nested = record[key];
-    if (typeof nested === 'string' || typeof nested === 'number') {
-      const digits = String(nested).replace(/\D/g, '');
-      if (digits.length >= 7 && digits.length <= 15) return digits;
-    }
-  }
-  return '';
-}
-
-function extractWebhookPhone(records: Array<Record<string, unknown>>): string {
-  const keys = [
-    'phone_number',
-    'phoneNumber',
-    'phone',
-    'wa_id',
-    'waId',
-    'mobile_number',
-    'mobileNumber',
-    'mobile',
-    'user_phone',
-    'userPhone',
-    'whatsapp_phone',
-    'whatsappPhone',
-    'contact_number',
-    'from',
-    'sender',
-  ];
-  for (const record of records) {
-    for (const key of keys) {
-      const digits = extractPhoneDigitsCandidate(record[key]);
-      if (digits) return digits;
-    }
-  }
-  return '';
-}
-
-function webhookText(records: Array<Record<string, unknown>>, keys: string[]): string {
-  for (const record of records) {
-    for (const key of keys) {
-      const value = webhookScalar(record[key]);
-      if (value) return value;
-    }
-  }
-  return '';
-}
-
-function hasInboundAiSensyMessage(records: Array<Record<string, unknown>>, rawJson: string): boolean {
-  if (/\[Ref:\s*[A-Za-z0-9_-]{2,20}\s*\]/i.test(rawJson)) return true;
-  const senderText = webhookText(records.slice(0, 6), ['sender']).toUpperCase();
-  if (senderText === 'USER') return true;
-  const topicText = webhookText(records.slice(0, 4), ['topic', 'event', 'event_type']).toLowerCase();
-  if (topicText.includes('message.sender.user') || topicText.includes('message_received')) {
-    return true;
-  }
-  const msgBody = webhookText(records.slice(0, 12), [
-    'message_content',
-    'message',
-    'body',
-    'text',
-    'caption',
-  ]);
-  return msgBody.length > 0;
-}
-
-function isNonInboundAiSensyWebhook(
-  records: Array<Record<string, unknown>>,
-  rawJson = ''
-): boolean {
-  const eventHint = webhookText(records.slice(0, 4), [
-    'topic',
-    'event',
-    'eventType',
-    'event_type',
-    'webhookType',
-    'webhook_type',
-    'type',
-  ]).toLowerCase();
-  if (
-    eventHint &&
-    /(?:status|deliver|read|failed|ack|message-event|message\.sender\.api|outbound)/.test(eventHint)
-  ) {
-    return true;
-  }
-
-  const direction = webhookText(records.slice(0, 4), ['direction']).toLowerCase();
-  if (direction === 'outbound' || direction === 'outgoing') return true;
-
-  for (const record of records.slice(0, 4)) {
-    for (const key of ['fromMe', 'isFromMe', 'is_from_me']) {
-      if (record[key] === true || String(record[key]).toLowerCase() === 'true') {
-        return true;
-      }
-    }
-  }
-
-  if (hasInboundAiSensyMessage(records, rawJson)) {
-    return false;
-  }
-
-  const msgStatus = webhookText(records.slice(0, 4), [
-    'status',
-    'messageStatus',
-    'message_status',
-  ]).toUpperCase();
-  return ['SENT', 'DELIVERED', 'READ', 'FAILED', 'ENQUEUED', 'SUBMITTED'].includes(msgStatus);
 }
 
 function secretsMatch(expected: string, provided: string): boolean {
@@ -550,246 +365,12 @@ async function startServer() {
     })
   );
 
-  /**
-   * Lead Capture Handler (mounted on both POST /api/lead and POST /api/leads)
-   * Accepts full_name/name, age, gender/sex, city/location, whatsapp_phone/phone,
-   * sponsor_id/ref, and referral_phone.
-   * Pre-links leads.assigned_downline_id immediately if sponsor_id or referral_phone
-   * matches a valid record in `downlines` (sponsor_code, member_id, or whatsapp_phone).
-   */
-  const handleLeadCapture = asyncHandler(async (req, res) => {
-    const body = (req.body || {}) as Record<string, unknown>;
-    const sessionId =
-      typeof body.session_id === 'string' && body.session_id.trim().length > 0
-        ? body.session_id.trim().slice(0, 80)
-        : `sess_${crypto.randomBytes(8).toString('hex')}`;
-
-    const fullNameRaw = body.full_name ?? body.name;
-    const genderRaw = body.gender ?? body.sex;
-    const cityRaw = body.city ?? body.location;
-    const whatsappPhoneRaw = body.whatsapp_phone ?? body.phone;
-    const emailRaw = body.email;
-    const sponsorIdRaw = body.sponsor_id ?? body.ref;
-    const referralPhoneRaw = body.referral_phone;
-
-    const name = typeof fullNameRaw === 'string' ? fullNameRaw.trim().slice(0, 120) : '';
-    const age =
-      typeof body.age === 'number' ? Math.trunc(body.age) : parseInt(String(body.age || ''), 10);
-    const sex = typeof genderRaw === 'string' ? genderRaw.trim() : '';
-    const location = typeof cityRaw === 'string' ? cityRaw.trim().slice(0, 120) : '';
-    const phone = typeof whatsappPhoneRaw === 'string' ? whatsappPhoneRaw.trim().slice(0, 32) : '';
-    const phoneDigits = phone.replace(/\D/g, '');
-    const email = typeof emailRaw === 'string' ? emailRaw.trim().slice(0, 180).toLowerCase() : '';
-
-    if (name.length < 2) {
-      res.status(400).json({ error: 'Please enter your full name.' });
-      return;
-    }
-    if (!Number.isInteger(age) || age < 18 || age > 99) {
-      res.status(400).json({ error: 'Age must be between 18 and 99.' });
-      return;
-    }
-    if (!['Male', 'Female', 'Other'].includes(sex)) {
-      res.status(400).json({ error: 'Please select a valid gender.' });
-      return;
-    }
-    if (location.length < 2) {
-      res.status(400).json({ error: 'Please enter your city or location.' });
-      return;
-    }
-    if (phoneDigits.length < 7 || phoneDigits.length > 15) {
-      res.status(400).json({ error: 'Please enter a valid WhatsApp phone number.' });
-      return;
-    }
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-
-    let normalizedRef = normalizeRefId(sponsorIdRaw);
-    if (normalizedRef === 'DIRECT') {
-      const recoveredWhatsAppRef = await findWhatsAppReferralByPhone(phone);
-      if (recoveredWhatsAppRef) {
-        normalizedRef = recoveredWhatsAppRef;
-      }
-    }
-    const sponsorId = normalizedRef !== 'DIRECT' ? normalizedRef : null;
-    const referralPhone =
-      typeof referralPhoneRaw === 'string' && referralPhoneRaw.trim().length > 0
-        ? referralPhoneRaw.trim().slice(0, 32)
-        : null;
-
-    const utmSource = sanitizeUtm(body.utm_source, 'direct');
-    const utmCampaign = sanitizeUtm(body.utm_campaign, 'unassigned');
-    const utmContent = sanitizeUtm(body.utm_content, 'default');
-    const ageBracket = classifyAgeBracket(age);
-    const cityTier = classifyCityTier(location);
-    const now = new Date().toISOString();
-
-    // Direct Downline Override: pre-link assigned_downline_id immediately if sponsor_id or referral_phone matches `downlines`
-    const matchedSponsor = await findMatchingSponsorDownline(sponsorId, referralPhone);
-    const assignedDownlineId = matchedSponsor ? matchedSponsor.id : null;
-    const assignedDownlineSlot = matchedSponsor ? matchedSponsor.slot_number : null;
-    const assignmentSource = matchedSponsor ? 'sponsor_lock' : null;
-
-    const uaHeader = String(req.headers['user-agent'] || '');
-    const { browser_env, browser_group } = parseBrowserEnv(uaHeader);
-
-    const leadId = await withTransaction(async (client) => {
-      await client.query(
-        `INSERT INTO funnel_sessions (
-          session_id, utm_source, utm_campaign, utm_content, ref_id,
-          browser_env, browser_group, user_agent, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        ON CONFLICT (session_id) DO UPDATE
-        SET ref_id = CASE
-          WHEN funnel_sessions.ref_id = 'DIRECT' AND EXCLUDED.ref_id <> 'DIRECT' THEN EXCLUDED.ref_id
-          ELSE funnel_sessions.ref_id
-        END`,
-        [
-          sessionId,
-          utmSource,
-          utmCampaign,
-          utmContent,
-          normalizedRef,
-          browser_env,
-          browser_group,
-          uaHeader.slice(0, 400),
-          now,
-        ]
-      );
-
-      const insertRes = await client.query<{ id: number }>(
-        `INSERT INTO leads (
-          session_id, name, age, age_bracket, sex, location, city_tier, phone, email,
-          ref_id, sponsor_id, referral_phone, assigned_downline_id, downline_slot,
-          assignment_source, downline_counted,
-          utm_source, utm_campaign, utm_content, booking_status, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17, $18, 'lead', $19)
-        RETURNING id`,
-        [
-          sessionId,
-          name,
-          age,
-          ageBracket,
-          sex,
-          location,
-          cityTier,
-          phone,
-          email || null,
-          normalizedRef,
-          sponsorId,
-          referralPhone,
-          assignedDownlineId,
-          assignedDownlineSlot,
-          assignmentSource,
-          utmSource,
-          utmCampaign,
-          utmContent,
-          now,
-        ]
-      );
-
-      const createdId = insertRes.rows[0].id;
-
-      await client.query(
-        `INSERT INTO telemetry_events (session_id, lead_id, event_type, created_at)
-         VALUES ($1, $2, 'form_submit', $3)
-         ON CONFLICT (session_id, event_type) DO NOTHING`,
-        [sessionId, createdId, now]
-      );
-
-      return createdId;
-    });
-
-    if (matchedSponsor?.is_active && matchedSponsor.whatsapp_phone) {
-      void sendAiSensyTemplate({
-        campaignName: process.env.AISENSY_ALERT_CAMPAIGN || '',
-        destinationPhone: matchedSponsor.whatsapp_phone,
-        userName: matchedSponsor.member_name,
-        templateParams: [name, String(age), location],
-      });
-    }
-
-    res.status(201).json({
-      ok: true,
-      lead_id: leadId,
-      email: email || null,
-      ref: normalizedRef,
-      sponsor_id: sponsorId,
-      referral_phone: referralPhone,
-      assigned_downline_id: assignedDownlineId,
-      assigned_sponsor_code: matchedSponsor?.sponsor_code ?? null,
-      assignment_source: assignmentSource,
-      submitted_at: now,
-    });
-  });
+  const handleLeadCapture = asyncHandler(createLeadCaptureHandler());
 
   app.post('/api/lead', handleLeadCapture);
   app.post('/api/leads', handleLeadCapture);
 
-  app.post(
-    '/api/webhooks/aisensy',
-    asyncHandler(async (req, res) => {
-      let payload: unknown = req.body;
-      if (typeof payload === 'string' && payload.trim()) {
-        try {
-          payload = JSON.parse(payload);
-        } catch {
-          // Keep raw string fallback for regex extraction
-        }
-      }
-      const rawJson = typeof payload === 'string' ? payload : JSON.stringify(payload || {});
-      const records = collectWebhookRecords(payload);
-      if (isNonInboundAiSensyWebhook(records, rawJson)) {
-        console.info('[AiSensy Webhook] Ignored non-inbound webhook event.');
-        res.status(200).json({ ok: true, ignored: true });
-        return;
-      }
-
-      const cleanPhone = extractWebhookPhone(records);
-      const refMatch = rawJson.match(/\[Ref:\s*([A-Za-z0-9_-]{2,20})\s*\]/i);
-      const parsedRefId = normalizeRefId(refMatch?.[1] ?? '');
-
-      if (!cleanPhone) {
-        const topKeys =
-          payload && typeof payload === 'object' ? Object.keys(payload as Record<string, unknown>) : [];
-        console.warn(
-          `[AiSensy Webhook] Missing valid phone in payload (keys: ${topKeys.join(', ') || 'none'}, parsedRef: ${parsedRefId}).`
-        );
-        res.status(200).json({ ok: true, warning: 'phone_not_found' });
-        return;
-      }
-
-      let effectiveRefId = parsedRefId;
-      if (effectiveRefId !== 'DIRECT') {
-        await upsertWhatsAppReferral(cleanPhone, effectiveRefId);
-      } else {
-        const existingRef = await findWhatsAppReferralByPhone(cleanPhone);
-        if (existingRef) effectiveRefId = existingRef;
-      }
-
-      const appBase = safeHttpUrl(
-        process.env.APP_URL,
-        `${req.protocol}://${req.get('host') || 'localhost'}`
-      );
-      const funnelUrl = new URL('/', appBase);
-      funnelUrl.searchParams.set('phone', cleanPhone);
-      funnelUrl.searchParams.set('ref', effectiveRefId);
-      const campaignName = process.env.AISENSY_FUNNEL_CAMPAIGN || '';
-      console.info(
-        `[AiSensy Webhook] Inbound phone=***${cleanPhone.slice(-4)} parsedRef=${parsedRefId} effectiveRef=${effectiveRefId} campaign=${campaignName || 'UNSET'}`
-      );
-      void sendAiSensyTemplate({
-        campaignName,
-        destinationPhone: cleanPhone,
-        userName: 'Prospect',
-        templateParams: [funnelUrl.toString()],
-      });
-
-      res.status(200).json({ ok: true, ref: effectiveRefId });
-    })
-  );
+  app.post('/api/webhooks/aisensy', asyncHandler(createAiSensyWebhookHandler()));
 
   app.post(
     '/api/webhooks/cal-id',
@@ -2422,8 +2003,15 @@ async function startServer() {
     });
   }
 
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('[Server Error]', err);
+  app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof SyntaxError && (err.type === 'entity.parse.failed' || err.status === 400)) {
+      console.warn('[Server] Malformed JSON request payload.');
+      if (!res.headersSent) {
+        res.status(400).json({ ok: false, error: 'Invalid JSON payload.' });
+      }
+      return;
+    }
+    console.error('[Server Error]', err.message);
     if (!res.headersSent) {
       res.status(500).json({ error: 'Internal server error.' });
     }
