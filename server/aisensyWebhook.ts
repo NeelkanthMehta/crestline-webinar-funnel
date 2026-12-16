@@ -685,7 +685,7 @@ export function createAiSensyWebhookHandler(deps: AiSensyWebhookDeps = {}) {
       campaignName,
       destinationPhone: phoneKey,
       userName: 'Prospect',
-      templateParams: [trackedUrl],
+      templateParams: ['Prospect', trackedUrl],
     });
 
     const ttl = messageId ? Math.max(dedupTtlMs, 10 * 60_000) : dedupTtlMs;
