@@ -1708,8 +1708,8 @@ export default function AdminDashboard({
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
                       <tr className="bg-[var(--color-bg-canvas)] border-b border-[var(--color-border-hairline)] text-[var(--color-text-secondary)] uppercase tracking-[0.05em] text-[11px]">
-                        <th className="py-2.5 px-4 font-bold">Slot / Code</th>
-                        <th className="py-2.5 px-3 font-bold">12-Digit ID / Partner / City</th>
+                        <th className="py-2.5 px-4 font-bold">12-Digit ID</th>
+                        <th className="py-2.5 px-3 font-bold">Partner / City</th>
                         <th className="py-2.5 px-3 font-bold text-right">Assigned</th>
                         <th className="py-2.5 px-3 font-bold text-right">Webhook Count</th>
                         <th className="py-2.5 px-3 font-bold text-right">Booked</th>
@@ -1724,20 +1724,21 @@ export default function AdminDashboard({
                         <tr key={slot.id ?? slot.slot_number} className="hover:bg-[var(--color-bg-canvas)]">
                           <td className="py-3 px-4">
                             <div className="font-mono font-bold text-[var(--color-text-primary)] tabular-nums">
-                              {slot.sponsor_code}
-                            </div>
-                            <div className="text-[11px] text-[var(--color-text-muted)]">
-                              Slot {slot.slot_number} · {slot.active ? 'Active' : 'Paused'}
-                            </div>
-                          </td>
-                          <td className="py-3 px-3">
-                            <div className="font-mono text-[var(--color-text-primary)] tabular-nums">
                               {slot.member_id || 'No 12-digit ID'}
                             </div>
                             <div className="text-[11px] text-[var(--color-text-muted)]">
-                              {slot.member_name || 'Unconfigured'}
-                              {slot.city ? ` · ${slot.city}` : ''}
+                              {slot.active ? 'Active' : 'Paused'}
                             </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-semibold text-[var(--color-text-primary)]">
+                              {slot.member_name || 'Unconfigured'}
+                            </div>
+                            {slot.city && (
+                              <div className="text-[11px] text-[var(--color-text-muted)]">
+                                {slot.city}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums">
                             {slot.assigned_leads}
@@ -1944,24 +1945,19 @@ export default function AdminDashboard({
                         key={slot.id ?? `slot-${slot.slot_number}`}
                         className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center border border-[var(--color-border-hairline)] rounded-none p-2.5"
                       >
-                        <div className="sm:col-span-2 flex items-center gap-2">
-                          <span className="font-mono text-xs text-[var(--color-text-muted)] w-8 shrink-0 tabular-nums">
-                            #{slot.slot_number}
-                          </span>
-                          <input
-                            type="text"
-                            maxLength={20}
-                            value={slot.sponsor_code}
-                            onChange={(e) => {
-                              const val = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
-                              setSlotEdits((prev) =>
-                                prev.map((row, i) => (i === idx ? { ...row, sponsor_code: val } : row))
-                              );
-                            }}
-                            placeholder={`DL${String(slot.slot_number).padStart(2, '0')}`}
-                            className="w-full min-h-[36px] px-2 py-1 rounded-none border border-[var(--color-border-input)] font-mono text-xs uppercase text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)]"
-                          />
-                        </div>
+                        <input
+                          type="text"
+                          maxLength={20}
+                          value={slot.sponsor_code}
+                          onChange={(e) => {
+                            const val = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+                            setSlotEdits((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, sponsor_code: val } : row))
+                            );
+                          }}
+                          placeholder={`DL${String(slot.slot_number).padStart(2, '0')}`}
+                          className="sm:col-span-2 min-h-[36px] px-2.5 py-1 rounded-none border border-[var(--color-border-input)] font-mono text-xs uppercase text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)]"
+                        />
 
                         <input
                           type="text"
