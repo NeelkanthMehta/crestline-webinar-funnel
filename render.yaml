@@ -20,6 +20,8 @@ services:
         sync: false
       - key: APP_URL
         sync: false
+      - key: WHATSAPP_PROVIDER
+        value: "aisensy"
       - key: AISENSY_API_KEY
         sync: false
       - key: AISENSY_FUNNEL_CAMPAIGN
@@ -32,6 +34,20 @@ services:
         value: "booking_confirmed"
       - key: AISENSY_REMINDER_CAMPAIGN
         value: "session_reminder"
+      - key: WANOTIFIER_PAYLOAD_MODE
+        value: "custom"
+      - key: WANOTIFIER_WEBHOOK_SECRET
+        sync: false
+      - key: WANOTIFIER_FUNNEL_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_ALERT_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_BOOKING_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_NUDGE_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_REMINDER_WEBHOOK_URL
+        sync: false
       - key: CRON_SECRET
         sync: false
       - key: CAL_ID_WEBHOOK_SECRET

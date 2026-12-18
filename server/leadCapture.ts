@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import type { Request, Response } from 'express';
-import { sendAiSensyTemplate } from './aisensy.ts';
+import type { sendAiSensyTemplate } from './aisensy.ts';
+import { sendWhatsAppNotification } from './whatsapp.ts';
+import { enqueueAndDispatchWhatsAppJob } from './whatsappJobs.ts';
 import {
   classifyAgeBracket,
   classifyCityTier,
@@ -10,7 +12,11 @@ import {
   normalizeRefId,
   parseBrowserEnv,
   type QueryRunner,
+  recordLeadConsentAtCapture,
   sanitizeUtm,
+  WHATSAPP_CONSENT_SOURCE,
+  WHATSAPP_CONSENT_TEXT,
+  WHATSAPP_CONSENT_VERSION,
   withTransaction,
 } from './db.ts';
 
@@ -20,7 +26,10 @@ export interface LeadCaptureDeps {
     sponsorId: string | null,
     referralPhone: string | null
   ) => Promise<DownlineRecord | null>;
+  recordConsent?: typeof recordLeadConsentAtCapture;
   withTransaction?: <T>(fn: (client: QueryRunner) => Promise<T>) => Promise<T>;
+  sendWhatsAppNotification?: typeof sendWhatsAppNotification;
+  dispatchJob?: typeof enqueueAndDispatchWhatsAppJob;
   sendAiSensyTemplate?: typeof sendAiSensyTemplate;
   getAlertCampaignName?: () => string;
 }
@@ -35,10 +44,13 @@ export interface LeadCaptureDeps {
 export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
   const findReferralByPhone = deps.findWhatsAppReferralByPhone ?? findWhatsAppReferralByPhone;
   const findSponsorDownline = deps.findMatchingSponsorDownline ?? findMatchingSponsorDownline;
+  const recordConsent = deps.recordConsent ?? recordLeadConsentAtCapture;
   const runInTx = deps.withTransaction ?? withTransaction;
-  const sendTemplate = deps.sendAiSensyTemplate ?? sendAiSensyTemplate;
-  const getAlertCampaign =
-    deps.getAlertCampaignName ?? (() => process.env.AISENSY_ALERT_CAMPAIGN || '');
+  const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
+  const dispatchJob = deps.dispatchJob;
+  const hasExplicitNotifyMock = Boolean(deps.sendWhatsAppNotification);
+  const legacySendTemplate = deps.sendAiSensyTemplate;
+  const getAlertCampaign = deps.getAlertCampaignName;
 
   return async (req: Request, res: Response): Promise<void> => {
     const body = (req.body || {}) as Record<string, unknown>;
@@ -62,6 +74,26 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
     const phone = typeof whatsappPhoneRaw === 'string' ? whatsappPhoneRaw.trim().slice(0, 32) : '';
     const phoneDigits = phone.replace(/\D/g, '');
     const email = typeof emailRaw === 'string' ? emailRaw.trim().slice(0, 180).toLowerCase() : '';
+    const whatsappOptIn =
+      typeof body.whatsapp_opt_in === 'boolean' ? body.whatsapp_opt_in : null;
+    const requestedConsentSource =
+      typeof body.whatsapp_consent_source === 'string' && body.whatsapp_consent_source.trim()
+        ? body.whatsapp_consent_source.trim().slice(0, 64)
+        : whatsappOptIn !== null
+          ? WHATSAPP_CONSENT_SOURCE
+          : null;
+    const requestedConsentVersion =
+      typeof body.whatsapp_consent_version === 'string' && body.whatsapp_consent_version.trim()
+        ? body.whatsapp_consent_version.trim().slice(0, 64)
+        : whatsappOptIn !== null
+          ? WHATSAPP_CONSENT_VERSION
+          : null;
+    const requestedConsentText =
+      typeof body.whatsapp_consent_text === 'string' && body.whatsapp_consent_text.trim()
+        ? body.whatsapp_consent_text.trim().slice(0, 600)
+        : whatsappOptIn !== null
+          ? WHATSAPP_CONSENT_TEXT
+          : null;
 
     if (name.length < 2) {
       res.status(400).json({ error: 'Please enter your full name.' });
@@ -118,7 +150,19 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
     const uaHeader = String(req.headers['user-agent'] || '');
     const { browser_env, browser_group } = parseBrowserEnv(uaHeader);
 
-    const leadId = await runInTx(async (client) => {
+    const txOutcome = await runInTx(async (client) => {
+      const consentResolution = await recordConsent(
+        {
+          rawPhone: phone,
+          optInRequested: whatsappOptIn,
+          consentSource: requestedConsentSource,
+          consentVersion: requestedConsentVersion,
+          consentText: requestedConsentText,
+          now,
+        },
+        client
+      );
+
       await client.query(
         `INSERT INTO funnel_sessions (
           session_id, utm_source, utm_campaign, utm_content, ref_id,
@@ -147,8 +191,11 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
           session_id, name, age, age_bracket, sex, location, city_tier, phone, email,
           ref_id, sponsor_id, referral_phone, assigned_downline_id, downline_slot,
           assignment_source, downline_counted,
-          utm_source, utm_campaign, utm_content, booking_status, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17, $18, 'lead', $19)
+          utm_source, utm_campaign, utm_content, booking_status, created_at,
+          whatsapp_opt_in, whatsapp_opt_in_at,
+          whatsapp_consent_source, whatsapp_consent_version, whatsapp_consent_text,
+          whatsapp_opt_out, whatsapp_opt_out_at, whatsapp_suppressed
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17, $18, 'lead', $19, $20, $21, $22, $23, $24, $25, $26, $27)
         RETURNING id`,
         [
           sessionId,
@@ -170,6 +217,14 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
           utmCampaign,
           utmContent,
           now,
+          consentResolution.effectiveOptIn,
+          consentResolution.effectiveOptInAt,
+          consentResolution.consentSource,
+          consentResolution.consentVersion,
+          consentResolution.consentText,
+          consentResolution.effectiveOptOut,
+          consentResolution.effectiveOptOutAt,
+          consentResolution.suppressed,
         ]
       );
 
@@ -182,16 +237,53 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
         [sessionId, createdId, now]
       );
 
-      return createdId;
+      return { leadId: createdId, consentResolution };
     });
 
+    const leadId = txOutcome.leadId;
+
     if (matchedSponsor?.is_active && matchedSponsor.whatsapp_phone) {
-      void sendTemplate({
-        campaignName: getAlertCampaign(),
-        destinationPhone: matchedSponsor.whatsapp_phone,
-        userName: matchedSponsor.member_name,
-        templateParams: [name, String(age), location],
-      });
+      if (legacySendTemplate) {
+        void legacySendTemplate({
+          campaignName: getAlertCampaign ? getAlertCampaign() : process.env.AISENSY_ALERT_CAMPAIGN || '',
+          destinationPhone: matchedSponsor.whatsapp_phone,
+          userName: matchedSponsor.member_name,
+          templateParams: [name, String(age), location],
+        });
+      } else if (dispatchJob || (!hasExplicitNotifyMock && (process.env.DATABASE_URL || '').trim())) {
+        const jobRunner = dispatchJob ?? enqueueAndDispatchWhatsAppJob;
+        void jobRunner({
+          jobKey: `downline_lead_alert:lead:${leadId}`,
+          workflow: 'downline_lead_alert',
+          destinationPhone: matchedSponsor.whatsapp_phone,
+          recipientName: matchedSponsor.member_name,
+          leadId,
+          variables: {
+            leadName: name,
+            age,
+            location,
+          },
+          campaignNameOverride: getAlertCampaign ? getAlertCampaign() : undefined,
+        }).catch((err) => {
+          console.warn(
+            '[LeadCapture] Durable downline alert enqueue/dispatch failed:',
+            (err as Error).message
+          );
+        });
+      } else {
+        void notifyWhatsApp({
+          workflow: 'downline_lead_alert',
+          destinationPhone: matchedSponsor.whatsapp_phone,
+          recipientName: matchedSponsor.member_name,
+          leadId,
+          variables: {
+            leadName: name,
+            age,
+            location,
+          },
+          campaignNameOverride: getAlertCampaign ? getAlertCampaign() : undefined,
+        });
+      }
     }
 
     res.status(201).json({
@@ -204,6 +296,11 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
       assigned_downline_id: assignedDownlineId,
       assigned_sponsor_code: matchedSponsor?.sponsor_code ?? null,
       assignment_source: assignmentSource,
+      whatsapp_opt_in: txOutcome.consentResolution.effectiveOptIn,
+      whatsapp_opt_out: txOutcome.consentResolution.effectiveOptOut,
+      whatsapp_suppressed: txOutcome.consentResolution.suppressed,
+      whatsapp_consent_source: txOutcome.consentResolution.consentSource,
+      whatsapp_consent_version: txOutcome.consentResolution.consentVersion,
       submitted_at: now,
     });
   };

@@ -14,10 +14,16 @@ dist/
 dist-ssr/
 server.js
 server.js.map
-server/*.js
-server/*.js.map
-scripts/*.js
-scripts/*.js.map
+server.d.ts
+server/**/*.js
+server/**/*.js.map
+server/**/*.d.ts
+scripts/**/*.js
+scripts/**/*.js.map
+scripts/**/*.d.ts
+src/**/*.js
+src/**/*.js.map
+src/**/*.d.ts
 vite.config.ts.timestamp-*
 vite.config.js.timestamp-*
 *.tsbuildinfo
@@ -34,7 +40,7 @@ coverage/
 *.local
 *.local.*
 
-# Local SQLite database & runtime data
+# Local databases, backups & contact exports
 data/
 *.db
 *.db-shm
@@ -48,6 +54,12 @@ data/
 *.sqlite3-shm
 *.sqlite3-wal
 *.sqlite3-journal
+*.dump
+*.bak
+*.sql.bak
+*.sql.gz
+exports/
+*aisensy-export*
 
 # Logs & temporary files
 logs/
@@ -64,12 +76,14 @@ tmp/
 temp/
 *.tmp
 *.ics
+~$*
 
 # AI Studio & local agent session artifacts
 .aistudio/
 .antigravity/
 .gemini/
 .claude/settings.local.json
+.claude/worktrees/
 
 # Editor & OS files
 .vscode/*

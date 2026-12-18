@@ -8,7 +8,7 @@ import {
   resolveLeadBookingRouting,
   withTransaction,
 } from './db.ts';
-import { sendAiSensyTemplate } from './aisensy.ts';
+import { enqueueAndDispatchWhatsAppJob } from './whatsappJobs.ts';
 import { getWebinarGgToken, isValidWebinarOccurrenceId } from './webinarGg.ts';
 
 const WEBINAR_API_BASE = (
@@ -425,7 +425,8 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
     const idRes = await query<MatchedLeadBookingRow>(
       `SELECT id, session_id, name, age, sex, phone, email, location, sponsor_id, referral_phone,
               assigned_downline_id, assignment_source, downline_counted,
-              utm_source, utm_campaign, utm_content, ref_id
+              utm_source, utm_campaign, utm_content, ref_id,
+              whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
        FROM leads
        WHERE id = $1
        LIMIT 1`,
@@ -438,7 +439,8 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
     const sessRes = await query<MatchedLeadBookingRow>(
       `SELECT id, session_id, name, age, sex, phone, email, location, sponsor_id, referral_phone,
               assigned_downline_id, assignment_source, downline_counted,
-              utm_source, utm_campaign, utm_content, ref_id
+              utm_source, utm_campaign, utm_content, ref_id,
+              whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
        FROM leads
        WHERE session_id = $1
        ORDER BY id DESC
@@ -649,12 +651,26 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
     };
   });
 
-  void sendAiSensyTemplate({
-    campaignName: process.env.AISENSY_BOOKING_CAMPAIGN || '',
-    destinationPhone: matchedLead.phone,
-    userName: matchedLead.name,
-    templateParams: [matchedLead.name, webinarStartIst, finalWebinarUrl],
-  });
+  if (
+    matchedLead.whatsapp_opt_in === true &&
+    !matchedLead.whatsapp_opt_out &&
+    !matchedLead.whatsapp_suppressed
+  ) {
+    void enqueueAndDispatchWhatsAppJob({
+      jobKey: `booking_confirmed:lead:${matchedLead.id}:webinar:${cleanWebinarId}`,
+      workflow: 'booking_confirmed',
+      destinationPhone: matchedLead.phone,
+      recipientName: matchedLead.name,
+      leadId: matchedLead.id,
+      variables: {
+        recipientName: matchedLead.name,
+        sessionTimeLabel: webinarStartIst,
+        actionUrl: finalWebinarUrl,
+      },
+    }).catch((err) => {
+      console.warn('[Webinar] Durable booking confirmation job failed:', (err as Error).message);
+    });
+  }
 
   res.json({
     success: true,

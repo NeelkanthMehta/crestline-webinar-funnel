@@ -3,6 +3,9 @@ import { ArrowRight, CalendarPlus, Check, ExternalLink, Loader2, Volume2 } from 
 import CalIdBooking from '../components/CalIdBooking';
 import YouTubePlayer, { type YouTubePlayerHandle } from '../components/YouTubePlayer';
 import {
+  WHATSAPP_CONSENT_SOURCE,
+  WHATSAPP_CONSENT_TEXT,
+  WHATSAPP_CONSENT_VERSION,
   extractCalIdParams,
   getYouTubeVideoId,
   getOrCreateSessionId,
@@ -194,6 +197,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [location, setLocation] = useState('');
   const [phone, setPhone] = useState(urlContext.phone);
   const [email, setEmail] = useState(urlContext.email || persistedContact.email);
+  const [whatsappOptIn, setWhatsappOptIn] = useState(false);
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -429,6 +433,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           city: cleanLocation,
           whatsapp_phone: cleanPhone,
           email: cleanEmail,
+          whatsapp_opt_in: whatsappOptIn,
+          whatsapp_consent_source: WHATSAPP_CONSENT_SOURCE,
+          whatsapp_consent_version: WHATSAPP_CONSENT_VERSION,
+          whatsapp_consent_text: WHATSAPP_CONSENT_TEXT,
           sponsor_id: urlContext.sponsor_id,
           ref: urlContext.ref,
           referral_phone: urlContext.referral_phone || null,
@@ -927,6 +935,29 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   <p className="mt-1.5 text-xs text-[var(--color-text-muted)]">
                     Used to send your session confirmation and webinar invite automatically.
                   </p>
+                </div>
+
+                <div className="border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] rounded-none p-3.5">
+                  <label
+                    htmlFor="lead-whatsapp-opt-in"
+                    className="flex items-start gap-3 cursor-pointer select-none"
+                  >
+                    <input
+                      id="lead-whatsapp-opt-in"
+                      name="whatsapp_opt_in"
+                      type="checkbox"
+                      checked={whatsappOptIn}
+                      onChange={(e) => {
+                        setWhatsappOptIn(e.target.checked);
+                        setFormError('');
+                      }}
+                      className="mt-0.5 w-4 h-4 shrink-0 rounded-none accent-[#111111] focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2"
+                    />
+                    <span className="text-xs sm:text-sm text-[var(--color-text-secondary)] leading-[1.5]">
+                      {WHATSAPP_CONSENT_TEXT}{' '}
+                      <span className="text-[var(--color-text-muted)]">(Optional)</span>
+                    </span>
+                  </label>
                 </div>
 
                 <div className="pt-2">

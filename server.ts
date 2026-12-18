@@ -22,13 +22,21 @@ import {
   setAssignmentMode,
   withTransaction,
 } from './server/db.ts';
-import { sendAiSensyTemplate } from './server/aisensy.ts';
+import { runWhatsAppCronCycle } from './server/cronJobs.ts';
+import {
+  enqueueAndDispatchWhatsAppJob,
+  reconcileOutboundWhatsAppJob,
+} from './server/whatsappJobs.ts';
 import {
   collectWebhookRecords,
   createAiSensyWebhookHandler,
   safeHttpUrl,
   webhookText,
 } from './server/aisensyWebhook.ts';
+import {
+  createWaNotifierWebhookHandler,
+  recoverPendingWaNotifierWebhooks,
+} from './server/wanotifierWebhook.ts';
 import { createLeadCaptureHandler } from './server/leadCapture.ts';
 import {
   getAdminAuthStatus,
@@ -237,11 +245,16 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
-  // Mount Webinar.gg webhook BEFORE global express.json() so raw body HMAC-SHA256 verification works
+  // Mount Webinar.gg & WANotifier webhooks BEFORE global express.json() so raw body HMAC-SHA256 verification works
   app.post(
     '/api/webinar-webhook',
     express.raw({ type: 'application/json', limit: '1mb' }),
     asyncHandler(handleWebinarWebhook)
+  );
+  app.post(
+    '/api/webhooks/wanotifier',
+    express.raw({ type: '*/*', limit: '1mb' }),
+    asyncHandler(createWaNotifierWebhookHandler())
   );
 
   app.use(
@@ -487,7 +500,8 @@ async function startServer() {
         const phoneRes = await query<MatchedLeadBookingRow>(
           `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
                   assigned_downline_id, assignment_source, downline_counted,
-                  utm_source, utm_campaign, utm_content, ref_id
+                  utm_source, utm_campaign, utm_content, ref_id,
+                  whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
            FROM leads
            WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), length($1)) = $1
            ORDER BY id DESC LIMIT 1`,
@@ -499,7 +513,8 @@ async function startServer() {
         const nameRes = await query<MatchedLeadBookingRow>(
           `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
                   assigned_downline_id, assignment_source, downline_counted,
-                  utm_source, utm_campaign, utm_content, ref_id
+                  utm_source, utm_campaign, utm_content, ref_id,
+                  whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
            FROM leads
            WHERE lower(name) = lower($1)
            ORDER BY id DESC LIMIT 1`,
@@ -547,12 +562,26 @@ async function startServer() {
         ? formatReminderTime(appointmentStart)
         : startRaw || 'Confirmed';
 
-      void sendAiSensyTemplate({
-        campaignName: process.env.AISENSY_BOOKING_CAMPAIGN || '',
-        destinationPhone: matchedLead.phone,
-        userName: matchedLead.name,
-        templateParams: [matchedLead.name, bookingTimeLabel, bookingFallbackUrl],
-      });
+      if (
+        matchedLead.whatsapp_opt_in === true &&
+        !matchedLead.whatsapp_opt_out &&
+        !matchedLead.whatsapp_suppressed
+      ) {
+        void enqueueAndDispatchWhatsAppJob({
+          jobKey: `booking_confirmed:lead:${matchedLead.id}:cal:${bookingUid || 'default'}`,
+          workflow: 'booking_confirmed',
+          destinationPhone: matchedLead.phone,
+          recipientName: matchedLead.name,
+          leadId: matchedLead.id,
+          variables: {
+            recipientName: matchedLead.name,
+            sessionTimeLabel: bookingTimeLabel,
+            actionUrl: bookingFallbackUrl,
+          },
+        }).catch((err) => {
+          console.warn('[CalID Webhook] Durable booking confirmation job failed:', (err as Error).message);
+        });
+      }
 
       res.status(200).json({ ok: true });
     })
@@ -574,8 +603,6 @@ async function startServer() {
 
       const lockClient = await getPool().connect();
       let lockAcquired = false;
-      let nudges = 0;
-      let reminders = 0;
       try {
         const lockResult = await lockClient.query<{ locked: boolean }>(
           'SELECT pg_try_advisory_lock(724190317::bigint) AS locked'
@@ -586,148 +613,25 @@ async function startServer() {
           return;
         }
 
-        const nudgeRows = await query<{
-          id: number;
-          name: string;
-          phone: string;
-        }>(
-          `SELECT id, name, phone
-           FROM leads
-           WHERE booking_status = 'lead'
-             AND created_at::timestamptz <= NOW() - INTERVAL '30 minutes'
-             AND dropoff_nudge_sent = FALSE
-           ORDER BY created_at ASC
-           LIMIT 200`
-        );
-        for (const lead of nudgeRows.rows) {
-          const delivered = await sendAiSensyTemplate({
-            campaignName: process.env.AISENSY_NUDGE_CAMPAIGN || '',
-            destinationPhone: lead.phone,
-            userName: lead.name,
-            templateParams: [lead.name],
-          });
-          if (!delivered) continue;
-          const marked = await query(
-            `UPDATE leads SET dropoff_nudge_sent = TRUE
-             WHERE id = $1 AND dropoff_nudge_sent = FALSE`,
-            [lead.id]
-          );
-          if ((marked.rowCount ?? 0) > 0) nudges += 1;
-        }
-
-        const appointmentRows = await query<{
-          id: number;
-          name: string;
-          phone: string;
-          appointment_start_at: Date | string;
-          appointment_join_url: string | null;
-          reminder_24h_sent: boolean;
-          reminder_1h_sent: boolean;
-        }>(
-          `SELECT id, name, phone, appointment_start_at, appointment_join_url,
-                  reminder_24h_sent, reminder_1h_sent
-           FROM leads
-           WHERE booking_status = 'booked'
-             AND appointment_start_at > NOW()
-             AND (reminder_24h_sent = FALSE OR reminder_1h_sent = FALSE)
-           ORDER BY appointment_start_at ASC
-           LIMIT 200`
-        );
-
         const funnelConfig = await getPublicFunnelConfig();
-        const oneHourMs = 60 * 60 * 1000;
-        const twentyFourHoursMs = 24 * oneHourMs;
-        const deliverReminder = async (input: {
-          name: string;
-          phone: string;
-          start: Date | string;
-          joinUrl: string;
-          flagSql: string;
-          id: number;
-        }) => {
-          const delivered = await sendAiSensyTemplate({
-            campaignName: process.env.AISENSY_REMINDER_CAMPAIGN || '',
-            destinationPhone: input.phone,
-            userName: input.name,
-            templateParams: [input.name, formatReminderTime(input.start), input.joinUrl],
-          });
-          if (!delivered) return false;
-          const marked = await query(input.flagSql, [input.id]);
-          if ((marked.rowCount ?? 0) > 0) reminders += 1;
-          return (marked.rowCount ?? 0) > 0;
-        };
+        const cronSummary = await runWhatsAppCronCycle({
+          getCalIdUrl: () => funnelConfig.CAL_ID_URL,
+          getWebinarUrl: () => funnelConfig.WEBINAR_GG_URL,
+          formatReminderTime,
+        });
 
-        for (const booking of appointmentRows.rows) {
-          const remainingMs = new Date(booking.appointment_start_at).getTime() - Date.now();
-          if (remainingMs <= 0) continue;
-          if (remainingMs <= oneHourMs && !booking.reminder_1h_sent) {
-            await deliverReminder({
-              name: booking.name,
-              phone: booking.phone,
-              start: booking.appointment_start_at,
-              joinUrl: booking.appointment_join_url || funnelConfig.CAL_ID_URL,
-              flagSql:
-                'UPDATE leads SET reminder_1h_sent = TRUE WHERE id = $1 AND reminder_1h_sent = FALSE',
-              id: booking.id,
-            });
-          } else if (remainingMs <= twentyFourHoursMs && !booking.reminder_24h_sent) {
-            await deliverReminder({
-              name: booking.name,
-              phone: booking.phone,
-              start: booking.appointment_start_at,
-              joinUrl: booking.appointment_join_url || funnelConfig.CAL_ID_URL,
-              flagSql:
-                'UPDATE leads SET reminder_24h_sent = TRUE WHERE id = $1 AND reminder_24h_sent = FALSE',
-              id: booking.id,
-            });
-          }
-        }
+        const webhookRecovery = await recoverPendingWaNotifierWebhooks().catch((err) => {
+          console.warn('[Cron] WANotifier webhook recovery failed:', (err as Error).message);
+          return { attempted: 0, recovered: 0 };
+        });
 
-        const webinarRows = await query<{
-          id: number;
-          webinar_start_utc: Date | string;
-          webinar_url: string;
-          phone: string;
-          full_name: string;
-          reminder_24h_sent: boolean;
-          reminder_1h_sent: boolean;
-        }>(
-          `SELECT id, webinar_start_utc, webinar_url, phone, full_name,
-                  reminder_24h_sent, reminder_1h_sent
-           FROM webinar_registrations
-           WHERE webinar_start_utc > NOW()
-             AND (COALESCE(reminder_24h_sent, FALSE) = FALSE
-               OR COALESCE(reminder_1h_sent, FALSE) = FALSE)
-           ORDER BY webinar_start_utc ASC
-           LIMIT 200`
-        );
-
-        for (const booking of webinarRows.rows) {
-          const remainingMs = new Date(booking.webinar_start_utc).getTime() - Date.now();
-          if (remainingMs <= 0) continue;
-          const shared = {
-            name: booking.full_name,
-            phone: booking.phone,
-            start: booking.webinar_start_utc,
-            joinUrl: booking.webinar_url || funnelConfig.WEBINAR_GG_URL,
-            id: booking.id,
-          };
-          if (remainingMs <= oneHourMs && !booking.reminder_1h_sent) {
-            await deliverReminder({
-              ...shared,
-              flagSql:
-                'UPDATE webinar_registrations SET reminder_1h_sent = TRUE WHERE id = $1 AND COALESCE(reminder_1h_sent, FALSE) = FALSE',
-            });
-          } else if (remainingMs <= twentyFourHoursMs && !booking.reminder_24h_sent) {
-            await deliverReminder({
-              ...shared,
-              flagSql:
-                'UPDATE webinar_registrations SET reminder_24h_sent = TRUE WHERE id = $1 AND COALESCE(reminder_24h_sent, FALSE) = FALSE',
-            });
-          }
-        }
-
-        res.status(200).json({ ok: true, nudges, reminders });
+        res.status(200).json({
+          ok: true,
+          nudges: cronSummary.nudges,
+          reminders: cronSummary.reminders,
+          cronSummary,
+          webhookRecovery,
+        });
       } finally {
         if (lockAcquired) {
           await lockClient.query('SELECT pg_advisory_unlock(724190317::bigint)');
@@ -880,7 +784,8 @@ async function startServer() {
       const idRes = await query<MatchedLeadBookingRow>(
         `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
                 assigned_downline_id, assignment_source, downline_counted,
-                utm_source, utm_campaign, utm_content, ref_id
+                utm_source, utm_campaign, utm_content, ref_id,
+                whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
          FROM leads
          WHERE id = $1
          LIMIT 1`,
@@ -895,7 +800,8 @@ async function startServer() {
       const phoneRes = await query<MatchedLeadBookingRow>(
         `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
                 assigned_downline_id, assignment_source, downline_counted,
-                utm_source, utm_campaign, utm_content, ref_id
+                utm_source, utm_campaign, utm_content, ref_id,
+                whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
          FROM leads
          WHERE regexp_replace(phone, '[^0-9]', '', 'g') LIKE $1
          ORDER BY id DESC LIMIT 1`,
@@ -908,7 +814,8 @@ async function startServer() {
       const sessRes = await query<MatchedLeadBookingRow>(
         `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
                 assigned_downline_id, assignment_source, downline_counted,
-                utm_source, utm_campaign, utm_content, ref_id
+                utm_source, utm_campaign, utm_content, ref_id,
+                whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
          FROM leads
          WHERE session_id = $1
          ORDER BY id DESC LIMIT 1`,
@@ -1156,16 +1063,27 @@ async function startServer() {
       }
     });
 
-    if (matchedLead) {
-      void sendAiSensyTemplate({
-        campaignName: process.env.AISENSY_BOOKING_CAMPAIGN || '',
+    if (
+      matchedLead &&
+      matchedLead.whatsapp_opt_in === true &&
+      !matchedLead.whatsapp_opt_out &&
+      !matchedLead.whatsapp_suppressed
+    ) {
+      void enqueueAndDispatchWhatsAppJob({
+        jobKey: `booking_confirmed:lead:${matchedLead.id}:webinar:${storedWebinarId || 'slot'}`,
+        workflow: 'booking_confirmed',
         destinationPhone: matchedLead.phone,
-        userName: matchedLead.name,
-        templateParams: [
-          matchedLead.name,
-          matchedDateTime ? formatReminderTime(matchedDateTime) : slotLabel || 'Confirmed',
-          joinUrl || config.WEBINAR_GG_URL,
-        ],
+        recipientName: matchedLead.name,
+        leadId: matchedLead.id,
+        variables: {
+          recipientName: matchedLead.name,
+          sessionTimeLabel: matchedDateTime
+            ? formatReminderTime(matchedDateTime)
+            : slotLabel || 'Confirmed',
+          actionUrl: joinUrl || config.WEBINAR_GG_URL,
+        },
+      }).catch((err) => {
+        console.warn('[WebinarRegister] Durable booking confirmation job failed:', (err as Error).message);
       });
     }
 
@@ -1535,6 +1453,73 @@ async function startServer() {
       }
       await query('DELETE FROM ad_spend_logs WHERE id = $1', [id]);
       res.json({ ok: true });
+    })
+  );
+
+  // Admin WhatsApp Outbox Jobs & Timeout Reconciliation
+  app.get(
+    '/api/admin/whatsapp-jobs',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const statusFilter =
+        typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+      const jobsRes = statusFilter
+        ? await query(
+            `SELECT id, job_key, workflow, lead_id, webinar_registration_id,
+                    '***' || right(phone_key, 4) AS masked_phone,
+                    provider, provider_message_id, status, attempts, max_attempts,
+                    last_http_status, last_error_code, last_error_message,
+                    next_attempt_at, accepted_at, reconciled_at, created_at, updated_at
+             FROM whatsapp_outbound_jobs
+             WHERE status = $1
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 150`,
+            [statusFilter]
+          )
+        : await query(
+            `SELECT id, job_key, workflow, lead_id, webinar_registration_id,
+                    '***' || right(phone_key, 4) AS masked_phone,
+                    provider, provider_message_id, status, attempts, max_attempts,
+                    last_http_status, last_error_code, last_error_message,
+                    next_attempt_at, accepted_at, reconciled_at, created_at, updated_at
+             FROM whatsapp_outbound_jobs
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 150`
+          );
+
+      const countsRes = await query<{ status: string; provider: string | null; count: string }>(
+        `SELECT status, provider, COUNT(*)::text AS count
+         FROM whatsapp_outbound_jobs
+         GROUP BY status, provider`
+      );
+
+      res.json({ jobs: jobsRes.rows, summary: countsRes.rows });
+    })
+  );
+
+  app.post(
+    '/api/admin/whatsapp-jobs/:id/reconcile',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const jobId = parseInt(req.params.id, 10);
+      if (!Number.isInteger(jobId) || jobId <= 0) {
+        res.status(400).json({ error: 'Invalid WhatsApp job ID.' });
+        return;
+      }
+      const body = (req.body || {}) as { action?: string; providerMessageId?: string };
+      if (body.action !== 'confirm_sent' && body.action !== 'requeue_retry') {
+        res.status(400).json({ error: 'action must be "confirm_sent" or "requeue_retry".' });
+        return;
+      }
+
+      const result = await reconcileOutboundWhatsAppJob(jobId, body.action, {
+        providerMessageId: body.providerMessageId,
+      });
+      if (!result.found) {
+        res.status(404).json({ error: 'WhatsApp outbox job not found.' });
+        return;
+      }
+      res.json({ ok: true, id: jobId, status: result.status, flagSynced: result.flagSynced });
     })
   );
 

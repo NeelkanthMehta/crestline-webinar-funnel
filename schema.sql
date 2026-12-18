@@ -57,6 +57,14 @@ CREATE TABLE IF NOT EXISTS leads (
   dropoff_nudge_sent BOOLEAN NOT NULL DEFAULT FALSE,
   reminder_24h_sent BOOLEAN NOT NULL DEFAULT FALSE,
   reminder_1h_sent BOOLEAN NOT NULL DEFAULT FALSE,
+  whatsapp_opt_in BOOLEAN DEFAULT NULL,
+  whatsapp_opt_in_at TEXT DEFAULT NULL,
+  whatsapp_consent_source TEXT DEFAULT NULL,
+  whatsapp_consent_version TEXT DEFAULT NULL,
+  whatsapp_consent_text TEXT DEFAULT NULL,
+  whatsapp_opt_out BOOLEAN NOT NULL DEFAULT FALSE,
+  whatsapp_opt_out_at TEXT DEFAULT NULL,
+  whatsapp_suppressed BOOLEAN NOT NULL DEFAULT FALSE,
   attended_at TEXT,
   closed_at TEXT,
   created_at TEXT NOT NULL
@@ -124,6 +132,105 @@ CREATE TABLE IF NOT EXISTS whatsapp_referrals (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS whatsapp_opt_outs (
+  phone_key TEXT PRIMARY KEY,
+  raw_phone TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'keyword_stop',
+  reason TEXT NOT NULL DEFAULT '',
+  opted_out_at TEXT NOT NULL,
+  resubscribed_at TEXT DEFAULT NULL,
+  is_opted_out BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE IF NOT EXISTS whatsapp_consents (
+  phone_key TEXT PRIMARY KEY,
+  raw_phone TEXT NOT NULL DEFAULT '',
+  opt_in_status BOOLEAN DEFAULT NULL,
+  consent_at TIMESTAMPTZ DEFAULT NULL,
+  consent_source TEXT DEFAULT NULL,
+  consent_version TEXT DEFAULT NULL,
+  consent_text TEXT DEFAULT NULL,
+  opt_out_at TIMESTAMPTZ DEFAULT NULL,
+  suppressed BOOLEAN NOT NULL DEFAULT FALSE,
+  suppression_reason TEXT DEFAULT NULL,
+  suppressed_at TIMESTAMPTZ DEFAULT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS whatsapp_webhook_dedup (
+  dedup_key TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT 'aisensy',
+  ref_id TEXT NOT NULL DEFAULT 'DIRECT',
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS whatsapp_outbound_jobs (
+  id SERIAL PRIMARY KEY,
+  job_key TEXT NOT NULL UNIQUE,
+  workflow TEXT NOT NULL,
+  lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+  webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
+  phone_key TEXT NOT NULL,
+  destination_phone TEXT NOT NULL,
+  recipient_name TEXT NOT NULL DEFAULT '',
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'pending',
+  provider TEXT DEFAULT NULL,
+  provider_message_id TEXT DEFAULT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  locked_at TIMESTAMPTZ DEFAULT NULL,
+  last_http_status INTEGER DEFAULT NULL,
+  last_error_code TEXT DEFAULT NULL,
+  last_error_message TEXT DEFAULT NULL,
+  accepted_at TIMESTAMPTZ DEFAULT NULL,
+  reconciled_at TIMESTAMPTZ DEFAULT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS whatsapp_message_logs (
+  id SERIAL PRIMARY KEY,
+  job_id INTEGER REFERENCES whatsapp_outbound_jobs(id) ON DELETE SET NULL,
+  job_key TEXT DEFAULT NULL,
+  workflow TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  phone_key TEXT NOT NULL,
+  lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+  webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
+  status TEXT NOT NULL,
+  accepted BOOLEAN NOT NULL DEFAULT FALSE,
+  delivery_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+  retryable BOOLEAN NOT NULL DEFAULT FALSE,
+  http_status INTEGER,
+  provider_message_id TEXT,
+  error_code TEXT,
+  error_message TEXT,
+  attempts INTEGER NOT NULL DEFAULT 1,
+  reconciled_at TIMESTAMPTZ DEFAULT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS webhook_events (
+  id SERIAL PRIMARY KEY,
+  provider TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  event_type TEXT NOT NULL DEFAULT 'unknown',
+  phone_key TEXT DEFAULT NULL,
+  ref_id TEXT DEFAULT NULL,
+  recovery_payload JSONB DEFAULT NULL,
+  status TEXT NOT NULL DEFAULT 'received',
+  error_details TEXT DEFAULT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  processed_at TIMESTAMPTZ DEFAULT NULL,
+  UNIQUE(provider, delivery_id)
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_downlines_sponsor_code ON downlines(sponsor_code);
 CREATE INDEX IF NOT EXISTS idx_downlines_member_id ON downlines(member_id);
@@ -142,3 +249,14 @@ CREATE INDEX IF NOT EXISTS idx_webinar_registrations_lead_id ON webinar_registra
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_webinar_id ON webinar_registrations(webinar_id);
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_referrals_updated ON whatsapp_referrals(updated_at);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_opt_outs_active ON whatsapp_opt_outs(is_opted_out);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_consents_status ON whatsapp_consents(opt_in_status, suppressed);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_webhook_dedup_expires ON whatsapp_webhook_dedup(expires_at);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_phone ON whatsapp_message_logs(phone_key);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_lead ON whatsapp_message_logs(lead_id);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_status ON whatsapp_message_logs(status);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_job_id ON whatsapp_message_logs(job_id);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_status_due ON whatsapp_outbound_jobs(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead ON whatsapp_outbound_jobs(lead_id);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_webinar ON whatsapp_outbound_jobs(webinar_registration_id);
+CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received ON webhook_events(status, received_at);

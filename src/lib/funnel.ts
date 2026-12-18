@@ -1,3 +1,8 @@
+export const WHATSAPP_CONSENT_VERSION = 'v2-2026-12';
+export const WHATSAPP_CONSENT_SOURCE = 'web_lead_form';
+export const WHATSAPP_CONSENT_TEXT =
+  'Yes, send me WhatsApp messages with webinar-related information, my booking confirmation, session reminders, and relevant webinar follow-ups. I understand I can reply STOP anytime to opt out.';
+
 export interface PublicFunnelConfig {
   VIDEO_URL: string;
   CAL_ID_URL: string;

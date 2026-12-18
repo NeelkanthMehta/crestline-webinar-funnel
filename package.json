@@ -15,7 +15,12 @@
     "lint": "tsc --noEmit",
     "test": "node --test server/__tests__/*.test.ts",
     "db:init": "tsx scripts/init-pg-schema.ts",
-    "db:migrate": "tsx scripts/migrate-sqlite-to-pg.ts"
+    "db:migrate": "tsx scripts/migrate-sqlite-to-pg.ts",
+    "db:migrate:webhooks": "tsx scripts/migrate-webhook-events.ts",
+    "db:migrate:consent": "tsx scripts/migrate-consent-compliance.ts",
+    "db:migrate:jobs": "tsx scripts/migrate-whatsapp-jobs.ts",
+    "db:reconcile:consent": "tsx scripts/reconcile-aisensy-consents.ts",
+    "config:validate:wanotifier": "tsx scripts/validate-wanotifier-config.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

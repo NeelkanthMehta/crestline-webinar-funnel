@@ -293,6 +293,7 @@ describe('AiSensy webhook HTTP integration & outbound campaign client', () => {
         destination: '919876543210',
         userName: 'Prospect',
         templateParams: [
+          'Prospect',
           'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301',
         ],
       });
@@ -319,6 +320,7 @@ describe('AiSensy webhook HTTP integration & outbound campaign client', () => {
       assert.equal(rows.get('9876543210')?.ref_id, '910000847301');
       assert.equal(fetchCalls.length, 2);
       assert.deepEqual(fetchCalls[1].body.templateParams, [
+        'Prospect',
         'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301',
       ]);
 
@@ -337,6 +339,7 @@ describe('AiSensy webhook HTTP integration & outbound campaign client', () => {
       assert.equal(rows.has('9988776655'), false);
       assert.equal(fetchCalls.length, 3);
       assert.deepEqual(fetchCalls[2].body.templateParams, [
+        'Prospect',
         'https://crestline-webinar-funnel.onrender.com/?phone=9988776655&ref=DIRECT',
       ]);
 
@@ -579,6 +582,7 @@ describe('Realistic AiSensy & WhatsApp Cloud API webhook fixtures', () => {
         {
           destinationPhone: '9876543210',
           templateParams: [
+            'Prospect',
             'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301',
           ],
         },
@@ -609,7 +613,7 @@ describe('Realistic AiSensy & WhatsApp Cloud API webhook fixtures', () => {
         upsertWhatsAppReferral(rawPhone, rawRefId, runner),
       findWhatsAppReferralByPhone: (rawPhone) => findWhatsAppReferralByPhone(rawPhone, runner),
       sendAiSensyTemplate: async (req) => {
-        sentUrls.push(req.templateParams[0]);
+        sentUrls.push(req.templateParams[1]);
         return true;
       },
       getAppUrl: () => 'https://crestline-webinar-funnel.onrender.com',

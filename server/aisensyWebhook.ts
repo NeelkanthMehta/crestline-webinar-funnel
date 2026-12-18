@@ -1,9 +1,13 @@
 import type { Request, Response } from 'express';
-import { sendAiSensyTemplate } from './aisensy.ts';
+import type { sendAiSensyTemplate } from './aisensy.ts';
+import { sendWhatsAppNotification } from './whatsapp.ts';
 import {
+  claimWebhookDedupKey,
+  clearWhatsAppOptOut,
   findWhatsAppReferralByPhone,
   normalizePhoneKey,
   normalizeRefId,
+  recordWhatsAppOptOut,
   upsertWhatsAppReferral,
 } from './db.ts';
 
@@ -45,6 +49,10 @@ const PHONE_KEYS = [
   'from',
   'wa_id',
   'waId',
+  'whatsapp_number',
+  'whatsappNumber',
+  'wa_number',
+  'waNumber',
   'phone_number',
   'phoneNumber',
   'whatsapp_phone',
@@ -110,8 +118,14 @@ const IGNORED_FALLBACK_TEXT_KEYS = new Set([
   'phonenumber',
   'display_phone_number',
   'phone_number_id',
+  'account_id',
+  'contact_id',
   'wa_id',
   'waid',
+  'whatsapp_number',
+  'whatsappnumber',
+  'wa_number',
+  'wanumber',
   'mobile',
   'mobile_number',
   'mobilenumber',
@@ -167,7 +181,7 @@ export function collectWebhookRecords(root: unknown): Array<Record<string, unkno
   return records;
 }
 
-function collectInboundRecords(root: unknown): Array<Record<string, unknown>> {
+export function collectInboundRecords(root: unknown): Array<Record<string, unknown>> {
   const records: Array<Record<string, unknown>> = [];
   const queue: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }];
   const visited = new WeakSet<object>();
@@ -287,6 +301,10 @@ function extractPhoneCandidate(
     'from',
     'wa_id',
     'waId',
+    'whatsapp_number',
+    'whatsappNumber',
+    'wa_number',
+    'waNumber',
     'phone_number',
     'phoneNumber',
     'whatsapp_phone',
@@ -564,9 +582,35 @@ export function buildTrackedFunnelUrl(
   return funnelUrl.toString();
 }
 
+const OPT_OUT_KEYWORDS = new Set(['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT']);
+const OPT_IN_KEYWORDS = new Set(['START', 'RESTART', 'UNSTOP', 'SUBSCRIBE']);
+
+export function detectInboundOptAction(messageTexts: string[]): 'opt_out' | 'opt_in' | null {
+  for (const rawText of messageTexts) {
+    const normalized = rawText
+      .trim()
+      .toUpperCase()
+      .replace(/[!.,?]+$/g, '')
+      .trim();
+    if (!normalized) continue;
+    if (OPT_OUT_KEYWORDS.has(normalized)) return 'opt_out';
+    if (OPT_IN_KEYWORDS.has(normalized)) return 'opt_in';
+  }
+  return null;
+}
+
 export interface AiSensyWebhookDeps {
   upsertWhatsAppReferral?: (rawPhone: string, rawRefId: string) => Promise<boolean | void>;
   findWhatsAppReferralByPhone?: (rawPhone: string) => Promise<string | null>;
+  recordOptOut?: (rawPhone: string, source?: string, reason?: string) => Promise<boolean | void>;
+  clearOptOut?: (rawPhone: string) => Promise<boolean | void>;
+  claimDedupKey?: (
+    dedupKey: string,
+    provider: string,
+    refId: string,
+    ttlMs: number
+  ) => Promise<{ claimed: boolean; existingRef: string | null }>;
+  sendWhatsAppNotification?: typeof sendWhatsAppNotification;
   sendAiSensyTemplate?: typeof sendAiSensyTemplate;
   getAppUrl?: () => string | undefined;
   getCampaignName?: () => string;
@@ -581,11 +625,47 @@ interface DedupEntry {
 export function createAiSensyWebhookHandler(deps: AiSensyWebhookDeps = {}) {
   const upsertReferral = deps.upsertWhatsAppReferral ?? upsertWhatsAppReferral;
   const findReferral = deps.findWhatsAppReferralByPhone ?? findWhatsAppReferralByPhone;
-  const sendTemplate = deps.sendAiSensyTemplate ?? sendAiSensyTemplate;
+  const recordOptOut =
+    deps.recordOptOut ??
+    (async (rawPhone: string, source?: string, reason?: string) => {
+      if (!(process.env.DATABASE_URL || '').trim()) return false;
+      return recordWhatsAppOptOut(rawPhone, source, reason);
+    });
+  const clearOptOut =
+    deps.clearOptOut ??
+    (async (rawPhone: string) => {
+      if (!(process.env.DATABASE_URL || '').trim()) return false;
+      return clearWhatsAppOptOut(rawPhone);
+    });
+  const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
+  const legacySendTemplate = deps.sendAiSensyTemplate;
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
-  const getCampaignName = deps.getCampaignName ?? (() => process.env.AISENSY_FUNNEL_CAMPAIGN || '');
+  const getCampaignName = deps.getCampaignName;
   const dedupTtlMs = deps.dedupTtlMs ?? 60_000;
   const recentDeliveries = new Map<string, DedupEntry>();
+
+  const claimDedup =
+    deps.claimDedupKey ??
+    (async (dedupKey: string, provider: string, refId: string, ttlMs: number) => {
+      if ((process.env.DATABASE_URL || '').trim()) {
+        try {
+          return await claimWebhookDedupKey(dedupKey, provider, refId, ttlMs);
+        } catch (err) {
+          console.warn('[Webhook Dedup] Falling back to memory dedup:', (err as Error).message);
+        }
+      }
+      const existing = pruneAndReadDuplicate(dedupKey);
+      if (existing) {
+        return { claimed: false, existingRef: existing.ref };
+      }
+      if (ttlMs > 0) {
+        recentDeliveries.set(dedupKey, {
+          expiresAt: Date.now() + ttlMs,
+          ref: refId,
+        });
+      }
+      return { claimed: true, existingRef: null };
+    });
 
   function pruneAndReadDuplicate(key: string): DedupEntry | null {
     const now = Date.now();
@@ -650,50 +730,79 @@ export function createAiSensyWebhookHandler(deps: AiSensyWebhookDeps = {}) {
     }
 
     const { phoneKey, rawPhone } = phoneCandidate;
+    const inboundTexts = extractAiSensyMessageTexts(inboundRecords);
+    const optAction = detectInboundOptAction(inboundTexts);
     const messageId = extractAiSensyMessageId(inboundRecords);
     const dedupKey = messageId
       ? `msg:${messageId}`
       : `content:${phoneKey}:${parsedRefId}:${messageText.trim().toLowerCase().slice(0, 200)}`;
+    const ttl = messageId ? Math.max(dedupTtlMs, 10 * 60_000) : dedupTtlMs;
 
-    const duplicate = pruneAndReadDuplicate(dedupKey);
-    if (duplicate) {
-      console.info(
-        `[AiSensy Webhook] Deduplicated inbound phone=***${phoneKey.slice(-4)} ref=${duplicate.ref}`
-      );
-      res.status(200).json({ ok: true, duplicate: true, ref: duplicate.ref });
+    if (optAction === 'opt_out') {
+      const claim = await claimDedup(dedupKey, 'aisensy', 'OPT_OUT', ttl);
+      if (!claim.claimed) {
+        res.status(200).json({ ok: true, duplicate: true, optedOut: true });
+        return;
+      }
+      await recordOptOut(rawPhone, 'inbound_keyword', messageText.slice(0, 200));
+      console.info(`[WhatsApp Webhook] Recorded opt-out for phone=***${phoneKey.slice(-4)}`);
+      res.status(200).json({ ok: true, optedOut: true, templateSent: false });
       return;
     }
 
     let effectiveRefId = parsedRefId;
-    if (effectiveRefId !== 'DIRECT') {
-      await upsertReferral(rawPhone, effectiveRefId);
-    } else {
+    if (effectiveRefId === 'DIRECT') {
       const existingRef = await findReferral(phoneKey);
       if (existingRef) {
         effectiveRefId = existingRef;
       }
     }
 
+    const claim = await claimDedup(dedupKey, 'aisensy', effectiveRefId, ttl);
+    if (!claim.claimed) {
+      const dupRef = claim.existingRef ?? effectiveRefId;
+      console.info(
+        `[AiSensy Webhook] Deduplicated inbound phone=***${phoneKey.slice(-4)} ref=${dupRef}`
+      );
+      res.status(200).json({ ok: true, duplicate: true, ref: dupRef });
+      return;
+    }
+
+    if (optAction === 'opt_in') {
+      await clearOptOut(rawPhone);
+    }
+
+    if (parsedRefId !== 'DIRECT') {
+      await upsertReferral(rawPhone, parsedRefId);
+    }
+
     const trackedUrl = buildTrackedFunnelUrl(phoneKey, effectiveRefId, getAppUrl());
-    const campaignName = getCampaignName().trim();
+    const campaignOverride = getCampaignName ? getCampaignName().trim() : undefined;
 
     console.info(
-      `[AiSensy Webhook] Inbound phone=***${phoneKey.slice(-4)} parsedRef=${parsedRefId} effectiveRef=${effectiveRefId} campaign=${campaignName || 'UNSET'}`
+      `[AiSensy Webhook] Inbound phone=***${phoneKey.slice(-4)} parsedRef=${parsedRefId} effectiveRef=${effectiveRefId} campaign=${campaignOverride || process.env.AISENSY_FUNNEL_CAMPAIGN || 'DEFAULT'}`
     );
 
-    const templateSent = await sendTemplate({
-      campaignName,
-      destinationPhone: phoneKey,
-      userName: 'Prospect',
-      templateParams: ['Prospect', trackedUrl],
-    });
-
-    const ttl = messageId ? Math.max(dedupTtlMs, 10 * 60_000) : dedupTtlMs;
-    if (ttl > 0) {
-      recentDeliveries.set(dedupKey, {
-        expiresAt: Date.now() + ttl,
-        ref: effectiveRefId,
+    let templateSent = false;
+    if (legacySendTemplate) {
+      templateSent = await legacySendTemplate({
+        campaignName: campaignOverride ?? (process.env.AISENSY_FUNNEL_CAMPAIGN || '').trim(),
+        destinationPhone: phoneKey,
+        userName: 'Prospect',
+        templateParams: ['Prospect', trackedUrl],
       });
+    } else {
+      const sendResult = await notifyWhatsApp({
+        workflow: 'funnel_link_reply',
+        destinationPhone: phoneKey,
+        recipientName: 'Prospect',
+        variables: {
+          recipientName: 'Prospect',
+          trackedUrl,
+        },
+        campaignNameOverride: campaignOverride,
+      });
+      templateSent = sendResult.accepted;
     }
 
     res.status(200).json({

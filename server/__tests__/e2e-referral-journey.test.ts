@@ -252,6 +252,15 @@ function createInMemoryDb(initialDownlines: DownlineRecord[]): InMemoryDb {
         return { rows: [], rowCount: 1 };
       }
 
+      if (
+        /FROM whatsapp_consents/i.test(text) ||
+        /FROM whatsapp_opt_outs/i.test(text) ||
+        /SELECT whatsapp_opt_out_at[\s\S]*FROM leads/i.test(text) ||
+        /INSERT INTO whatsapp_consents/i.test(text)
+      ) {
+        return { rows: [], rowCount: 0 };
+      }
+
       throw new Error(`Unexpected SQL in in-memory DB: ${text}`);
     },
   };
@@ -433,7 +442,7 @@ describe('End-to-end AiSensy referral journey & sponsor-lock survival', () => {
       assert.equal(outboundAiSensyCalls[0].url, 'https://backend.aisensy.com/campaign/t1/api/v2');
       assert.equal(outboundAiSensyCalls[0].campaignName, 'funnel_link_reply');
       assert.equal(outboundAiSensyCalls[0].destination, '919876543210');
-      const trackedLandingUrl = outboundAiSensyCalls[0].templateParams[0];
+      const trackedLandingUrl = outboundAiSensyCalls[0].templateParams[1];
       assert.equal(
         trackedLandingUrl,
         'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301'
@@ -479,7 +488,7 @@ describe('End-to-end AiSensy referral journey & sponsor-lock survival', () => {
       assert.equal(((await missingRefFollowUp.json()) as { ref: string }).ref, '910000847301');
       assert.equal(db.whatsappReferrals.get('9876543210')?.ref_id, '910000847301');
       assert.equal(outboundAiSensyCalls.length, 2);
-      assert.equal(outboundAiSensyCalls[1].templateParams[0], trackedLandingUrl);
+      assert.equal(outboundAiSensyCalls[1].templateParams[1], trackedLandingUrl);
 
       // Step 9: Prospect opens tracked landing page URL; frontend readUrlContext parses phone & ref
       const urlCtx = readUrlContext(new URL(trackedLandingUrl).search);
