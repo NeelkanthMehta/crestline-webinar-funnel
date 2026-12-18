@@ -87,6 +87,7 @@ const NON_SENDER_BRANCHES = new Set([
   'owner',
   'company',
   'downline',
+  'previous_contact',
 ]);
 
 const IGNORED_FALLBACK_TEXT_KEYS = new Set([
@@ -141,6 +142,14 @@ const IGNORED_FALLBACK_TEXT_KEYS = new Set([
   'timestamp',
   'created_at',
   'updated_at',
+  'created_datetime',
+  'modified_time',
+  'message_type',
+  'messagetype',
+  'subscription',
+  'first_name',
+  'last_name',
+  'contact_id',
 ]);
 
 export function safeHttpUrl(raw: string | undefined, fallback: string): string {

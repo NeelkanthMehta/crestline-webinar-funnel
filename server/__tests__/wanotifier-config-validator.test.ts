@@ -43,4 +43,35 @@ describe('validateWaNotifierConfig', () => {
     assert.ok(res.errors.every((e) => !e.includes('shared-secret-token') && !e.includes('short')));
     assert.ok(res.warnings.some((w) => w.includes('WHATSAPP_PROVIDER is currently "aisensy"')));
   });
+
+  it('rejects template parameter count mismatch on video_dropoff_nudge and clears warning when explicitly confirmed as 1', () => {
+    const mismatchRes = validateWaNotifierConfig({
+      WHATSAPP_PROVIDER: 'wanotifier',
+      WANOTIFIER_PAYLOAD_MODE: 'custom',
+      WANOTIFIER_WEBHOOK_SECRET: 'whsec_prod_secret_1234567890',
+      WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n1',
+      WANOTIFIER_ALERT_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n2',
+      WANOTIFIER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n3',
+      WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n4',
+      WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n5',
+      WANOTIFIER_NUDGE_PARAM_COUNT: '2',
+    });
+    assert.equal(mismatchRes.valid, false);
+    assert.ok(mismatchRes.errors.some((e) => e.includes('TEMPLATE_PARAM_COUNT_MISMATCH')));
+
+    const confirmedRes = validateWaNotifierConfig({
+      WHATSAPP_PROVIDER: 'wanotifier',
+      WANOTIFIER_PAYLOAD_MODE: 'custom',
+      WANOTIFIER_WEBHOOK_SECRET: 'whsec_prod_secret_1234567890',
+      WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n1',
+      WANOTIFIER_ALERT_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n2',
+      WANOTIFIER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n3',
+      WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n4',
+      WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n5',
+      WANOTIFIER_NUDGE_PARAM_COUNT: '1',
+    });
+    assert.equal(confirmedRes.valid, true);
+    assert.equal(confirmedRes.errors.length, 0);
+    assert.equal(confirmedRes.warnings.length, 0);
+  });
 });

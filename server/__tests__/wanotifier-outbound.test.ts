@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { WhatsAppMessageLogEntry } from '../db.ts';
 import { createWhatsAppService } from '../whatsapp.ts';
+import { deriveWhatsAppDeliveryStages } from '../whatsappJobs.ts';
 import type { WhatsAppWorkflowId } from '../whatsappTemplates.ts';
 
 const MOCK_WANOTIFIER_ENV: Record<string, string> = {
@@ -437,5 +438,105 @@ describe('WANotifier Advanced outbound notifications (all 5 workflows)', () => {
     assert.equal(loggedTimeouts.length, 1);
     assert.equal(loggedTimeouts[0].status, 'uncertain_timeout');
     assert.equal(loggedTimeouts[0].leadId, 77);
+  });
+
+  it('fails safely before network calls when configured template parameter count mismatches supplied values', async () => {
+    let httpCalls = 0;
+    const mockFetch = (async () => {
+      httpCalls += 1;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    // 1. video_dropoff_nudge configured with 2 variables in WANotifier while code supplies 1
+    const mismatchCountSvc = createWhatsAppService({
+      getEnv: () => ({
+        ...MOCK_WANOTIFIER_ENV,
+        WANOTIFIER_NUDGE_PARAM_COUNT: '2',
+      }),
+      fetchImpl: mockFetch,
+    });
+    const resCountMismatch = await mismatchCountSvc.sendNotification({
+      workflow: 'video_dropoff_nudge',
+      destinationPhone: '9876543210',
+      variables: { leadName: 'Rahul' },
+    });
+    assert.equal(resCountMismatch.accepted, false);
+    assert.equal(resCountMismatch.state, 'rejected_permanent');
+    assert.equal(resCountMismatch.errorCategory, 'template_error');
+    assert.equal(resCountMismatch.errorCode, 'TEMPLATE_PARAM_COUNT_MISMATCH');
+    assert.equal(resCountMismatch.retryable, false);
+
+    // 2. Default mode with mismatched WANOTIFIER_NUDGE_VAR_KEYS count
+    const mismatchKeysSvc = createWhatsAppService({
+      getEnv: () => ({
+        ...MOCK_WANOTIFIER_ENV,
+        WANOTIFIER_PAYLOAD_MODE: 'default',
+        WANOTIFIER_NUDGE_VAR_KEYS: 'body_1,body_2',
+      }),
+      fetchImpl: mockFetch,
+    });
+    const resKeysMismatch = await mismatchKeysSvc.sendNotification({
+      workflow: 'video_dropoff_nudge',
+      destinationPhone: '9876543210',
+      variables: { leadName: 'Rahul' },
+    });
+    assert.equal(resKeysMismatch.accepted, false);
+    assert.equal(resKeysMismatch.state, 'rejected_permanent');
+    assert.equal(resKeysMismatch.errorCategory, 'template_error');
+    assert.equal(resKeysMismatch.errorCode, 'TEMPLATE_PARAM_COUNT_MISMATCH');
+
+    assert.equal(httpCalls, 0);
+  });
+
+  it('keeps delivery status stages honest and never infers sent/delivered/read from HTTP 2xx acceptance', () => {
+    const acceptedStages = deriveWhatsAppDeliveryStages({
+      status: 'accepted',
+      provider: 'wanotifier',
+      attempts: 1,
+      accepted: true,
+      accepted_at: '2026-12-18T10:00:00.000Z',
+      reconciled_at: null,
+    });
+    assert.equal(acceptedStages.requestAttempted, true);
+    assert.equal(acceptedStages.providerAccepted, true);
+    assert.equal(acceptedStages.messageSent, null);
+    assert.equal(acceptedStages.messageDelivered, null);
+    assert.equal(acceptedStages.messageRead, null);
+    assert.equal(acceptedStages.messageFailed, false);
+    assert.equal(acceptedStages.reconciliationSource, 'wanotifier_dashboard_logs');
+
+    const manuallyConfirmedStages = deriveWhatsAppDeliveryStages({
+      status: 'accepted',
+      provider: 'wanotifier',
+      attempts: 1,
+      accepted: true,
+      accepted_at: '2026-12-18T10:00:00.000Z',
+      reconciled_at: '2026-12-18T10:05:00.000Z',
+    });
+    assert.equal(manuallyConfirmedStages.messageSent, 'confirmed_manual');
+    assert.equal(manuallyConfirmedStages.messageDelivered, null);
+    assert.equal(manuallyConfirmedStages.messageRead, null);
+
+    const timeoutStages = deriveWhatsAppDeliveryStages({
+      status: 'uncertain_timeout',
+      provider: 'wanotifier',
+      attempts: 1,
+      accepted: false,
+      reconciled_at: null,
+    });
+    assert.equal(timeoutStages.requestAttempted, true);
+    assert.equal(timeoutStages.providerAccepted, null);
+    assert.equal(timeoutStages.reconciliationRequired, true);
+    assert.equal(timeoutStages.messageFailed, false);
+
+    const suppressedStages = deriveWhatsAppDeliveryStages({
+      status: 'suppressed_opt_out',
+      provider: 'wanotifier',
+      attempts: 0,
+      accepted: false,
+    });
+    assert.equal(suppressedStages.requestAttempted, false);
+    assert.equal(suppressedStages.providerAccepted, null);
+    assert.equal(suppressedStages.messageFailed, false);
   });
 });

@@ -113,6 +113,38 @@ interface SlotEditRow {
   is_active: boolean;
 }
 
+interface WhatsAppDeliveryStages {
+  requestAttempted: boolean;
+  providerAccepted: boolean | null;
+  messageSent: 'confirmed_manual' | null;
+  messageDelivered: null;
+  messageRead: null;
+  messageFailed: boolean;
+  reconciliationRequired: boolean;
+  reconciliationSource: 'wanotifier_dashboard_logs' | 'aisensy_dashboard' | null;
+  honestSummary: string;
+}
+
+interface WhatsAppJobRow {
+  id: number;
+  job_key: string;
+  workflow: string;
+  lead_id: number | null;
+  masked_phone: string;
+  provider: string | null;
+  provider_message_id: string | null;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  last_http_status: number | null;
+  last_error_code: string | null;
+  last_error_message: string | null;
+  accepted_at: string | null;
+  reconciled_at: string | null;
+  updated_at: string;
+  delivery_stages: WhatsAppDeliveryStages;
+}
+
 type AssignmentMode = 'round_robin' | 'city_match' | 'post_webinar_hold';
 
 function getTargetStatus(
@@ -236,6 +268,9 @@ export default function AdminDashboard({
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  const [whatsappJobs, setWhatsappJobs] = useState<WhatsAppJobRow[]>([]);
+  const [whatsappReconcileFeedback, setWhatsappReconcileFeedback] = useState<string>('');
+  const [reconcilingJobId, setReconcilingJobId] = useState<number | null>(null);
 
   const authHeaders = useCallback((): HeadersInit => {
     return token
@@ -275,12 +310,13 @@ export default function AdminDashboard({
       if (utmCampaignFilter) qs.set('utm_campaign', utmCampaignFilter);
 
       const queryStr = qs.toString() ? `?${qs.toString()}` : '';
-      const [analyticsRes, spendRes, leadsRes, slotsRes, settingsRes] = await Promise.all([
+      const [analyticsRes, spendRes, leadsRes, slotsRes, settingsRes, whatsappJobsRes] = await Promise.all([
         fetch(`/api/admin/analytics${queryStr}`, { headers: authHeaders() }),
         fetch('/api/admin/ad-spend', { headers: authHeaders() }),
         fetch('/api/admin/leads?limit=150', { headers: authHeaders() }),
         fetch('/api/admin/downlines', { headers: authHeaders() }),
         fetch('/api/admin/settings', { headers: authHeaders() }),
+        fetch('/api/admin/whatsapp-jobs', { headers: authHeaders() }),
       ]);
 
       if (analyticsRes.status === 401) {
@@ -348,6 +384,10 @@ export default function AdminDashboard({
           applyFunnelSettings(cfgJson.settings);
           setSettingsLoaded(true);
         }
+      }
+      if (whatsappJobsRes.ok) {
+        const wJson = (await whatsappJobsRes.json()) as { jobs?: WhatsAppJobRow[] };
+        setWhatsappJobs(wJson.jobs || []);
       }
     } catch (err) {
       setDataError((err as Error).message || 'Error loading analytics.');
@@ -659,7 +699,37 @@ export default function AdminDashboard({
 
   // --- AUTH GATE ---
   if (!token) {
-    return (
+    const handleReconcileWhatsappJob = async (
+    jobId: number,
+    action: 'confirm_sent' | 'requeue_retry'
+  ) => {
+    if (!token) return;
+    setReconcilingJobId(jobId);
+    setWhatsappReconcileFeedback('');
+    try {
+      const res = await fetch(`/api/admin/whatsapp-jobs/${jobId}/reconcile`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ action }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string; status?: string };
+      if (!res.ok) {
+        throw new Error(json.error || 'Failed to reconcile WhatsApp job.');
+      }
+      setWhatsappReconcileFeedback(
+        action === 'confirm_sent'
+          ? `Job #${jobId} marked confirmed sent after dashboard verification.`
+          : `Job #${jobId} requeued for next cron cycle.`
+      );
+      await loadAllData();
+    } catch (err) {
+      setWhatsappReconcileFeedback((err as Error).message || 'Failed to reconcile job.');
+    } finally {
+      setReconcilingJobId(null);
+    }
+  };
+
+  return (
       <div className="min-h-[calc(100vh-4rem)] flex items-center justify-center px-4 py-12 bg-[var(--color-bg-canvas)]">
         <div className="w-full max-w-md bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-6 sm:p-8 space-y-6">
           <div className="space-y-2">
@@ -792,6 +862,36 @@ export default function AdminDashboard({
 
   const summary = analytics?.summary;
 
+  const handleReconcileWhatsappJob = async (
+    jobId: number,
+    action: 'confirm_sent' | 'requeue_retry'
+  ) => {
+    if (!token) return;
+    setReconcilingJobId(jobId);
+    setWhatsappReconcileFeedback('');
+    try {
+      const res = await fetch(`/api/admin/whatsapp-jobs/${jobId}/reconcile`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ action }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string; status?: string };
+      if (!res.ok) {
+        throw new Error(json.error || 'Failed to reconcile WhatsApp job.');
+      }
+      setWhatsappReconcileFeedback(
+        action === 'confirm_sent'
+          ? `Job #${jobId} marked confirmed sent after dashboard verification.`
+          : `Job #${jobId} requeued for next cron cycle.`
+      );
+      await loadAllData();
+    } catch (err) {
+      setWhatsappReconcileFeedback((err as Error).message || 'Failed to reconcile job.');
+    } finally {
+      setReconcilingJobId(null);
+    }
+  };
+
   return (
     <div className="min-h-[calc(100vh-4rem)] flex flex-col lg:flex-row bg-[var(--color-bg-canvas)]">
       {/* Left 240px Sidebar (Desktop) + Horizontal Nav (Mobile) */}
@@ -804,7 +904,37 @@ export default function AdminDashboard({
         <nav className="flex lg:flex-col overflow-x-auto lg:overflow-x-visible gap-1 p-2.5 lg:p-3">
           {navItems.map((item) => {
             const active = activeTab === item.id;
-            return (
+            const handleReconcileWhatsappJob = async (
+    jobId: number,
+    action: 'confirm_sent' | 'requeue_retry'
+  ) => {
+    if (!token) return;
+    setReconcilingJobId(jobId);
+    setWhatsappReconcileFeedback('');
+    try {
+      const res = await fetch(`/api/admin/whatsapp-jobs/${jobId}/reconcile`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ action }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string; status?: string };
+      if (!res.ok) {
+        throw new Error(json.error || 'Failed to reconcile WhatsApp job.');
+      }
+      setWhatsappReconcileFeedback(
+        action === 'confirm_sent'
+          ? `Job #${jobId} marked confirmed sent after dashboard verification.`
+          : `Job #${jobId} requeued for next cron cycle.`
+      );
+      await loadAllData();
+    } catch (err) {
+      setWhatsappReconcileFeedback((err as Error).message || 'Failed to reconcile job.');
+    } finally {
+      setReconcilingJobId(null);
+    }
+  };
+
+  return (
               <button
                 key={item.id}
                 type="button"
@@ -1516,7 +1646,37 @@ export default function AdminDashboard({
                     <option value="ALL">All Filtered Campaigns</option>
                     {analytics.campaigns.map((c) => {
                       const label = `${c.utm_source} / ${c.utm_campaign} / ${c.utm_content}`;
-                      return (
+                      const handleReconcileWhatsappJob = async (
+    jobId: number,
+    action: 'confirm_sent' | 'requeue_retry'
+  ) => {
+    if (!token) return;
+    setReconcilingJobId(jobId);
+    setWhatsappReconcileFeedback('');
+    try {
+      const res = await fetch(`/api/admin/whatsapp-jobs/${jobId}/reconcile`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ action }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string; status?: string };
+      if (!res.ok) {
+        throw new Error(json.error || 'Failed to reconcile WhatsApp job.');
+      }
+      setWhatsappReconcileFeedback(
+        action === 'confirm_sent'
+          ? `Job #${jobId} marked confirmed sent after dashboard verification.`
+          : `Job #${jobId} requeued for next cron cycle.`
+      );
+      await loadAllData();
+    } catch (err) {
+      setWhatsappReconcileFeedback((err as Error).message || 'Failed to reconcile job.');
+    } finally {
+      setReconcilingJobId(null);
+    }
+  };
+
+  return (
                         <option key={label} value={label}>
                           {label}
                         </option>
@@ -1669,7 +1829,37 @@ export default function AdminDashboard({
                     ] as const
                   ).map((opt) => {
                     const selected = assignmentMode === opt.id;
-                    return (
+                    const handleReconcileWhatsappJob = async (
+    jobId: number,
+    action: 'confirm_sent' | 'requeue_retry'
+  ) => {
+    if (!token) return;
+    setReconcilingJobId(jobId);
+    setWhatsappReconcileFeedback('');
+    try {
+      const res = await fetch(`/api/admin/whatsapp-jobs/${jobId}/reconcile`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ action }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string; status?: string };
+      if (!res.ok) {
+        throw new Error(json.error || 'Failed to reconcile WhatsApp job.');
+      }
+      setWhatsappReconcileFeedback(
+        action === 'confirm_sent'
+          ? `Job #${jobId} marked confirmed sent after dashboard verification.`
+          : `Job #${jobId} requeued for next cron cycle.`
+      );
+      await loadAllData();
+    } catch (err) {
+      setWhatsappReconcileFeedback((err as Error).message || 'Failed to reconcile job.');
+    } finally {
+      setReconcilingJobId(null);
+    }
+  };
+
+  return (
                       <button
                         key={opt.id}
                         type="button"
@@ -1822,7 +2012,37 @@ export default function AdminDashboard({
                                     : lead.assignment_source === 'manual'
                                       ? 'Manual Override'
                                       : 'Pending Booking';
-                          return (
+                          const handleReconcileWhatsappJob = async (
+    jobId: number,
+    action: 'confirm_sent' | 'requeue_retry'
+  ) => {
+    if (!token) return;
+    setReconcilingJobId(jobId);
+    setWhatsappReconcileFeedback('');
+    try {
+      const res = await fetch(`/api/admin/whatsapp-jobs/${jobId}/reconcile`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ action }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string; status?: string };
+      if (!res.ok) {
+        throw new Error(json.error || 'Failed to reconcile WhatsApp job.');
+      }
+      setWhatsappReconcileFeedback(
+        action === 'confirm_sent'
+          ? `Job #${jobId} marked confirmed sent after dashboard verification.`
+          : `Job #${jobId} requeued for next cron cycle.`
+      );
+      await loadAllData();
+    } catch (err) {
+      setWhatsappReconcileFeedback((err as Error).message || 'Failed to reconcile job.');
+    } finally {
+      setReconcilingJobId(null);
+    }
+  };
+
+  return (
                             <tr key={lead.id} className="hover:bg-[var(--color-bg-canvas)]">
                               <td className="py-3 px-4">
                                 <div className="font-semibold text-[var(--color-text-primary)]">{lead.name}</div>
@@ -2662,6 +2882,137 @@ export default function AdminDashboard({
                     or <span className="font-mono text-[var(--color-text-primary)]">x-webhook-secret</span> header.
                   </li>
                 </ol>
+              </section>
+
+              <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-5 sm:p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
+                      WhatsApp Outbox &amp; Delivery Status Reconciliation
+                    </h2>
+                    <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
+                      WANotifier webhooks cover <span className="font-mono">message.received</span>,{' '}
+                      <span className="font-mono">contact.created</span>, and{' '}
+                      <span className="font-mono">contact.updated</span> only. HTTP 2xx reflects
+                      provider acceptance—never sent, delivered, or read confirmation. Reconcile
+                      final delivery outcomes in WANotifier Dashboard &rarr; Analytics &amp; Reports
+                      &rarr; Notifications.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadAllData()}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] hover:border-[var(--color-brand-black)] rounded-none text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-text-primary)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {whatsappReconcileFeedback && (
+                  <div className="text-xs rounded-none px-4 py-2.5 border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] text-[var(--color-text-primary)]">
+                    {whatsappReconcileFeedback}
+                  </div>
+                )}
+
+                {whatsappJobs.length === 0 ? (
+                  <p className="text-xs text-[var(--color-text-muted)] py-3">
+                    No WhatsApp outbound jobs recorded yet.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto border border-[var(--color-border-hairline)]">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] text-[11px] uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
+                          <th className="py-2.5 px-3">Workflow / Phone</th>
+                          <th className="py-2.5 px-3">Attempted</th>
+                          <th className="py-2.5 px-3">Provider Accepted</th>
+                          <th className="py-2.5 px-3">Sent</th>
+                          <th className="py-2.5 px-3">Delivered</th>
+                          <th className="py-2.5 px-3">Read</th>
+                          <th className="py-2.5 px-3">Failed</th>
+                          <th className="py-2.5 px-3 text-right">Reconcile</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {whatsappJobs.slice(0, 25).map((job) => {
+                          const s = job.delivery_stages;
+                          return (
+                            <tr
+                              key={job.id}
+                              className="border-b border-[var(--color-border-hairline)] last:border-b-0"
+                            >
+                              <td className="py-2.5 px-3">
+                                <div className="font-mono text-[var(--color-text-primary)]">
+                                  {job.workflow}
+                                </div>
+                                <div className="text-[11px] text-[var(--color-text-muted)] font-mono">
+                                  {job.masked_phone} · {job.provider || 'unassigned'}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 font-mono">
+                                {s.requestAttempted ? `Yes (${job.attempts})` : 'Suppressed'}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono">
+                                {s.providerAccepted === true
+                                  ? 'Accepted'
+                                  : s.providerAccepted === false
+                                    ? 'No'
+                                    : job.status === 'uncertain_timeout'
+                                      ? 'Uncertain'
+                                      : 'Pending'}
+                              </td>
+                              <td className="py-2.5 px-3 text-[var(--color-text-muted)]">
+                                {s.messageSent === 'confirmed_manual'
+                                  ? 'Confirmed (Manual)'
+                                  : 'Unverified'}
+                              </td>
+                              <td className="py-2.5 px-3 text-[var(--color-text-muted)]">
+                                Unverified
+                              </td>
+                              <td className="py-2.5 px-3 text-[var(--color-text-muted)]">
+                                Unverified
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-[var(--color-error)]">
+                                {s.messageFailed
+                                  ? job.last_error_code || job.status
+                                  : '—'}
+                              </td>
+                              <td className="py-2.5 px-3 text-right">
+                                {job.status === 'uncertain_timeout' ? (
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={reconcilingJobId === job.id}
+                                      onClick={() =>
+                                        void handleReconcileWhatsappJob(job.id, 'confirm_sent')
+                                      }
+                                      className="px-2 py-1 border border-[var(--color-border-hairline)] hover:border-[var(--color-brand-black)] text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      Confirm Sent
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={reconcilingJobId === job.id}
+                                      onClick={() =>
+                                        void handleReconcileWhatsappJob(job.id, 'requeue_retry')
+                                      }
+                                      className="px-2 py-1 border border-[var(--color-border-hairline)] hover:border-[var(--color-brand-black)] text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      Retry
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-[var(--color-text-muted)]">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </section>
 
             </div>

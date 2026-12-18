@@ -87,6 +87,25 @@ function createMockWebhookDb() {
         return { rows: [{ id: row.id } as unknown as T], rowCount: 1 };
       }
 
+      if (/SELECT id, status, received_at FROM webhook_events/i.test(text)) {
+        const [provider, deliveryId] = params as [string, string];
+        const existing = webhookEvents.find(
+          (row) => row.provider === provider && row.delivery_id === deliveryId
+        );
+        return {
+          rows: existing
+            ? ([
+                {
+                  id: existing.id,
+                  status: existing.status,
+                  received_at: existing.received_at,
+                },
+              ] as unknown as T[])
+            : [],
+          rowCount: existing ? 1 : 0,
+        };
+      }
+
       if (/SELECT status FROM webhook_events/i.test(text)) {
         const [provider, deliveryId] = params as [string, string];
         const existing = webhookEvents.find(
@@ -99,13 +118,14 @@ function createMockWebhookDb() {
       }
 
       if (/UPDATE webhook_events\s+SET status = \$2/i.test(text)) {
-        const [id, status, phoneKey, refId, errorDetails, isTerminal] = params as [
+        const [id, status, phoneKey, refId, errorDetails, isTerminal, clearRecovery] = params as [
           number,
           WebhookEventStatus,
           string | null,
           string | null,
           string | null,
           boolean,
+          boolean?,
         ];
         const row = webhookEvents.find((item) => item.id === id);
         if (!row) return { rows: [], rowCount: 0 };
@@ -113,6 +133,7 @@ function createMockWebhookDb() {
         if (phoneKey !== null) row.phone_key = phoneKey;
         if (refId !== null) row.ref_id = refId;
         row.error_details = errorDetails;
+        if (clearRecovery) row.recovery_payload = null;
         if (isTerminal) row.processed_at = new Date().toISOString();
         return { rows: [], rowCount: 1 };
       }
@@ -124,6 +145,7 @@ function createMockWebhookDb() {
           .filter((row) => {
             if (row.provider !== provider) return false;
             if (row.event_type !== 'message.received') return false;
+            if (row.recovery_payload === null) return false;
             if (row.attempts >= 5) return false;
             if (row.status === 'received' || row.status === 'failed') return true;
             if (row.status === 'processing') {
@@ -186,12 +208,13 @@ function createMockWebhookDb() {
           string,
           string,
         ];
+        const existing = optOuts.get(phoneKey);
         optOuts.set(phoneKey, {
           phone_key: phoneKey,
           raw_phone: rawPhone,
           source,
           reason,
-          opted_out_at: optedOutAt,
+          opted_out_at: existing?.is_opted_out ? existing.opted_out_at : optedOutAt,
           is_opted_out: true,
         });
         return { rows: [], rowCount: 1 };
@@ -804,5 +827,363 @@ describe('POST /api/webhooks/wanotifier', () => {
     assert.equal(stopJson.templateSent, false);
     assert.equal(db.optOuts.get('9876543210')?.is_opted_out, true);
     assert.equal(sentRequests.length, 2);
+  });
+
+  it('parses official WANotifier message.received, contact.created, and contact.updated fixtures accurately', async () => {
+    const { db, sentRequests, secret, deps } = createDeps();
+    const srv = await startWebhookTestServer(deps);
+    serversToClose.push(srv.close);
+
+    // 1. Official message.received fixture (data.message.message.body + data.contact.subscription)
+    const officialMessagePayload = JSON.stringify({
+      event: 'message.received',
+      data: {
+        message: {
+          to: '911234567890',
+          from: '919876543210',
+          direction: 'inbound',
+          wa_message_id: 'wamid.HBgMOTE5ODc2NTQzMjEwFQIAERgSQzE=',
+          message: {
+            body: 'Hi! Please send training link [Ref:910000847301]',
+          },
+          message_type: 'text',
+          created_datetime: '2026-04-30 12:46:00',
+        },
+        contact: {
+          first_name: 'Rahul',
+          last_name: 'Sharma',
+          whatsapp_number: '+919876543210',
+          subscription: 'subscribed',
+        },
+      },
+    });
+    const resMsg = await fetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Notifier-Event': 'message.received',
+        'X-Notifier-Delivery-Id': 'wanotif_deliv_20char',
+        'X-Notifier-Signature': signPayload(officialMessagePayload, secret),
+      },
+      body: officialMessagePayload,
+    });
+    assert.equal(resMsg.status, 200);
+    const jsonMsg = (await resMsg.json()) as Record<string, unknown>;
+    assert.equal(jsonMsg.ok, true);
+    assert.equal(jsonMsg.ref, '910000847301');
+    assert.equal(jsonMsg.templateSent, true);
+    assert.equal(sentRequests.length, 1);
+    assert.equal(sentRequests[0].recipientName, 'Rahul Sharma');
+    assert.equal(db.referrals.get('9876543210')?.ref_id, '910000847301');
+
+    // 2. Official contact.created fixture (data.contact.whatsapp_number + subscription + attributes)
+    const officialContactCreated = JSON.stringify({
+      event: 'contact.created',
+      data: {
+        contact: {
+          first_name: 'Meera',
+          last_name: 'Joshi',
+          whatsapp_number: '+919811119999',
+          subscription: 'subscribed',
+          attributes: { city: 'Pune', source: 'webinar' },
+        },
+      },
+    });
+    const resCreated = await fetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Notifier-Event': 'contact.created',
+        'X-Notifier-Delivery-Id': 'wanotif_deliv_cnt_01',
+        'X-Notifier-Signature': signPayload(officialContactCreated, secret),
+      },
+      body: officialContactCreated,
+    });
+    assert.equal(resCreated.status, 200);
+    const jsonCreated = (await resCreated.json()) as Record<string, unknown>;
+    assert.equal(jsonCreated.contactSynced, true);
+    assert.equal(jsonCreated.reactivationBlocked, false);
+    assert.equal(db.optOuts.has('9811119999'), false);
+
+    // 3. Official contact.updated fixture with previous_contact:
+    //    previous_contact has old phone & subscribed; data.contact has unsubscribed (must NOT read previous_contact!)
+    const officialContactUpdatedUnsub = JSON.stringify({
+      event: 'contact.updated',
+      data: {
+        previous_contact: {
+          first_name: 'Meera',
+          last_name: 'Joshi',
+          whatsapp_number: '+919800000000',
+          subscription: 'subscribed',
+        },
+        contact: {
+          first_name: 'Meera',
+          last_name: 'Joshi',
+          whatsapp_number: '+919811119999',
+          subscription: 'unsubscribed',
+        },
+      },
+    });
+    const resUpdatedUnsub = await fetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Notifier-Event': 'contact.updated',
+        'X-Notifier-Delivery-Id': 'wanotif_deliv_cnt_02',
+        'X-Notifier-Signature': signPayload(officialContactUpdatedUnsub, secret),
+      },
+      body: officialContactUpdatedUnsub,
+    });
+    assert.equal(resUpdatedUnsub.status, 200);
+    assert.equal(db.optOuts.get('9811119999')?.is_opted_out, true);
+    assert.equal(db.optOuts.has('9800000000'), false);
+
+    // 4. Subsequent contact.updated with subscription="subscribed" while previous_contact="unsubscribed"
+    //    must keep local opt-out active (reactivationBlocked: true)
+    const officialContactUpdatedResub = JSON.stringify({
+      event: 'contact.updated',
+      data: {
+        previous_contact: {
+          whatsapp_number: '+919811119999',
+          subscription: 'unsubscribed',
+        },
+        contact: {
+          whatsapp_number: '+919811119999',
+          subscription: 'subscribed',
+        },
+      },
+    });
+    const resUpdatedResub = await fetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Notifier-Event': 'contact.updated',
+        'X-Notifier-Delivery-Id': 'wanotif_deliv_cnt_03',
+        'X-Notifier-Signature': signPayload(officialContactUpdatedResub, secret),
+      },
+      body: officialContactUpdatedResub,
+    });
+    assert.equal(resUpdatedResub.status, 200);
+    const jsonUpdatedResub = (await resUpdatedResub.json()) as Record<string, unknown>;
+    assert.equal(jsonUpdatedResub.reactivationBlocked, true);
+    assert.equal(db.optOuts.get('9811119999')?.is_opted_out, true);
+    assert.equal(sentRequests.length, 1);
+
+    // 5. Inbound message from unsubscribed contact without START suppresses reply
+    const unsubInbound = JSON.stringify({
+      event: 'message.received',
+      data: {
+        message: {
+          to: '911234567890',
+          from: '919822223333',
+          direction: 'inbound',
+          wa_message_id: 'wamid.unsub.inbound.1',
+          message: { body: 'Hello there' },
+          message_type: 'text',
+          created_datetime: '2026-04-30 12:50:00',
+        },
+        contact: {
+          first_name: 'Kiran',
+          whatsapp_number: '+919822223333',
+          subscription: 'unsubscribed',
+        },
+      },
+    });
+    const resUnsubInbound = await fetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Notifier-Event': 'message.received',
+        'X-Notifier-Delivery-Id': 'wanotif_deliv_unsub_msg',
+        'X-Notifier-Signature': signPayload(unsubInbound, secret),
+      },
+      body: unsubInbound,
+    });
+    assert.equal(resUnsubInbound.status, 200);
+    const jsonUnsubInbound = (await resUnsubInbound.json()) as Record<string, unknown>;
+    assert.equal(jsonUnsubInbound.suppressed, true);
+    assert.equal(jsonUnsubInbound.templateSent, false);
+    assert.equal(db.optOuts.get('9822223333')?.is_opted_out, true);
+    assert.equal(sentRequests.length, 1);
+  });
+
+  it('handles missing X-Notifier-Delivery-Id safely, re-claims failed deliveries on provider retry, preserves opt-out history, and returns 202 within timeout budget on slow outbound', async () => {
+    // 1. Missing X-Notifier-Delivery-Id falls back deterministically & deduplicates repeats
+    const missingIdHarness = createDeps();
+    const srv1 = await startWebhookTestServer(missingIdHarness.deps);
+    serversToClose.push(srv1.close);
+
+    const noDeliveryIdPayload = JSON.stringify({
+      event: 'message.received',
+      data: {
+        message: {
+          to: '911234567890',
+          from: '919876543210',
+          direction: 'inbound',
+          wa_message_id: 'wamid.nodeliv.1',
+          message: { body: 'Send link [Ref:910000847301]' },
+          message_type: 'text',
+        },
+        contact: { whatsapp_number: '+919876543210', subscription: 'subscribed' },
+      },
+    });
+    const noIdHeaders = {
+      'Content-Type': 'application/json',
+      'X-Notifier-Event': 'message.received',
+      'X-Notifier-Signature': signPayload(noDeliveryIdPayload, missingIdHarness.secret),
+    };
+    const rNoId1 = await fetch(`${srv1.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: noIdHeaders,
+      body: noDeliveryIdPayload,
+    });
+    const rNoId2 = await fetch(`${srv1.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: noIdHeaders,
+      body: noDeliveryIdPayload,
+    });
+    assert.equal(rNoId1.status, 200);
+    assert.equal(rNoId2.status, 200);
+    const jNoId2 = (await rNoId2.json()) as Record<string, unknown>;
+    assert.equal(jNoId2.duplicate, true);
+    assert.equal(jNoId2.deliveryId, 'msg:wamid.nodeliv.1');
+    assert.equal(missingIdHarness.sentRequests.length, 1);
+
+    // 2. Retry delivery with same X-Notifier-Delivery-Id after transient DB 500 failure re-claims and processes cleanly
+    let failFirstWrite = true;
+    const retryDb = createMockWebhookDb();
+    const retrySent: WhatsAppSendRequest[] = [];
+    const retrySecret = 'retry_secret_test';
+    const retrySrv = await startWebhookTestServer({
+      getWebhookSecret: () => retrySecret,
+      isProduction: () => false,
+      getAppUrl: () => 'https://crestline-webinar-funnel.onrender.com',
+      claimEvent: (input) => claimDurableWebhookEvent(input, retryDb.runner),
+      updateEventStatus: (id, updates) => updateDurableWebhookEventStatus(id, updates, retryDb.runner),
+      upsertWhatsAppReferral: async (phone, refId) => {
+        if (failFirstWrite) {
+          failFirstWrite = false;
+          throw new Error('Transient DB blip');
+        }
+        return upsertWhatsAppReferral(phone, refId, retryDb.runner);
+      },
+      findWhatsAppReferralByPhone: (phone) => findWhatsAppReferralByPhone(phone, retryDb.runner),
+      recordOptOut: (phone, src, reason) => recordWhatsAppOptOut(phone, src, reason, retryDb.runner),
+      clearOptOut: (phone) => clearWhatsAppOptOut(phone, retryDb.runner),
+      syncContactSubscription: (p, s, e) => syncProviderContactSubscription(p, s, e, retryDb.runner),
+      sendWhatsAppNotification: async (req) => {
+        retrySent.push(req);
+        return buildSuccessSendResult(req);
+      },
+    });
+    serversToClose.push(retrySrv.close);
+
+    const retryBody = JSON.stringify({
+      event: 'message.received',
+      data: {
+        message: {
+          to: '911234567890',
+          from: '919876543210',
+          direction: 'inbound',
+          wa_message_id: 'wamid.retry.1',
+          message: { body: 'Hi [Ref:910000847301]' },
+          message_type: 'text',
+        },
+        contact: { whatsapp_number: '+919876543210', subscription: 'subscribed' },
+      },
+    });
+    const retryHeaders = {
+      'Content-Type': 'application/json',
+      'X-Notifier-Event': 'message.received',
+      'X-Notifier-Delivery-Id': 'deliv_retry_same_id1',
+      'X-Notifier-Signature': signPayload(retryBody, retrySecret),
+    };
+    const attempt1 = await fetch(`${retrySrv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: retryHeaders,
+      body: retryBody,
+    });
+    assert.equal(attempt1.status, 500);
+    assert.equal(retryDb.webhookEvents[0].status, 'failed');
+    assert.equal(retrySent.length, 0);
+
+    // Provider retries with same X-Notifier-Delivery-Id (e.g. +1m / +5m / +15m or manual retry)
+    const attempt2 = await fetch(`${retrySrv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: retryHeaders,
+      body: retryBody,
+    });
+    assert.equal(attempt2.status, 200);
+    const attempt2Json = (await attempt2.json()) as Record<string, unknown>;
+    assert.equal(attempt2Json.ok, true);
+    assert.equal(attempt2Json.templateSent, true);
+    assert.equal(retryDb.webhookEvents[0].status, 'processed');
+    assert.equal(retryDb.webhookEvents[0].attempts, 2);
+    assert.equal(retrySent.length, 1);
+
+    // Manual retry after 'processed' is deduplicated idempotently without re-sending
+    const attempt3 = await fetch(`${retrySrv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: retryHeaders,
+      body: retryBody,
+    });
+    assert.equal(attempt3.status, 200);
+    const attempt3Json = (await attempt3.json()) as Record<string, unknown>;
+    assert.equal(attempt3Json.duplicate, true);
+    assert.equal(retrySent.length, 1);
+
+    // 3. Duplicate STOP opt-out preserves original opted_out_at timestamp
+    await recordWhatsAppOptOut('919877778888', 'inbound_keyword', 'STOP', retryDb.runner);
+    const firstOptOutAt = retryDb.optOuts.get('9877778888')?.opted_out_at;
+    await new Promise((r) => setTimeout(r, 15));
+    await recordWhatsAppOptOut('919877778888', 'wanotifier_contact.updated', 'contact_status_unsubscribed', retryDb.runner);
+    assert.equal(retryDb.optOuts.get('9877778888')?.opted_out_at, firstOptOutAt);
+
+    // 4. Slow outbound provider exceeds webhook wait budget -> returns 202 promptly (<10s) and finishes async
+    const slowHarness = createDeps({
+      outboundWaitBudgetMs: 60,
+      sendWhatsAppNotification: async (req) => {
+        await new Promise((r) => setTimeout(r, 150));
+        slowHarness.sentRequests.push(req);
+        return buildSuccessSendResult(req);
+      },
+    });
+    const slowSrv = await startWebhookTestServer(slowHarness.deps);
+    serversToClose.push(slowSrv.close);
+
+    const slowBody = JSON.stringify({
+      event: 'message.received',
+      data: {
+        message: {
+          to: '911234567890',
+          from: '919855554444',
+          direction: 'inbound',
+          wa_message_id: 'wamid.slow.1',
+          message: { body: 'Send link [Ref:910000847301]' },
+          message_type: 'text',
+        },
+        contact: { whatsapp_number: '+919855554444', subscription: 'subscribed' },
+      },
+    });
+    const slowRes = await fetch(`${slowSrv.baseUrl}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Notifier-Event': 'message.received',
+        'X-Notifier-Delivery-Id': 'deliv_slow_async_01',
+        'X-Notifier-Signature': signPayload(slowBody, slowHarness.secret),
+      },
+      body: slowBody,
+    });
+    assert.equal(slowRes.status, 202);
+    const slowJson = (await slowRes.json()) as Record<string, unknown>;
+    assert.equal(slowJson.ok, true);
+    assert.equal(slowJson.processingAsync, true);
+    assert.equal(slowHarness.db.referrals.get('9855554444')?.ref_id, '910000847301');
+
+    // Wait for async outbound completion
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(slowHarness.sentRequests.length, 1);
+    assert.equal(slowHarness.db.webhookEvents[0].status, 'processed');
   });
 });

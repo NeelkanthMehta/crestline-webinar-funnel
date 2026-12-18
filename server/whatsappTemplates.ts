@@ -43,6 +43,7 @@ export interface WorkflowTemplateConfig<W extends WhatsAppWorkflowId = WhatsAppW
   aisensyCampaignEnvVar: string;
   wanotifierWebhookUrlEnvVar: string;
   wanotifierVarKeysEnvVar: string;
+  wanotifierParamCountEnvVar: string;
   defaultRecipientName: string;
   toNamedVariables: (variables: WhatsAppWorkflowVariablesMap[W]) => Record<string, string>;
   toOrderedValues: (variables: WhatsAppWorkflowVariablesMap[W]) => string[];
@@ -56,6 +57,9 @@ export interface ResolvedWorkflowTemplate {
   wanotifierWebhookUrl: string;
   wanotifierVarKeysEnvVar: string;
   wanotifierDefaultVarKeys: string[] | null;
+  wanotifierParamCountEnvVar: string;
+  wanotifierConfiguredParamCount: number | null;
+  wanotifierParamCountInvalid: boolean;
   defaultRecipientName: string;
   positionalParams: string[];
   namedVariables: Record<string, string>;
@@ -114,6 +118,7 @@ const WORKFLOW_TEMPLATE_REGISTRY: {
     aisensyCampaignEnvVar: 'AISENSY_FUNNEL_CAMPAIGN',
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_FUNNEL_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_FUNNEL_VAR_KEYS',
+    wanotifierParamCountEnvVar: 'WANOTIFIER_FUNNEL_PARAM_COUNT',
     defaultRecipientName: 'Prospect',
     toNamedVariables: (vars) => ({
       recipientName: sanitizeTemplateValue(vars.recipientName),
@@ -129,6 +134,7 @@ const WORKFLOW_TEMPLATE_REGISTRY: {
     aisensyCampaignEnvVar: 'AISENSY_ALERT_CAMPAIGN',
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_ALERT_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_ALERT_VAR_KEYS',
+    wanotifierParamCountEnvVar: 'WANOTIFIER_ALERT_PARAM_COUNT',
     defaultRecipientName: 'Partner',
     toNamedVariables: (vars) => ({
       leadName: sanitizeTemplateValue(vars.leadName),
@@ -146,6 +152,7 @@ const WORKFLOW_TEMPLATE_REGISTRY: {
     aisensyCampaignEnvVar: 'AISENSY_BOOKING_CAMPAIGN',
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_BOOKING_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_BOOKING_VAR_KEYS',
+    wanotifierParamCountEnvVar: 'WANOTIFIER_BOOKING_PARAM_COUNT',
     defaultRecipientName: 'Prospect',
     toNamedVariables: (vars) => ({
       recipientName: sanitizeTemplateValue(vars.recipientName),
@@ -163,6 +170,7 @@ const WORKFLOW_TEMPLATE_REGISTRY: {
     aisensyCampaignEnvVar: 'AISENSY_NUDGE_CAMPAIGN',
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_NUDGE_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_NUDGE_VAR_KEYS',
+    wanotifierParamCountEnvVar: 'WANOTIFIER_NUDGE_PARAM_COUNT',
     defaultRecipientName: 'Prospect',
     toNamedVariables: (vars) => ({
       leadName: sanitizeTemplateValue(vars.leadName),
@@ -174,6 +182,7 @@ const WORKFLOW_TEMPLATE_REGISTRY: {
     aisensyCampaignEnvVar: 'AISENSY_REMINDER_CAMPAIGN',
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_REMINDER_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_REMINDER_VAR_KEYS',
+    wanotifierParamCountEnvVar: 'WANOTIFIER_REMINDER_PARAM_COUNT',
     defaultRecipientName: 'Prospect',
     toNamedVariables: (vars) => ({
       recipientName: sanitizeTemplateValue(vars.recipientName),
@@ -203,12 +212,31 @@ function parseVarKeys(raw: string | undefined): string[] | null {
   return keys.length > 0 ? keys : null;
 }
 
+function parseConfiguredParamCount(raw: string | undefined): {
+  count: number | null;
+  invalid: boolean;
+} {
+  if (!raw || !raw.trim()) {
+    return { count: null, invalid: false };
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return { count: null, invalid: true };
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 20) {
+    return { count: null, invalid: true };
+  }
+  return { count: parsed, invalid: false };
+}
+
 export function resolveWorkflowTemplate<W extends WhatsAppWorkflowId>(
   workflow: W,
   variables: WhatsAppWorkflowVariablesMap[W],
   env: Record<string, string | undefined> = process.env
 ): ResolvedWorkflowTemplate {
   const config = getWorkflowTemplateConfig(workflow);
+  const parsedCount = parseConfiguredParamCount(env[config.wanotifierParamCountEnvVar]);
   return {
     workflow,
     aisensyCampaignEnvVar: config.aisensyCampaignEnvVar,
@@ -217,6 +245,9 @@ export function resolveWorkflowTemplate<W extends WhatsAppWorkflowId>(
     wanotifierWebhookUrl: (env[config.wanotifierWebhookUrlEnvVar] || '').trim(),
     wanotifierVarKeysEnvVar: config.wanotifierVarKeysEnvVar,
     wanotifierDefaultVarKeys: parseVarKeys(env[config.wanotifierVarKeysEnvVar]),
+    wanotifierParamCountEnvVar: config.wanotifierParamCountEnvVar,
+    wanotifierConfiguredParamCount: parsedCount.count,
+    wanotifierParamCountInvalid: parsedCount.invalid,
     defaultRecipientName: config.defaultRecipientName,
     positionalParams: config.toOrderedValues(variables),
     namedVariables: config.toNamedVariables(variables),

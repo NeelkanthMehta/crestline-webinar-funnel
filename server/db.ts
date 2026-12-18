@@ -729,7 +729,10 @@ export async function recordWhatsAppOptOut(
     SET raw_phone = EXCLUDED.raw_phone,
         source = EXCLUDED.source,
         reason = EXCLUDED.reason,
-        opted_out_at = EXCLUDED.opted_out_at,
+        opted_out_at = CASE
+          WHEN whatsapp_opt_outs.is_opted_out = TRUE THEN whatsapp_opt_outs.opted_out_at
+          ELSE EXCLUDED.opted_out_at
+        END,
         resubscribed_at = NULL,
         is_opted_out = TRUE`,
     [phoneKey, cleanRawPhone || phoneKey, source.slice(0, 64), reason.slice(0, 200), now]
@@ -1339,9 +1342,37 @@ export async function claimDurableWebhookEvent(
      LIMIT 1`,
     [provider, deliveryId]
   );
+  const existingStatus = existingRes.rows[0]?.status ?? 'unknown';
+
+  // If the prior delivery failed or timed out stale in 'processing', re-claim on provider/manual retry
+  if (
+    existingStatus === 'failed' ||
+    existingStatus === 'received' ||
+    existingStatus === 'processing'
+  ) {
+    const rowRes = await runner.query<{
+      id: number;
+      status: string;
+      received_at: string | Date;
+    }>(
+      `SELECT id, status, received_at FROM webhook_events
+       WHERE provider = $1 AND delivery_id = $2
+       LIMIT 1`,
+      [provider, deliveryId]
+    );
+    const existingRow = rowRes.rows[0];
+    if (existingRow) {
+      const reclaimed = await claimRecoverableWebhookEvent(existingRow.id, runner);
+      if (reclaimed) {
+        return { claimed: true, id: existingRow.id };
+      }
+      return { claimed: false, existingStatus: existingRow.status };
+    }
+  }
+
   return {
     claimed: false,
-    existingStatus: existingRes.rows[0]?.status ?? 'unknown',
+    existingStatus,
   };
 }
 
@@ -1352,6 +1383,7 @@ export async function updateDurableWebhookEventStatus(
     phoneKey?: string | null;
     refId?: string | null;
     errorDetails?: string | null;
+    clearRecoveryPayload?: boolean;
   },
   runner: QueryRunner = getPool()
 ): Promise<void> {
@@ -1362,6 +1394,7 @@ export async function updateDurableWebhookEventStatus(
          phone_key = COALESCE($3, phone_key),
          ref_id = COALESCE($4, ref_id),
          error_details = $5,
+         recovery_payload = CASE WHEN $7::boolean THEN NULL ELSE recovery_payload END,
          processed_at = CASE WHEN $6::boolean THEN NOW() ELSE processed_at END
      WHERE id = $1`,
     [
@@ -1371,6 +1404,7 @@ export async function updateDurableWebhookEventStatus(
       updates.refId ? updates.refId.slice(0, 32) : null,
       updates.errorDetails ? updates.errorDetails.slice(0, 300) : null,
       isTerminal,
+      updates.clearRecoveryPayload === true,
     ]
   );
 }
@@ -1386,6 +1420,7 @@ export async function findRecoverableWebhookEvents(
      FROM webhook_events
      WHERE provider = $1
        AND event_type = 'message.received'
+       AND recovery_payload IS NOT NULL
        AND attempts < 5
        AND (
          status IN ('received', 'failed')

@@ -17,7 +17,8 @@ function splitRecipientName(fullName: string): { firstName: string; lastName: st
 function buildPermanentConfigError(
   input: WhatsAppAdapterInput,
   errorCode: string,
-  errorMessage: string
+  errorMessage: string,
+  errorCategory: WhatsAppSendResult['errorCategory'] = 'configuration_error'
 ): Omit<WhatsAppSendResult, 'attempts'> {
   return {
     ok: false,
@@ -32,7 +33,7 @@ function buildPermanentConfigError(
     httpStatus: null,
     providerMessageId: null,
     providerResponse: null,
-    errorCategory: 'configuration_error',
+    errorCategory,
     errorCode,
     errorMessage,
   };
@@ -43,8 +44,46 @@ function buildWaNotifierRequestBody(
   mode: WaNotifierPayloadMode
 ):
   | { ok: true; body: Record<string, unknown> }
-  | { ok: false; errorCode: string; errorMessage: string } {
+  | {
+      ok: false;
+      errorCode: string;
+      errorMessage: string;
+      errorCategory: WhatsAppSendResult['errorCategory'];
+    } {
+  const paramCount = input.template.positionalParams.length;
+  const varKeys = input.template.wanotifierDefaultVarKeys;
+
+  if (input.template.wanotifierParamCountInvalid) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_WANOTIFIER_PARAM_COUNT',
+      errorMessage: `${input.template.wanotifierParamCountEnvVar} must be a non-negative integer for workflow "${input.workflow}".`,
+      errorCategory: 'configuration_error',
+    };
+  }
+
+  if (
+    input.template.wanotifierConfiguredParamCount !== null &&
+    input.template.wanotifierConfiguredParamCount !== paramCount
+  ) {
+    return {
+      ok: false,
+      errorCode: 'TEMPLATE_PARAM_COUNT_MISMATCH',
+      errorMessage: `${input.template.wanotifierParamCountEnvVar}=${input.template.wanotifierConfiguredParamCount} does not match the ${paramCount} template value(s) supplied for workflow "${input.workflow}".`,
+      errorCategory: 'template_error',
+    };
+  }
+
   if (mode === 'custom') {
+    if (varKeys && varKeys.length !== paramCount) {
+      return {
+        ok: false,
+        errorCode: 'TEMPLATE_PARAM_COUNT_MISMATCH',
+        errorMessage: `${input.template.wanotifierVarKeysEnvVar} defines ${varKeys.length} key(s), which does not match the ${paramCount} template value(s) supplied for workflow "${input.workflow}".`,
+        errorCategory: 'template_error',
+      };
+    }
+
     return {
       ok: true,
       body: {
@@ -60,13 +99,23 @@ function buildWaNotifierRequestBody(
     };
   }
 
-  const varKeys = input.template.wanotifierDefaultVarKeys;
-  const paramCount = input.template.positionalParams.length;
-  if (paramCount > 0 && (!varKeys || varKeys.length !== paramCount)) {
+  // Default format in WANotifier uses template-specific generated keys under `data` and `recipients`.
+  // Default-format keys must match the exact dashboard schema and are not interchangeable across templates.
+  if (paramCount > 0 && (!varKeys || varKeys.length === 0)) {
     return {
       ok: false,
       errorCode: 'MISSING_WANOTIFIER_VAR_KEYS',
       errorMessage: `WANOTIFIER_PAYLOAD_MODE="default" requires ${input.template.wanotifierVarKeysEnvVar} with ${paramCount} comma-separated variable key(s) matching the WANotifier dashboard schema.`,
+      errorCategory: 'configuration_error',
+    };
+  }
+
+  if (varKeys && varKeys.length !== paramCount) {
+    return {
+      ok: false,
+      errorCode: 'TEMPLATE_PARAM_COUNT_MISMATCH',
+      errorMessage: `${input.template.wanotifierVarKeysEnvVar} defines ${varKeys.length} variable key(s), which does not match the ${paramCount} template value(s) supplied for workflow "${input.workflow}".`,
+      errorCategory: 'template_error',
     };
   }
 
@@ -142,7 +191,12 @@ export async function sendViaWaNotifier(
 
   const payloadResult = buildWaNotifierRequestBody(input, rawMode);
   if (!payloadResult.ok) {
-    return buildPermanentConfigError(input, payloadResult.errorCode, payloadResult.errorMessage);
+    return buildPermanentConfigError(
+      input,
+      payloadResult.errorCode,
+      payloadResult.errorMessage,
+      payloadResult.errorCategory
+    );
   }
 
   return postProviderJson({

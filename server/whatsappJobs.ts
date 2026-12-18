@@ -518,3 +518,78 @@ export async function reconcileOutboundWhatsAppJob(
 
   return { found: true, status: 'failed_retryable', flagSynced: false };
 }
+
+export interface HonestDeliveryStages {
+  requestAttempted: boolean;
+  providerAccepted: boolean | null;
+  messageSent: 'confirmed_manual' | null;
+  messageDelivered: null;
+  messageRead: null;
+  messageFailed: boolean;
+  reconciliationRequired: boolean;
+  reconciliationSource: 'wanotifier_dashboard_logs' | 'aisensy_dashboard' | null;
+  honestSummary: string;
+}
+
+export function deriveWhatsAppDeliveryStages(input: {
+  status: string;
+  provider?: string | null;
+  attempts?: number | null;
+  accepted?: boolean | null;
+  accepted_at?: string | Date | null;
+  reconciled_at?: string | Date | null;
+}): HonestDeliveryStages {
+  const status = String(input.status || '').trim().toLowerCase();
+  const provider = String(input.provider || '').trim().toLowerCase();
+  const attempts = Number(input.attempts ?? 0);
+  const isSuppressed =
+    status === 'suppressed' || status === 'suppressed_opt_out' || status === 'suppressed_no_consent';
+  const requestAttempted = !isSuppressed && attempts > 0;
+
+  const isAccepted =
+    status === 'accepted' || input.accepted === true || Boolean(input.accepted_at);
+  const isFailed =
+    status === 'dead_letter' ||
+    status === 'rejected_permanent' ||
+    status === 'failed_transient' ||
+    status === 'failed_retryable';
+  const isUncertain = status === 'uncertain_timeout';
+
+  const providerAccepted: boolean | null = isAccepted ? true : isFailed ? false : null;
+  const messageSent: 'confirmed_manual' | null =
+    isAccepted && Boolean(input.reconciled_at) ? 'confirmed_manual' : null;
+  const reconciliationSource =
+    provider === 'wanotifier'
+      ? 'wanotifier_dashboard_logs'
+      : provider === 'aisensy'
+        ? 'aisensy_dashboard'
+        : null;
+
+  let honestSummary = 'Pending attempt';
+  if (isSuppressed) {
+    honestSummary = 'Suppressed before provider request (PostgreSQL opt-out/consent guard)';
+  } else if (isUncertain) {
+    honestSummary =
+      'Request attempted; outcome uncertain after timeout — verify in provider dashboard logs before retrying';
+  } else if (messageSent === 'confirmed_manual') {
+    honestSummary =
+      'Provider accepted; operator confirmed sent via dashboard logs (delivered/read unverified)';
+  } else if (isAccepted) {
+    honestSummary =
+      'Provider accepted HTTP request; WhatsApp sent/delivered/read status requires WANotifier dashboard check';
+  } else if (isFailed) {
+    honestSummary = 'Request failed at provider or validation';
+  }
+
+  return {
+    requestAttempted,
+    providerAccepted,
+    messageSent,
+    messageDelivered: null,
+    messageRead: null,
+    messageFailed: isFailed,
+    reconciliationRequired: isUncertain,
+    reconciliationSource,
+    honestSummary,
+  };
+}

@@ -13,7 +13,7 @@ export interface WaNotifierConfigValidationResult {
   warnings: string[];
 }
 
-const EXPECTED_PARAM_COUNTS: Record<WhatsAppWorkflowId, number> = {
+const CODE_SUPPLIED_PARAM_COUNTS: Record<WhatsAppWorkflowId, number> = {
   funnel_link_reply: 2,
   downline_lead_alert: 3,
   booking_confirmed: 3,
@@ -93,24 +93,47 @@ export function validateWaNotifierConfig(
       seenUrls.set(parsed.toString(), workflow);
     }
 
+    const expected = CODE_SUPPLIED_PARAM_COUNTS[workflow];
+    const rawParamCount = (env[cfg.wanotifierParamCountEnvVar] || '').trim();
+    if (rawParamCount) {
+      if (!/^\d+$/.test(rawParamCount)) {
+        errors.push(
+          `${cfg.wanotifierParamCountEnvVar} must be a non-negative integer for workflow "${workflow}".`
+        );
+      } else {
+        const configuredCount = Number.parseInt(rawParamCount, 10);
+        if (configuredCount !== expected) {
+          errors.push(
+            `TEMPLATE_PARAM_COUNT_MISMATCH: ${cfg.wanotifierParamCountEnvVar}=${configuredCount} does not match the ${expected} variable(s) supplied by code for workflow "${workflow}".`
+          );
+        }
+      }
+    }
+
+    const rawVarKeys = (env[cfg.wanotifierVarKeysEnvVar] || '').trim();
+    const keys = rawVarKeys
+      .split(',')
+      .map((k) => k.trim())
+      .filter(Boolean);
     if (rawPayloadMode === 'default') {
-      const rawVarKeys = (env[cfg.wanotifierVarKeysEnvVar] || '').trim();
-      const keys = rawVarKeys
-        .split(',')
-        .map((k) => k.trim())
-        .filter(Boolean);
-      const expected = EXPECTED_PARAM_COUNTS[workflow];
       if (keys.length !== expected) {
         errors.push(
           `${cfg.wanotifierVarKeysEnvVar} must define ${expected} comma-separated variable key(s) for workflow "${workflow}" when WANOTIFIER_PAYLOAD_MODE="default" (found ${keys.length}).`
         );
       }
+    } else if (keys.length > 0 && keys.length !== expected) {
+      errors.push(
+        `TEMPLATE_PARAM_COUNT_MISMATCH: ${cfg.wanotifierVarKeysEnvVar} defines ${keys.length} key(s), which does not match the ${expected} variable(s) supplied by code for workflow "${workflow}".`
+      );
     }
   }
 
-  warnings.push(
-    'video_dropoff_nudge reminder: confirm whether WANotifier template copy uses 1 variable ({{1}}) or 2 variables ({{1}}, {{2}}) and align before enabling nudge cron (see docs/wanotifier-template-migration.md).'
-  );
+  const nudgeParamCountRaw = (env.WANOTIFIER_NUDGE_PARAM_COUNT || '').trim();
+  if (!nudgeParamCountRaw) {
+    warnings.push(
+      'video_dropoff_nudge reminder: WANOTIFIER_NUDGE_PARAM_COUNT is not set. Confirm whether WANotifier template copy uses 1 variable ({{1}}) or 2 variables ({{1}}, {{2}}) and set WANOTIFIER_NUDGE_PARAM_COUNT (or align code) before enabling nudge cron (see docs/wanotifier-template-migration.md).'
+    );
+  }
 
   return {
     valid: errors.length === 0,

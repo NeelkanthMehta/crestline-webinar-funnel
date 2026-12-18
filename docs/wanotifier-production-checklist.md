@@ -2,52 +2,60 @@
 
 **Application:** `crestline-webinar-funnel` (Render + NeonDB PostgreSQL)  
 **Target Provider:** WANotifier Advanced  
-**Date Prepared:** 2026-12-18
+**Current Production Provider:** `WHATSAPP_PROVIDER="aisensy"` (Production has **NOT** been switched to WANotifier)  
+**Date Updated:** 2026-12-18
+
+> [!IMPORTANT]
+> **Mocked automated tests passing does NOT make this migration production-ready.** Live cutover remains blocked until all Section C (Account-Side Evidence & Owner Setup) and Section D (Live WANotifier Account Verification) checks pass.
 
 ---
 
-## A. Codebase & Configuration Readiness (Verified)
+## A. Verified Against Official Public Documentation
 
-- [x] Provider abstraction & `WHATSAPP_PROVIDER` router implemented (`server/whatsapp.ts`, `server/wanotifier.ts`, `server/whatsappTemplates.ts`)
-- [x] Inbound webhook `POST /api/webhooks/wanotifier` mounted with raw-body HMAC-SHA256 `X-Notifier-Signature` verification & PostgreSQL `webhook_events` idempotency (`server.ts`, `server/wanotifierWebhook.ts`)
-- [x] Legacy `POST /api/webhooks/aisensy` & `AISENSY_*` config retained for rollback (`server.ts`, `.env.example`, `render.yaml`)
-- [x] Explicit opt-in consent UI (unchecked by default, optional, all 4 communication categories disclosed), DB audit tables (`whatsapp_consents`), non-reactivation guard, and `npm run db:reconcile:consent` script (`src/pages/ProspectFunnel.tsx`, `server/db.ts`, `server/consentReconciliation.ts`)
-- [x] Durable PostgreSQL job queue (`whatsapp_outbound_jobs`), crash recovery, bounded transient retries, `uncertain_timeout` hold, and admin reconciliation endpoints (`server/whatsappJobs.ts`, `server/cronJobs.ts`, `server.ts`)
-- [x] Zero real API keys, webhook trigger URLs, or signing secrets committed in Git (`.gitignore` & secret scan clean)
-- [x] Full automated lint (`tsc --noEmit`), frontend production build (`vite build`), and backend test suite pass (see [`docs/wanotifier-test-report.md`](./wanotifier-test-report.md))
+- [x] **Notification API:** Each Transactional / Integration / API Notification has a unique webhook URL, must be saved before use, supports `Default` (`data` + `recipients`) and `Custom` ("Listen to incoming request") formats, and auto-creates/updates contacts.
+- [x] **Webhooks:** `POST`, `application/json`, `X-Notifier-Event` (`message.received`, `contact.created`, `contact.updated`), `X-Notifier-Delivery-Id` (constant across retries/manual retries), `X-Notifier-Signature` (hex HMAC-SHA256 over raw body when secret configured), `2xx` success, `5xx`/`408`/`429`/timeout retryable up to 3 retries (`1m`, `5m`, `15m`), 10-second prompt acknowledgement target.
+- [x] **Contacts API:** `GET/POST /api/v1/contacts`, `/contacts/{CONTACT_ID}`, `/contacts/lists`, `/contacts/tags`; `status` values `subscribed` / `unsubscribed`; `replace` boolean.
+- [x] **Messaging API:** `POST /api/v1/messages` restricted to 24-hour customer-service window (not used for proactive Crestline templates).
+- [x] **No Delivery Status Webhooks:** Only `message.received`, `contact.created`, and `contact.updated` exist; Sent / Delivered / Read reconciliation must use **WANotifier Dashboard -> Analytics & Reports -> Notifications**.
 
 ---
 
-## B. Pre-Cutover Owner & Account Blockers (Must Complete Before Approval)
+## B. Verified Through Automated Tests (Mocked Providers & In-Memory DB Harnesses)
 
-- [ ] **Confirm WABA & Phone Number Retention:** Verify whether AiSensy's existing WABA ID & phone number are retained cleanly or moved to a new WABA in WANotifier; confirm `FUNNEL_WHATSAPP_NUMBER`.
-- [ ] **Resolve `video_dropoff_nudge` Template Parameter Count:** Align whether the approved Meta template uses 2 variables (`{{1}}`, `{{2}}` as submitted) or 1 variable (`{{1}}` as sent by current code) before cutover to prevent Meta error `132000`, and verify Meta category (`Utility` vs `Marketing`).
-- [ ] **Confirm Approval of All 5 WANotifier Templates & Notifications:** Complete [`docs/wanotifier-template-migration.xlsx`](./wanotifier-template-migration.xlsx) with WANotifier approval status (`Approved`) and request JSON mapping (`Custom` recommended).
-- [ ] **Export & Reconcile AiSensy Consents & Opt-Outs:** Export verified consents and opt-outs from AiSensy and run `npm run db:reconcile:consent -- --dry-run` then live reconcile.
-- [ ] **Legal / Policy Sign-Off:** Review the 6 open compliance questions in [`docs/whatsapp-consent-policy-review.md`](./whatsapp-consent-policy-review.md).
-- [ ] **Take PostgreSQL Backup:** Capture NeonDB snapshot or `pg_dump` immediately prior to production migrations/cutover.
-
----
-
-## C. Cutover Execution Checklist (Live Day)
-
-- [ ] Pause external `/api/cron/run` scheduler
-- [ ] Run additive DB migrations (`db:migrate:webhooks`, `db:migrate:consent`, `db:migrate:jobs`)
-- [ ] Deploy release build to Render (`WHATSAPP_PROVIDER="aisensy"` first) and verify `GET /api/health`
-- [ ] Populate Render secrets (`WANOTIFIER_WEBHOOK_SECRET`, 5 × `WANOTIFIER_*_WEBHOOK_URL`, `WANOTIFIER_PAYLOAD_MODE`)
-- [ ] Run `npm run config:validate:wanotifier` -> confirm `valid: true`
-- [ ] Configure WANotifier webhook URL & Signing Secret (`message.received`, `contact.created`, `contact.updated`)
-- [ ] Switch `WHATSAPP_PROVIDER="wanotifier"` in Render Environment
-- [ ] Verify inbound `[Ref:...]` + `STOP` webhook tests on controlled test phones
-- [ ] Verify all 5 outbound workflows on controlled test recipients
-- [ ] Resume external cron scheduler & verify `GET /api/cron/run` returns `200`
-- [ ] Inspect `GET /api/admin/whatsapp-jobs` & WANotifier delivery analytics over first 48 hours
+- [x] 5 independent `WANOTIFIER_*_WEBHOOK_URL` routing + duplicate URL rejection (`wanotifierConfigValidator.ts`, `wanotifier.ts`)
+- [x] Fail-safe template parameter count validation (`TEMPLATE_PARAM_COUNT_MISMATCH`) including `video_dropoff_nudge` mismatch protection
+- [x] Raw-body HMAC-SHA256 signature verification (`401` invalid/missing, `503` missing prod secret)
+- [x] Official `message.received`, `contact.created`, and `contact.updated` (ignoring `previous_contact`) payload parsing
+- [x] Replay idempotency on `X-Notifier-Delivery-Id` (duplicate suppression, retry re-claim after `500`, deterministic fallback when header omitted, bounded `202` timeout budget)
+- [x] PostgreSQL consent & opt-out enforcement (`STOP` audit preservation, unsubscribed suppression, non-reactivation on `subscribed` webhooks)
+- [x] Honest delivery status separation (`Attempted` / `Provider Accepted` / `Sent` / `Delivered` / `Read` / `Failed`) in API & Admin UI
+- [x] AiSensy adapter & `/api/webhooks/aisensy` preserved for rollback; `npm run lint`, `npm test`, and `npm run build` pass
 
 ---
 
-## D. Sign-Off Decision
+## C. Still Awaiting Account-Side Evidence & Owner Setup (Pre-Cutover Blockers)
 
-| Role | Decision | Date / Notes |
+- [ ] **WABA & Phone Number Retention:** Confirm whether AiSensy's existing WABA ID & number migrate cleanly to WANotifier; confirm `FUNNEL_WHATSAPP_NUMBER`.
+- [ ] **Resolve `video_dropoff_nudge` Variable Count:** Confirm approved Meta template copy in WANotifier (`1` vs `2` variables), align code/template if `2`, and set `WANOTIFIER_NUDGE_PARAM_COUNT` (plus `WANOTIFIER_*_PARAM_COUNT` for all 5 workflows).
+- [ ] **Live Notification Setup Evidence:** Save all 5 Transactional Notifications in WANotifier, capture `Default` JSON schemas or `Custom` mapping screenshots, and record real `200`/`201` and `4xx` response bodies.
+- [ ] **Live Inbound Webhook Captures:** Capture real `message.received` (text + any interactive/media types if used), `contact.created`, and `contact.updated` (`STOP` automation) payloads; verify whether `"unsubscribed"` blocks Transactional Notifications on WANotifier's side.
+- [ ] **Export & Reconcile AiSensy Consents & Opt-Outs:** Run `npm run db:reconcile:consent -- --dry-run` then live reconcile.
+- [ ] **Legal / Policy Sign-Off & DB Backup:** Complete [`docs/whatsapp-consent-policy-review.md`](./whatsapp-consent-policy-review.md) and take NeonDB snapshot before migrations.
+
+---
+
+## D. Verified Through Actual WANotifier Account Testing (Not Yet Started)
+
+- [ ] Run `npm run config:validate:wanotifier` against Render/staging env -> confirm `valid: true` with 0 errors/warnings.
+- [ ] Verify inbound `[Ref:...]` + `STOP` + `START` webhook deliveries from live WANotifier account (confirming `X-Notifier-Signature` and `X-Notifier-Delivery-Id`).
+- [ ] Verify all 5 outbound workflows on controlled test recipients and reconcile Sent / Delivered / Read logs in **WANotifier Dashboard -> Analytics & Reports -> Notifications**.
+- [ ] Verify `/api/cron/run` end-to-end against staging NeonDB.
+
+---
+
+## E. Cutover Decision
+
+| Role | Status | Notes |
 | :--- | :--- | :--- |
-| **Engineering Readiness** | Code & tests complete; config/migration/rollback runbooks verified locally | 2026-12-18 |
-| **Owner Approval (Templates, Consent Policy, WABA & Secrets)** | `[ ] Approved for Production Cutover` / `[ ] Hold` | Pending Section B items above |
+| **Engineering (Code & Mocked Tests)** | Complete on `feature/wanotifier-migration` | Production remains on `WHATSAPP_PROVIDER="aisensy"` |
+| **Live Account Testing & Owner Sign-Off** | **Pending Section C & Section D** | Do **not** switch `WHATSAPP_PROVIDER="wanotifier"` until verified against live account |

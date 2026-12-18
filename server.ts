@@ -24,6 +24,7 @@ import {
 } from './server/db.ts';
 import { runWhatsAppCronCycle } from './server/cronJobs.ts';
 import {
+  deriveWhatsAppDeliveryStages,
   enqueueAndDispatchWhatsAppJob,
   reconcileOutboundWhatsAppJob,
 } from './server/whatsappJobs.ts';
@@ -1464,7 +1465,27 @@ async function startServer() {
       const statusFilter =
         typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
       const jobsRes = statusFilter
-        ? await query(
+        ? await query<{
+            id: number;
+            job_key: string;
+            workflow: string;
+            lead_id: number | null;
+            webinar_registration_id: number | null;
+            masked_phone: string;
+            provider: string | null;
+            provider_message_id: string | null;
+            status: string;
+            attempts: number;
+            max_attempts: number;
+            last_http_status: number | null;
+            last_error_code: string | null;
+            last_error_message: string | null;
+            next_attempt_at: string | Date;
+            accepted_at: string | Date | null;
+            reconciled_at: string | Date | null;
+            created_at: string | Date;
+            updated_at: string | Date;
+          }>(
             `SELECT id, job_key, workflow, lead_id, webinar_registration_id,
                     '***' || right(phone_key, 4) AS masked_phone,
                     provider, provider_message_id, status, attempts, max_attempts,
@@ -1476,7 +1497,27 @@ async function startServer() {
              LIMIT 150`,
             [statusFilter]
           )
-        : await query(
+        : await query<{
+            id: number;
+            job_key: string;
+            workflow: string;
+            lead_id: number | null;
+            webinar_registration_id: number | null;
+            masked_phone: string;
+            provider: string | null;
+            provider_message_id: string | null;
+            status: string;
+            attempts: number;
+            max_attempts: number;
+            last_http_status: number | null;
+            last_error_code: string | null;
+            last_error_message: string | null;
+            next_attempt_at: string | Date;
+            accepted_at: string | Date | null;
+            reconciled_at: string | Date | null;
+            created_at: string | Date;
+            updated_at: string | Date;
+          }>(
             `SELECT id, job_key, workflow, lead_id, webinar_registration_id,
                     '***' || right(phone_key, 4) AS masked_phone,
                     provider, provider_message_id, status, attempts, max_attempts,
@@ -1487,13 +1528,73 @@ async function startServer() {
              LIMIT 150`
           );
 
+      const logsRes = await query<{
+        id: number;
+        job_id: number | null;
+        job_key: string | null;
+        workflow: string;
+        provider: string;
+        masked_phone: string;
+        lead_id: number | null;
+        status: string;
+        accepted: boolean;
+        delivery_confirmed: boolean;
+        retryable: boolean;
+        http_status: number | null;
+        provider_message_id: string | null;
+        error_code: string | null;
+        error_message: string | null;
+        attempts: number;
+        reconciled_at: string | Date | null;
+        created_at: string | Date;
+      }>(
+        `SELECT id, job_id, job_key, workflow, provider,
+                '***' || right(phone_key, 4) AS masked_phone,
+                lead_id, status, accepted, delivery_confirmed, retryable,
+                http_status, provider_message_id, error_code, error_message,
+                attempts, reconciled_at, created_at
+         FROM whatsapp_message_logs
+         ORDER BY id DESC
+         LIMIT 100`
+      );
+
       const countsRes = await query<{ status: string; provider: string | null; count: string }>(
         `SELECT status, provider, COUNT(*)::text AS count
          FROM whatsapp_outbound_jobs
          GROUP BY status, provider`
       );
 
-      res.json({ jobs: jobsRes.rows, summary: countsRes.rows });
+      const jobs = jobsRes.rows.map((row) => ({
+        ...row,
+        delivery_stages: deriveWhatsAppDeliveryStages({
+          status: row.status,
+          provider: row.provider,
+          attempts: row.attempts,
+          accepted_at: row.accepted_at,
+          reconciled_at: row.reconciled_at,
+        }),
+      }));
+
+      const logs = logsRes.rows.map((row) => ({
+        ...row,
+        delivery_stages: deriveWhatsAppDeliveryStages({
+          status: row.status,
+          provider: row.provider,
+          attempts: row.attempts,
+          accepted: row.accepted,
+          reconciled_at: row.reconciled_at,
+        }),
+      }));
+
+      res.json({
+        jobs,
+        logs,
+        summary: countsRes.rows,
+        reconciliationPolicy: {
+          wanotifierDeliveryWebhooksSupported: false,
+          reconciliationSource: 'WANotifier Dashboard -> Analytics & Reports -> Notifications',
+        },
+      });
     })
   );
 

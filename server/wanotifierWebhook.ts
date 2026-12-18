@@ -18,26 +18,32 @@ import {
   clearWhatsAppOptOut,
   findRecoverableWebhookEvents,
   findWhatsAppReferralByPhone,
+  normalizePhoneKey,
   recordWhatsAppOptOut,
   syncProviderContactSubscription,
   updateDurableWebhookEventStatus,
   upsertWhatsAppReferral,
   type WebhookEventRow,
 } from './db.ts';
-import { sendWhatsAppNotification } from './whatsapp.ts';
+import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
 import { sanitizeErrorText } from './whatsappHttp.ts';
+
+const DEFAULT_OUTBOUND_WAIT_BUDGET_MS = 6_500;
 
 interface InboundRecoveryPayload {
   phoneKey: string;
   rawPhone: string;
+  recipientName?: string;
   parsedRefId: string;
   optAction: 'opt_out' | 'opt_in' | null;
+  deliveryId?: string;
 }
 
 export interface WaNotifierWebhookDeps {
   getWebhookSecret?: () => string | undefined;
   isProduction?: () => boolean;
   getAppUrl?: () => string | undefined;
+  outboundWaitBudgetMs?: number;
   claimEvent?: typeof claimDurableWebhookEvent;
   updateEventStatus?: typeof updateDurableWebhookEventStatus;
   findRecoverableEvents?: typeof findRecoverableWebhookEvents;
@@ -85,54 +91,252 @@ export function verifyWaNotifierSignature(
   );
 }
 
+function asObjectRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function extractWaNotifierContactObject(
+  payloadRecord: Record<string, unknown>
+): Record<string, unknown> | null {
+  const data = asObjectRecord(payloadRecord.data);
+  // Strictly read current contact state (never previous_contact).
+  return asObjectRecord(data?.contact) ?? asObjectRecord(payloadRecord.contact);
+}
+
+function extractWaNotifierMessageObject(
+  payloadRecord: Record<string, unknown>
+): Record<string, unknown> | null {
+  const data = asObjectRecord(payloadRecord.data);
+  return asObjectRecord(data?.message) ?? asObjectRecord(payloadRecord.message);
+}
+
+function normalizeSubscriptionString(raw: unknown): 'subscribed' | 'unsubscribed' | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'subscribed' || normalized === 'unsubscribed') {
+    return normalized;
+  }
+  return null;
+}
+
 function extractContactSubscriptionStatus(
+  payloadRecord: Record<string, unknown>,
   records: Array<Record<string, unknown>>
 ): 'subscribed' | 'unsubscribed' | null {
+  const contactObj = extractWaNotifierContactObject(payloadRecord);
+  if (contactObj) {
+    const sub =
+      normalizeSubscriptionString(contactObj.subscription) ??
+      normalizeSubscriptionString(contactObj.status);
+    if (sub) return sub;
+  }
+
   for (const record of records) {
-    const raw = record.status;
-    if (typeof raw === 'string') {
-      const normalized = raw.trim().toLowerCase();
-      if (normalized === 'subscribed' || normalized === 'unsubscribed') {
-        return normalized;
-      }
-    }
-    const contact = record.contact;
-    if (contact && typeof contact === 'object' && !Array.isArray(contact)) {
-      const nested = (contact as Record<string, unknown>).status;
-      if (typeof nested === 'string') {
-        const normalized = nested.trim().toLowerCase();
-        if (normalized === 'subscribed' || normalized === 'unsubscribed') {
-          return normalized;
-        }
-      }
+    if (record.previous_contact !== undefined && Object.keys(record).length === 1) continue;
+    const sub =
+      normalizeSubscriptionString(record.subscription) ??
+      normalizeSubscriptionString(record.status);
+    if (sub) return sub;
+    const nestedContact = asObjectRecord(record.contact);
+    if (nestedContact) {
+      const nestedSub =
+        normalizeSubscriptionString(nestedContact.subscription) ??
+        normalizeSubscriptionString(nestedContact.status);
+      if (nestedSub) return nestedSub;
     }
   }
   return null;
 }
 
-async function processInboundMessagePayload(
+function extractWaNotifierContactName(payloadRecord: Record<string, unknown>): string {
+  const contactObj = extractWaNotifierContactObject(payloadRecord);
+  if (!contactObj) return 'Prospect';
+  const first = typeof contactObj.first_name === 'string' ? contactObj.first_name.trim() : '';
+  const last = typeof contactObj.last_name === 'string' ? contactObj.last_name.trim() : '';
+  const full = [first, last].filter(Boolean).join(' ').trim();
+  return full ? full.slice(0, 120) : 'Prospect';
+}
+
+function normalizePhoneFromRecord(
+  record: Record<string, unknown> | null,
+  keys: readonly string[]
+): { phoneKey: string; rawPhone: string } | null {
+  if (!record) return null;
+  for (const key of keys) {
+    const raw = record[key];
+    if (typeof raw === 'string' || (typeof raw === 'number' && Number.isFinite(raw))) {
+      const rawPhone = String(raw).trim();
+      const phoneKey = normalizePhoneKey(rawPhone);
+      if (phoneKey) return { phoneKey, rawPhone };
+    }
+  }
+  return null;
+}
+
+function extractWaNotifierPhone(
+  eventType: string,
+  payloadRecord: Record<string, unknown>,
+  inboundRecords: Array<Record<string, unknown>>
+): { phoneKey: string; rawPhone: string } | null {
+  const contactObj = extractWaNotifierContactObject(payloadRecord);
+  const messageObj = extractWaNotifierMessageObject(payloadRecord);
+
+  if (eventType === 'contact.created' || eventType === 'contact.updated') {
+    const fromContact = normalizePhoneFromRecord(contactObj, [
+      'whatsapp_number',
+      'wa_number',
+      'phone_number',
+      'phone',
+      'whatsapp_phone',
+    ]);
+    if (fromContact) return fromContact;
+  }
+
+  const fromMsg = normalizePhoneFromRecord(messageObj, ['from', 'wa_id', 'phone_number', 'phone']);
+  if (fromMsg) return fromMsg;
+
+  const fromContact = normalizePhoneFromRecord(contactObj, [
+    'whatsapp_number',
+    'wa_number',
+    'phone_number',
+    'phone',
+    'whatsapp_phone',
+  ]);
+  if (fromContact) return fromContact;
+
+  return extractAiSensyPhone(inboundRecords);
+}
+
+function extractWaNotifierMessageId(
+  payloadRecord: Record<string, unknown>,
+  inboundRecords: Array<Record<string, unknown>>
+): string {
+  const msgObj = extractWaNotifierMessageObject(payloadRecord);
+  for (const candidate of [
+    msgObj?.wa_message_id,
+    msgObj?.message_id,
+    msgObj?.id,
+    payloadRecord.wa_message_id,
+    payloadRecord.message_id,
+  ]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim().slice(0, 128);
+    }
+  }
+  return extractAiSensyMessageId(inboundRecords);
+}
+
+function extractWaNotifierMessageTexts(
+  payloadRecord: Record<string, unknown>,
+  inboundRecords: Array<Record<string, unknown>>
+): string[] {
+  const texts: string[] = [];
+  const seen = new Set<string>();
+  const addText = (val: unknown) => {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        texts.push(trimmed);
+      }
+    }
+  };
+
+  const msgObj = extractWaNotifierMessageObject(payloadRecord);
+  if (msgObj) {
+    const nestedMsg = asObjectRecord(msgObj.message);
+    const nestedText = asObjectRecord(msgObj.text);
+    addText(nestedMsg?.body);
+    addText(nestedText?.body);
+    addText(msgObj.body);
+    addText(msgObj.text);
+  }
+
+  for (const fallback of extractAiSensyMessageTexts(inboundRecords)) {
+    addText(fallback);
+  }
+  return texts;
+}
+
+function classifyOutboundOutcome(sendResult: WhatsAppSendResult): {
+  templateSent: boolean;
+  suppressed: boolean;
+  reconciliationRequired: boolean;
+  queuedForRecovery: boolean;
+  eventStatus: 'processed' | 'failed';
+  clearRecoveryPayload: boolean;
+  errorDetails: string | null;
+} {
+  if (sendResult.accepted) {
+    return {
+      templateSent: true,
+      suppressed: false,
+      reconciliationRequired: false,
+      queuedForRecovery: false,
+      eventStatus: 'processed',
+      clearRecoveryPayload: true,
+      errorDetails: null,
+    };
+  }
+
+  if (sendResult.state === 'suppressed_opt_out' || sendResult.state === 'suppressed_no_consent') {
+    return {
+      templateSent: false,
+      suppressed: true,
+      reconciliationRequired: false,
+      queuedForRecovery: false,
+      eventStatus: 'processed',
+      clearRecoveryPayload: true,
+      errorDetails: sendResult.errorCode || sendResult.state,
+    };
+  }
+
+  const errorDetails = sanitizeErrorText(
+    `${sendResult.errorCode || 'OUTBOUND_FAILED'}: ${sendResult.errorMessage || 'Send rejected'}`
+  ).slice(0, 300);
+
+  if (sendResult.state === 'uncertain_timeout' || !sendResult.retryable) {
+    return {
+      templateSent: false,
+      suppressed: false,
+      reconciliationRequired: sendResult.reconciliationRequired,
+      queuedForRecovery: false,
+      eventStatus: 'failed',
+      clearRecoveryPayload: true,
+      errorDetails,
+    };
+  }
+
+  return {
+    templateSent: false,
+    suppressed: false,
+    reconciliationRequired: false,
+    queuedForRecovery: true,
+    eventStatus: 'failed',
+    clearRecoveryPayload: false,
+    errorDetails,
+  };
+}
+
+async function prepareInboundMessageState(
   input: InboundRecoveryPayload,
   deps: {
     upsertReferral: (rawPhone: string, rawRefId: string) => Promise<boolean | void>;
     findReferral: (rawPhone: string) => Promise<string | null>;
     recordOptOut: (rawPhone: string, source?: string, reason?: string) => Promise<boolean | void>;
     clearOptOut: (rawPhone: string) => Promise<boolean | void>;
-    notifyWhatsApp: typeof sendWhatsAppNotification;
-    getAppUrl: () => string | undefined;
   }
 ): Promise<{
   optedOut: boolean;
   effectiveRefId: string;
-  templateSent: boolean;
-  errorDetails: string | null;
 }> {
   if (input.optAction === 'opt_out') {
     await deps.recordOptOut(input.rawPhone, 'inbound_keyword', 'STOP');
     return {
       optedOut: true,
       effectiveRefId: 'OPT_OUT',
-      templateSent: false,
-      errorDetails: null,
     };
   }
 
@@ -150,33 +354,44 @@ async function processInboundMessagePayload(
     }
   }
 
+  return {
+    optedOut: false,
+    effectiveRefId,
+  };
+}
+
+async function dispatchInboundFunnelReply(
+  input: InboundRecoveryPayload,
+  effectiveRefId: string,
+  deps: {
+    notifyWhatsApp: typeof sendWhatsAppNotification;
+    getAppUrl: () => string | undefined;
+  }
+): Promise<ReturnType<typeof classifyOutboundOutcome>> {
+  const recipientName = (input.recipientName || '').trim() || 'Prospect';
   const trackedUrl = buildTrackedFunnelUrl(input.phoneKey, effectiveRefId, deps.getAppUrl());
   const sendResult = await deps.notifyWhatsApp({
     workflow: 'funnel_link_reply',
     destinationPhone: input.phoneKey,
-    recipientName: 'Prospect',
+    recipientName,
+    jobKey: input.deliveryId ? `webhook:wanotifier:${input.deliveryId}` : undefined,
     variables: {
-      recipientName: 'Prospect',
+      recipientName,
       trackedUrl,
     },
   });
 
-  return {
-    optedOut: false,
-    effectiveRefId,
-    templateSent: sendResult.accepted,
-    errorDetails: sendResult.accepted
-      ? null
-      : sanitizeErrorText(
-          `${sendResult.errorCode || 'OUTBOUND_FAILED'}: ${sendResult.errorMessage || 'Send rejected'}`
-        ).slice(0, 300),
-  };
+  return classifyOutboundOutcome(sendResult);
 }
 
 export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {}) {
   const getWebhookSecret = deps.getWebhookSecret ?? (() => process.env.WANOTIFIER_WEBHOOK_SECRET);
   const isProduction = deps.isProduction ?? (() => process.env.NODE_ENV === 'production');
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
+  const outboundWaitBudgetMs = Math.max(
+    50,
+    Math.min(9_000, deps.outboundWaitBudgetMs ?? DEFAULT_OUTBOUND_WAIT_BUDGET_MS)
+  );
   const claimEvent = deps.claimEvent ?? claimDurableWebhookEvent;
   const updateEventStatus = deps.updateEventStatus ?? updateDurableWebhookEventStatus;
   const upsertReferral = deps.upsertWhatsAppReferral ?? upsertWhatsAppReferral;
@@ -244,7 +459,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
 
     const allRecords = collectWebhookRecords(payload);
     const inboundRecords = collectInboundRecords(payload);
-    const messageId = extractAiSensyMessageId(inboundRecords);
+    const messageId = extractWaNotifierMessageId(payloadRecord, inboundRecords);
     const headerDeliveryId = firstHeaderValue(req.headers['x-notifier-delivery-id']);
     const fallbackDigest = rawBody
       ? crypto.createHash('sha256').update(rawBody).digest('hex').slice(0, 32)
@@ -253,23 +468,42 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           .update(JSON.stringify(payload))
           .digest('hex')
           .slice(0, 32);
+    if (!headerDeliveryId) {
+      console.warn(
+        `[WANotifier Webhook] Missing X-Notifier-Delivery-Id header for event=${eventType}; using deterministic fallback key.`
+      );
+    }
     const deliveryId =
       headerDeliveryId || (messageId ? `msg:${messageId}` : `hash:${fallbackDigest}`);
 
-    const phoneCandidate = extractAiSensyPhone(inboundRecords);
-    const { refId: parsedRefId, messageText } = extractAiSensyReferral(inboundRecords);
-    const inboundTexts = extractAiSensyMessageTexts(inboundRecords);
+    const phoneCandidate = extractWaNotifierPhone(eventType, payloadRecord, inboundRecords);
+    const wanotifierTexts = extractWaNotifierMessageTexts(payloadRecord, inboundRecords);
+    const { refId: fallbackRefId, messageText: fallbackMsgText } =
+      extractAiSensyReferral(inboundRecords);
+    let parsedRefId = fallbackRefId;
+    if (parsedRefId === 'DIRECT') {
+      const explicitExtracted = extractAiSensyReferral([{ message: wanotifierTexts }]);
+      if (explicitExtracted.refId !== 'DIRECT') {
+        parsedRefId = explicitExtracted.refId;
+      }
+    }
+    const messageText = wanotifierTexts.join(' ') || fallbackMsgText;
+    const inboundTexts = wanotifierTexts.length > 0 ? wanotifierTexts : extractAiSensyMessageTexts(inboundRecords);
     const optAction = detectInboundOptAction(inboundTexts);
     const isOutboundOrStatus = isNonInboundAiSensyWebhook(allRecords, parsedRefId, messageText);
     const isInboundMessageEvent = eventType === 'message.received' && !isOutboundOrStatus;
+    const contactName = extractWaNotifierContactName(payloadRecord);
+    const contactSubStatus = extractContactSubscriptionStatus(payloadRecord, allRecords);
 
     const recoveryPayload: InboundRecoveryPayload | null =
       isInboundMessageEvent && phoneCandidate
         ? {
             phoneKey: phoneCandidate.phoneKey,
             rawPhone: phoneCandidate.rawPhone,
+            recipientName: contactName,
             parsedRefId,
             optAction,
+            deliveryId,
           }
         : null;
 
@@ -307,7 +541,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
 
     try {
       if (eventType === 'contact.created' || eventType === 'contact.updated') {
-        const subStatus = extractContactSubscriptionStatus(allRecords);
+        const subStatus = contactSubStatus;
         let reactivationBlocked = false;
         if (phoneCandidate && subStatus === 'unsubscribed') {
           await recordOptOut(
@@ -362,28 +596,28 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         return;
       }
 
-      const outcome = await processInboundMessagePayload(
-        {
-          phoneKey: phoneCandidate.phoneKey,
-          rawPhone: phoneCandidate.rawPhone,
-          parsedRefId,
-          optAction,
-        },
-        {
-          upsertReferral,
-          findReferral,
-          recordOptOut,
-          clearOptOut,
-          notifyWhatsApp,
-          getAppUrl,
-        }
-      );
+      const inboundInput: InboundRecoveryPayload = {
+        phoneKey: phoneCandidate.phoneKey,
+        rawPhone: phoneCandidate.rawPhone,
+        recipientName: contactName,
+        parsedRefId,
+        optAction,
+        deliveryId,
+      };
 
-      if (outcome.optedOut) {
+      const stateOutcome = await prepareInboundMessageState(inboundInput, {
+        upsertReferral,
+        findReferral,
+        recordOptOut,
+        clearOptOut,
+      });
+
+      if (stateOutcome.optedOut) {
         await updateEventStatus(claim.id, {
           status: 'processed',
           phoneKey: phoneCandidate.phoneKey,
           refId: 'OPT_OUT',
+          clearRecoveryPayload: true,
         });
         res.status(200).json({
           ok: true,
@@ -395,20 +629,84 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         return;
       }
 
-      await updateEventStatus(claim.id, {
-        status: outcome.templateSent ? 'processed' : 'failed',
-        phoneKey: phoneCandidate.phoneKey,
-        refId: outcome.effectiveRefId,
-        errorDetails: outcome.errorDetails,
+      // Sync contact.subscription="unsubscribed" on inbound messages unless user explicitly sent START/RESTART
+      if (contactSubStatus === 'unsubscribed' && optAction !== 'opt_in') {
+        await recordOptOut(
+          phoneCandidate.rawPhone,
+          'wanotifier_message_received',
+          'contact_status_unsubscribed'
+        );
+        await updateEventStatus(claim.id, {
+          status: 'processed',
+          phoneKey: phoneCandidate.phoneKey,
+          refId: stateOutcome.effectiveRefId,
+          errorDetails: 'RECIPIENT_OPTED_OUT',
+          clearRecoveryPayload: true,
+        });
+        res.status(200).json({
+          ok: true,
+          event: eventType,
+          deliveryId,
+          ref: stateOutcome.effectiveRefId,
+          optedOut: true,
+          templateSent: false,
+          suppressed: true,
+        });
+        return;
+      }
+
+      const sendPromise = dispatchInboundFunnelReply(
+        inboundInput,
+        stateOutcome.effectiveRefId,
+        { notifyWhatsApp, getAppUrl }
+      ).then(async (outcome) => {
+        await updateEventStatus(claim.id, {
+          status: outcome.eventStatus,
+          phoneKey: phoneCandidate.phoneKey,
+          refId: stateOutcome.effectiveRefId,
+          errorDetails: outcome.errorDetails,
+          clearRecoveryPayload: outcome.clearRecoveryPayload,
+        }).catch(() => {});
+        return outcome;
       });
 
+      const budgetResult = await Promise.race([
+        sendPromise.then((outcome) => ({ timedOut: false as const, outcome })),
+        new Promise<{ timedOut: true }>((resolve) =>
+          setTimeout(() => resolve({ timedOut: true }), outboundWaitBudgetMs)
+        ),
+      ]);
+
+      if (budgetResult.timedOut) {
+        // DB state & recovery_payload are safely persisted; acknowledge promptly within 10s limit.
+        void sendPromise.catch((err) => {
+          const errorDetails = sanitizeErrorText((err as Error).message || 'Async outbound failed').slice(0, 300);
+          void updateEventStatus(claim.id, {
+            status: 'failed',
+            errorDetails,
+          }).catch(() => {});
+        });
+        res.status(202).json({
+          ok: true,
+          accepted: true,
+          event: eventType,
+          deliveryId,
+          ref: stateOutcome.effectiveRefId,
+          processingAsync: true,
+        });
+        return;
+      }
+
+      const { outcome } = budgetResult;
       res.status(200).json({
         ok: true,
         event: eventType,
         deliveryId,
-        ref: outcome.effectiveRefId,
+        ref: stateOutcome.effectiveRefId,
         templateSent: outcome.templateSent,
-        ...(outcome.templateSent ? {} : { queuedForRecovery: true }),
+        ...(outcome.suppressed ? { suppressed: true } : {}),
+        ...(outcome.reconciliationRequired ? { reconciliationRequired: true } : {}),
+        ...(outcome.queuedForRecovery ? { queuedForRecovery: true } : {}),
       });
     } catch (err) {
       const errorDetails = sanitizeErrorText((err as Error).message || 'Processing failed').slice(0, 300);
@@ -431,11 +729,19 @@ function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
   const parsedRefId = typeof rec.parsedRefId === 'string' && rec.parsedRefId ? rec.parsedRefId : 'DIRECT';
   const optAction =
     rec.optAction === 'opt_out' || rec.optAction === 'opt_in' ? rec.optAction : null;
+  const recipientName =
+    typeof rec.recipientName === 'string' && rec.recipientName.trim()
+      ? rec.recipientName.trim()
+      : 'Prospect';
+  const deliveryId =
+    typeof rec.deliveryId === 'string' && rec.deliveryId.trim() ? rec.deliveryId.trim() : undefined;
   return {
     phoneKey: rec.phoneKey,
     rawPhone: rec.rawPhone,
+    recipientName,
     parsedRefId,
     optAction,
+    deliveryId,
   };
 }
 
@@ -450,7 +756,6 @@ export async function recoverPendingWaNotifierWebhooks(
   const findReferral = deps.findWhatsAppReferralByPhone ?? findWhatsAppReferralByPhone;
   const recordOptOut = deps.recordOptOut ?? recordWhatsAppOptOut;
   const clearOptOut = deps.clearOptOut ?? clearWhatsAppOptOut;
-  const syncContactSubscription = deps.syncContactSubscription ?? syncProviderContactSubscription;
   const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
 
@@ -473,30 +778,53 @@ export async function recoverPendingWaNotifierWebhooks(
     }
 
     try {
-      const outcome = await processInboundMessagePayload(recoveryInput, {
-        upsertReferral,
-        findReferral,
-        recordOptOut,
-        clearOptOut,
-        notifyWhatsApp,
-        getAppUrl,
-      });
+      const stateOutcome = await prepareInboundMessageState(
+        {
+          ...recoveryInput,
+          deliveryId: recoveryInput.deliveryId || row.delivery_id,
+        },
+        {
+          upsertReferral,
+          findReferral,
+          recordOptOut,
+          clearOptOut,
+        }
+      );
 
-      if (outcome.optedOut || outcome.templateSent) {
+      if (stateOutcome.optedOut) {
         await updateEventStatus(row.id, {
           status: 'processed',
           phoneKey: recoveryInput.phoneKey,
-          refId: outcome.effectiveRefId,
+          refId: 'OPT_OUT',
           errorDetails: null,
+          clearRecoveryPayload: true,
         });
         recovered += 1;
-      } else {
-        await updateEventStatus(row.id, {
-          status: 'failed',
-          phoneKey: recoveryInput.phoneKey,
-          refId: outcome.effectiveRefId,
-          errorDetails: outcome.errorDetails,
-        });
+        continue;
+      }
+
+      const outcome = await dispatchInboundFunnelReply(
+        {
+          ...recoveryInput,
+          deliveryId: recoveryInput.deliveryId || row.delivery_id,
+        },
+        stateOutcome.effectiveRefId,
+        {
+          notifyWhatsApp,
+          getAppUrl,
+        }
+      );
+
+      await updateEventStatus(row.id, {
+        status: outcome.eventStatus,
+        phoneKey: recoveryInput.phoneKey,
+        refId: stateOutcome.effectiveRefId,
+        errorDetails: outcome.errorDetails,
+        clearRecoveryPayload: outcome.clearRecoveryPayload,
+      });
+
+      if (outcome.templateSent) {
+        recovered += 1;
       }
     } catch (err) {
       await updateEventStatus(row.id, {
