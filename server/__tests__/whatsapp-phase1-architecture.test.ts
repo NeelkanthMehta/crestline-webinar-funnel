@@ -1023,15 +1023,18 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       }
       if (/INSERT INTO leads/i.test(text)) {
         const created = addLead({
-          name: String(params[0]),
-          phone: String(params[1]),
-          email: params[2] ? String(params[2]) : null,
-          ref_id: params[10] ? String(params[10]) : 'DIRECT',
-          session_id: params[12] ? String(params[12]) : null,
-          assigned_downline_id: params[15] === null ? null : Number(params[15]),
+          session_id: params[0] ? String(params[0]) : null,
+          name: String(params[1]),
+          phone: String(params[7]),
+          email: params[8] ? String(params[8]) : null,
+          ref_id: params[9] ? String(params[9]) : 'DIRECT',
+          assigned_downline_id: params[12] === null ? null : Number(params[12]),
           whatsapp_opt_in: params[19] as boolean | null,
-          whatsapp_consent_source: params[20] ? String(params[20]) : null,
-          whatsapp_consent_at: params[21] ? String(params[21]) : null,
+          whatsapp_consent_at: params[20] ? String(params[20]) : null,
+          whatsapp_consent_source: params[21] ? String(params[21]) : null,
+          whatsapp_opt_out: Boolean(params[24]),
+          whatsapp_opt_out_at: params[25] ? String(params[25]) : null,
+          whatsapp_suppressed: Boolean(params[26]),
           nudge_anchor_at: params[27] ? String(params[27]) : isoNow(),
         });
         return { rows: [{ id: created.id }] as unknown as T[], rowCount: 1 };
@@ -1053,7 +1056,7 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         }
         return { rows: [], rowCount: 1 };
       }
-      if (/INSERT INTO funnel_sessions/i.test(text)) {
+      if (/INSERT INTO (funnel_sessions|telemetry_events)/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }
       if (/SELECT ref_id FROM whatsapp_referrals WHERE phone_key = \$1/i.test(text)) {
@@ -1343,6 +1346,16 @@ describe('Phase 1 Section A: 3-stage Nudge sequence', () => {
         recordConsent: (input, runner) => recordLeadConsentAtCapture(input, runner ?? db.runner),
         withTransaction: async (fn) => fn(db.runner),
         sendWhatsAppNotification: service.sendNotification,
+        lookupExistingNudgeAnchor: async (pk) => {
+          const hit = db.leads.find(
+            (l) =>
+              normalizePhoneKey(l.phone) === pk &&
+              l.booking_status === 'lead' &&
+              !l.nudge_cancelled_at &&
+              !l.booking_cancelled_at
+          );
+          return hit ? hit.nudge_anchor_at || hit.created_at : null;
+        },
         scheduleNudges: (leadInput) => scheduleLeadNudgeSequence(leadInput, { runner: db.runner }),
       })
     );
@@ -1572,7 +1585,9 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       (webLeadCall.body.variables as Record<string, unknown>).joinUrl,
       'https://webinar.gg/room/w1?token=secret-user-token'
     );
-    const dlFinalJob = db.jobs.find((j) => j.workflow === 'crestline_reminder_final_dl');
+    const dlFinalJob = db.jobs.find(
+      (j) => j.workflow === 'crestline_reminder_final_dl' && j.job_key.includes(':webinar:w1:')
+    );
     assert.ok(dlFinalJob);
     const dlFinalVars = parseJobPayload(dlFinalJob.payload).variables;
     assert.equal(dlFinalVars.joinUrl, 'https://webinar.gg/room/w1');

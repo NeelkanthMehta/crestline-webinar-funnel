@@ -28,6 +28,24 @@ services:
         value: "funnel_link_reply"
       - key: AISENSY_ALERT_CAMPAIGN
         value: "downline_lead_alert"
+      - key: AISENSY_NUDGE_01_CAMPAIGN
+        value: "crestline_nudge_01_gentle"
+      - key: AISENSY_NUDGE_02_CAMPAIGN
+        value: "crestline_nudge_02_interest"
+      - key: AISENSY_NUDGE_03_CAMPAIGN
+        value: "crestline_nudge_03_action"
+      - key: AISENSY_BOOKING_LEAD_CAMPAIGN
+        value: "crestline_booking_confirmation_lead"
+      - key: AISENSY_BOOKING_DL_CAMPAIGN
+        value: "crestline_booking_confirmation_dl"
+      - key: AISENSY_REMINDER_BOOKING_CAMPAIGN
+        value: "crestline_reminder_booking"
+      - key: AISENSY_REMINDER_EVENT_DAY_CAMPAIGN
+        value: "crestline_reminder_event_day"
+      - key: AISENSY_REMINDER_FINAL_LEAD_CAMPAIGN
+        value: "crestline_reminder_final_lead"
+      - key: AISENSY_REMINDER_FINAL_DL_CAMPAIGN
+        value: "crestline_reminder_final_dl"
       - key: AISENSY_NUDGE_CAMPAIGN
         value: "video_dropoff_nudge"
       - key: AISENSY_BOOKING_CAMPAIGN
@@ -41,6 +59,24 @@ services:
       - key: WANOTIFIER_FUNNEL_WEBHOOK_URL
         sync: false
       - key: WANOTIFIER_ALERT_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_NUDGE_01_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_NUDGE_02_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_NUDGE_03_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_BOOKING_DL_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL
         sync: false
       - key: WANOTIFIER_BOOKING_WEBHOOK_URL
         sync: false

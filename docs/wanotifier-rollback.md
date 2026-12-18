@@ -26,7 +26,7 @@ Execute rollback immediately if any of the following occur after cutover and can
 1. Open Render -> `crestline-webinar-funnel` -> **Environment**.
 2. Confirm retained AiSensy variables are still populated:
    - `AISENSY_API_KEY`
-   - `AISENSY_FUNNEL_CAMPAIGN`, `AISENSY_ALERT_CAMPAIGN`, `AISENSY_BOOKING_CAMPAIGN`, `AISENSY_NUDGE_CAMPAIGN`, `AISENSY_REMINDER_CAMPAIGN`
+   - All `AISENSY_*_CAMPAIGN` variables (both Phase 1 `AISENSY_NUDGE_01_CAMPAIGN`..`AISENSY_REMINDER_FINAL_DL_CAMPAIGN` and legacy rollback campaigns `AISENSY_FUNNEL_CAMPAIGN`, `AISENSY_ALERT_CAMPAIGN`, `AISENSY_BOOKING_CAMPAIGN`, `AISENSY_NUDGE_CAMPAIGN`, `AISENSY_REMINDER_CAMPAIGN`)
 3. Change:
    ```env
    WHATSAPP_PROVIDER="aisensy"

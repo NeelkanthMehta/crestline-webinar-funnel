@@ -22,7 +22,7 @@ Every claim in this contract explicitly distinguishes between four verification 
 
 ---
 
-## 1. Notification API (5 Crestline Workflows)
+## 1. Notification API (11 Phase 1 Crestline Workflows + 3 Legacy Fallbacks)
 
 ### 1.1 Documented Notification API Rules
 
@@ -35,24 +35,34 @@ Every claim in this contract explicitly distinguishes between four verification 
 - Triggering a notification also **creates or updates the contact** in WANotifier.
 
 **Verified through automated tests:**
-- `server/whatsappTemplates.ts`, `server/wanotifier.ts`, and `server/wanotifierConfigValidator.ts` enforce **5 independent notification URLs** (`WANOTIFIER_FUNNEL_WEBHOOK_URL`, `WANOTIFIER_ALERT_WEBHOOK_URL`, `WANOTIFIER_BOOKING_WEBHOOK_URL`, `WANOTIFIER_NUDGE_WEBHOOK_URL`, `WANOTIFIER_REMINDER_WEBHOOK_URL`) and reject duplicate URLs across workflows.
+- `server/whatsappTemplates.ts`, `server/wanotifier.ts`, and `server/wanotifierConfigValidator.ts` enforce **11 independent Phase 1 notification URLs** (and validate any configured optional legacy URLs) and reject duplicate URLs across workflows.
 - `server/wanotifier.ts` and `server/wanotifierConfigValidator.ts` fail safely before any HTTP request (`TEMPLATE_PARAM_COUNT_MISMATCH`, `rejected_permanent`) if a workflow's configured template variable count (`WANOTIFIER_*_PARAM_COUNT` or `WANOTIFIER_*_VAR_KEYS`) does not match the values supplied by Crestline code.
+- **No `REPLAY` or `JOIN` workflows exist in Phase 1** (`JOIN` is deferred to Phase 2).
 
 **Still awaiting account-side evidence:**
-- Exact generated `Default` JSON payload keys (and whether `recipients` is an object vs. array, or `wa_number` vs. `whatsapp_number`) for each of the 5 templates inside the live WANotifier UI.
+- Exact generated `Default` JSON payload keys (and whether `recipients` is an object vs. array, or `wa_number` vs. `whatsapp_number`) for each template inside the live WANotifier UI.
 - Exact `Custom` mapping screenshots ("Listen to incoming request") if `WANOTIFIER_PAYLOAD_MODE="custom"` is used.
 - Exact synchronous HTTP response schema returned by a unique Transactional Notification URL (`200`/`201` body, whether `wamid`/`message_id` is returned synchronously, and `4xx` error body).
 - Whether notification webhook URLs share the REST `/api/v1/*` 300 req/min limit or have a separate throttle.
 
 ### 1.2 Per-Workflow Matrix
 
-| Workflow | Notification URL Env Var | Code-Supplied Params (Order) | Param Count Env Var | Verification Status |
-| :--- | :--- | :--- | :--- | :--- |
-| `funnel_link_reply` | `WANOTIFIER_FUNNEL_WEBHOOK_URL` | `['Prospect' or contactName, trackedUrl]` (2) | `WANOTIFIER_FUNNEL_PARAM_COUNT` | Code & tests verified; live notification URL + template mapping awaiting account evidence |
-| `downline_lead_alert` | `WANOTIFIER_ALERT_WEBHOOK_URL` | `[leadName, age, location]` (3) | `WANOTIFIER_ALERT_PARAM_COUNT` | Code & tests verified; live notification URL + template mapping awaiting account evidence |
-| `booking_confirmed` | `WANOTIFIER_BOOKING_WEBHOOK_URL` | `[recipientName, sessionTimeLabel, actionUrl]` (3) | `WANOTIFIER_BOOKING_PARAM_COUNT` | Code & tests verified; live notification URL + template mapping awaiting account evidence |
-| `video_dropoff_nudge` | `WANOTIFIER_NUDGE_WEBHOOK_URL` | `[leadName]` (1 in current code) | `WANOTIFIER_NUDGE_PARAM_COUNT` | **Template discrepancy flagged:** owner template copy shows 2 vars (`{{1}}`, `{{2}}`); code supplies 1. Set `WANOTIFIER_NUDGE_PARAM_COUNT` & align before enabling cron |
-| `session_reminder` | `WANOTIFIER_REMINDER_WEBHOOK_URL` | `[recipientName, sessionTimeLabel, joinUrl]` (3) | `WANOTIFIER_REMINDER_PARAM_COUNT` | Code & tests verified; live notification URL + template mapping awaiting account evidence |
+| Workflow | Meta Category | Recipient Role | Notification URL Env Var | Code-Supplied Params (Order) | Param Count Env Var | Verification Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `funnel_link_reply` | Utility | Inbound Contact | `WANOTIFIER_FUNNEL_WEBHOOK_URL` | `[recipientName, trackedUrl]` (2) | `WANOTIFIER_FUNNEL_PARAM_COUNT` | Code & tests verified; live URL + mapping awaiting account evidence |
+| `downline_lead_alert` | Utility | Downline Leader (DL) | `WANOTIFIER_ALERT_WEBHOOK_URL` | `[leadName, age, location]` (3) | `WANOTIFIER_ALERT_PARAM_COUNT` | Code & tests verified; live URL + mapping awaiting account evidence |
+| `crestline_nudge_01_gentle` | Marketing | Unbooked Lead (30m) | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `[firstName, resumeUrl]` (2) | `WANOTIFIER_NUDGE_01_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_nudge_02_interest` | Marketing | Unbooked Lead (24h) | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `[firstName, resumeUrl]` (2) | `WANOTIFIER_NUDGE_02_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_nudge_03_action` | Marketing | Unbooked Lead (48h) | `WANOTIFIER_NUDGE_03_WEBHOOK_URL` | `[firstName, resumeUrl]` (2) | `WANOTIFIER_NUDGE_03_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_booking_confirmation_lead` | Utility | Booked Lead | `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` | `[leadName, eventDate, eventTime, venueOrMode, joinUrl]` (5) | `WANOTIFIER_BOOKING_LEAD_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_booking_confirmation_dl` | Utility | Responsible DL | `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` | `[participantName, participantMobile, participantEmail, eventName, eventDateTime, bookingRef]` (6) | `WANOTIFIER_BOOKING_DL_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_reminder_booking` | Utility | Booked Lead | `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` | `[leadName, eventDate, eventTime, joinUrl]` (4) | `WANOTIFIER_REMINDER_BOOKING_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_reminder_event_day` | Utility | Booked Lead | `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` | `[leadName, eventDate, eventTime, joinUrl]` (4) | `WANOTIFIER_REMINDER_EVENT_DAY_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_reminder_final_lead` | Utility | Booked Lead (T-60m) | `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` | `[leadName, eventDate, eventTime, joinUrl]` (4) | `WANOTIFIER_REMINDER_FINAL_LEAD_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_reminder_final_dl` | Utility | Responsible DL (T-60m) | `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` | `[eventDate, eventTime, participantCount, joinUrl]` (4) | `WANOTIFIER_REMINDER_FINAL_DL_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `booking_confirmed` *(legacy)* | Utility | Booked Lead | `WANOTIFIER_BOOKING_WEBHOOK_URL` | `[recipientName, sessionTimeLabel, actionUrl]` (3) | `WANOTIFIER_BOOKING_PARAM_COUNT` | Legacy fallback preserved |
+| `video_dropoff_nudge` *(legacy)* | Marketing | Unbooked Lead | `WANOTIFIER_NUDGE_WEBHOOK_URL` | `[leadName, resumeUrl]` (2 — discrepancy resolved) | `WANOTIFIER_NUDGE_PARAM_COUNT` | Code/validator/tests aligned on 2 params |
+| `session_reminder` *(legacy)* | Utility | Booked Lead | `WANOTIFIER_REMINDER_WEBHOOK_URL` | `[recipientName, sessionTimeLabel, joinUrl]` (3) | `WANOTIFIER_REMINDER_PARAM_COUNT` | Legacy fallback preserved |
 
 ---
 

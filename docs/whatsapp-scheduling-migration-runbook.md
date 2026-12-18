@@ -1,7 +1,9 @@
 # PostgreSQL WhatsApp Scheduling Migration & Rollback Runbook
 
-**Architecture:** PostgreSQL + `GET /api/cron/run` own all reminder and follow-up schedules (`whatsapp_outbound_jobs`, `whatsapp_message_logs`, `leads`, `webinar_registrations`). Zero scheduled jobs live inside WANotifier or AiSensy.  
-**Related Migration Script:** [`scripts/migrate-whatsapp-jobs.ts`](../scripts/migrate-whatsapp-jobs.ts) (`npm run db:migrate:jobs`)
+**Architecture:** PostgreSQL + `GET /api/cron/run` own all reminder and follow-up schedules (`whatsapp_outbound_jobs`, `whatsapp_message_logs`, `leads`, `webinar_registrations`). Zero scheduled jobs live inside WANotifier or AiSensy. All calendar-day logic evaluates in `Asia/Kolkata` (IST) and stores UTC `TIMESTAMPTZ`.  
+**Related Migration Scripts:**
+- [`scripts/migrate-whatsapp-jobs.ts`](../scripts/migrate-whatsapp-jobs.ts) (`npm run db:migrate:jobs`)
+- [`scripts/migrate-whatsapp-phase1.ts`](../scripts/migrate-whatsapp-phase1.ts) (`npm run db:migrate:phase1`)
 
 ---
 
@@ -10,61 +12,65 @@
 1. **`whatsapp_outbound_jobs` (PostgreSQL Transactional Outbox)**
    - Enforces `UNIQUE(job_key)` per logical communication:
      - `downline_lead_alert:lead:<leadId>`
-     - `booking_confirmed:lead:<leadId>:cal:<uid>` / `:webinar:<webinarId>`
-     - `video_dropoff_nudge:lead:<leadId>`
-     - `session_reminder:lead:<leadId>:24h` / `:1h`
-     - `session_reminder:webinar:<registrationId>:24h` / `:1h`
-   - Tracks `workflow`, `lead_id`, `webinar_registration_id`, `phone_key`, `destination_phone`, `provider`, `provider_message_id`, `attempts`, `max_attempts`, `next_attempt_at`, `locked_at`, `status`, `last_http_status`, `last_error_code`, `last_error_message`, `accepted_at`, and `reconciled_at`.
+     - `crestline_nudge_01_gentle:lead:<leadId>`, `crestline_nudge_02_interest:lead:<leadId>`, `crestline_nudge_03_action:lead:<leadId>`
+     - `crestline_booking_confirmation_lead:lead:<leadId>:<bookingKeySuffix>`
+     - `crestline_booking_confirmation_dl:dl:<dlId>:lead:<leadId>:<bookingKeySuffix>`
+     - `crestline_reminder_booking:<scopePrefix>:<istDateKey>`
+     - `crestline_reminder_event_day:<scopePrefix>:<istDateKey>`
+     - `crestline_reminder_final_lead:<scopePrefix>`
+     - `crestline_reminder_final_dl:dl:<dlId>:(lead:<leadId>:cal:<sec>|webinar:<webinarId>:<sec>)`
+   - Phase 1 columns added safely (`ADD COLUMN IF NOT EXISTS`): `downline_id`, `scheduled_for`, `expires_at`, `cancelled_at`, `cancel_reason`.
+   - Phase 1 status `'cancelled'` added alongside `pending`, `processing`, `accepted`, `failed_retryable`, `dead_letter`, `uncertain_timeout`, `suppressed`.
+   - Phase 1 columns added to `leads` (`booking_cancelled_at`, `booking_event_name`, `nudge_anchor_at`, `nudge_stage_sent`, `nudge_cancelled_at`, `last_morning_reminder_date`), `webinar_registrations` (`status`, `cancelled_at`, `last_morning_reminder_date`), and `whatsapp_message_logs` (`downline_id`, `sent_ist_date`), with indexes for scheduling, same-day morning deduplication, and cancellation queries.
 2. **Preserved Legacy Flags on `leads` & `webinar_registrations`**
-   - `leads.dropoff_nudge_sent`, `leads.reminder_24h_sent`, `leads.reminder_1h_sent`, `webinar_registrations.reminder_24h_sent`, `webinar_registrations.reminder_1h_sent` continue to function identically and are atomically synced when outbox jobs reach `accepted`.
+   - `leads.dropoff_nudge_sent`, `leads.nudge_stage_sent`, `leads.last_morning_reminder_date`, `leads.reminder_24h_sent`, `leads.reminder_1h_sent`, `webinar_registrations.reminder_24h_sent`, `webinar_registrations.reminder_1h_sent`, and `webinar_registrations.last_morning_reminder_date` remain synced when outbox jobs reach `accepted`.
    - Before processing due schedules on each cron tick, `/api/cron/run`:
      1. Converts stale `processing` locks (`> 5 minutes`) into `uncertain_timeout` (`PROCESSING_INTERRUPTED`) so interrupted sends are reconciled instead of blindly resent.
      2. Reconciles any legacy sent flags that are still `FALSE` for already-`accepted` jobs (`reconcileAcceptedJobFlags()`).
-     3. Retries due `failed_retryable` / `pending` jobs with bounded exponential backoff (`60s, 120s, 240s, 480s`, max 5 attempts) using the currently configured `WHATSAPP_PROVIDER`.
-     4. Processes due 30-min drop-off nudges and 24h/1h Cal ID + Webinar.gg reminders.
+     3. Evaluates due pending/`failed_retryable` outbox jobs with live expiry, booking confirmation, same-day/preceding-day IST morning reminder suppression, and DL participant count refresh.
+     4. Discovers eligible unbooked 3-stage nudge leads (`30m`, `24h`, `48h`) and Cal ID / Webinar.gg bookings cleanly.
 
 ---
 
 ## 2. Pre-Cutover Migration Procedure (AiSensy -> WANotifier)
 
-Run these steps cleanly with **no production traffic cutover yet** until Step 5:
+Run these steps in order with **no production provider cutover yet** (`WHATSAPP_PROVIDER` stays `"aisensy"`):
 
-1. **Apply Additive PostgreSQL Migrations (While still on `WHATSAPP_PROVIDER=aisensy`):**
+1. **Back Up PostgreSQL Snapshot** before running schema migrations.
+2. **Apply Additive PostgreSQL Migrations in Order (Backward-Compatible & Idempotent):**
    ```bash
+   npm run db:init
    npm run db:migrate:webhooks
    npm run db:migrate:consent
    npm run db:migrate:jobs
+   npm run db:migrate:phase1
    ```
-   *(Alternatively, `npm run db:init` executes all idempotent `CREATE TABLE IF NOT EXISTS` / `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` statements.)*
-2. **Verify Compliance & Consent Backfill:**
+   All Phase 1 migrations use `ADD COLUMN IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`, preserve existing AiSensy history and consent data, and are safe to re-run.
+3. **Verify Compliance & Consent Backfill:**
    - Run AiSensy verified opt-in / opt-out reconciliation if applicable (`npm run db:reconcile:consent -- --file=... --dry-run` first).
    - Confirm no legacy `NULL` consent leads were marked opted in.
-3. **Configure WANotifier Environment Variables in Render (Keep `WHATSAPP_PROVIDER="aisensy"` during setup):**
-   - Set `WANOTIFIER_PAYLOAD_MODE` (`custom` recommended), `WANOTIFIER_WEBHOOK_SECRET`, and the five `WANOTIFIER_*_WEBHOOK_URL` variables.
+4. **Configure Environment Variables in Render (Keep `WHATSAPP_PROVIDER="aisensy"` during setup):**
+   - Set `AISENSY_NUDGE_01_CAMPAIGN`..`AISENSY_REMINDER_FINAL_DL_CAMPAIGN` if Phase 1 templates are active on AiSensy.
+   - Set `WANOTIFIER_PAYLOAD_MODE` (`custom` recommended), `WANOTIFIER_WEBHOOK_SECRET`, and all 11 Phase 1 `WANOTIFIER_*_WEBHOOK_URL` variables (+ `PARAM_COUNT` guards).
    - Run config validation cleanly:
      ```bash
      npm run config:validate:wanotifier
      ```
-4. **Configure WANotifier Inbound Webhook:**
+5. **Configure WANotifier Inbound Webhook:**
    - Point WANotifier webhook URL to `https://<your-domain>/api/webhooks/wanotifier` with `WANOTIFIER_WEBHOOK_SECRET` and events `message.received`, `contact.created`, `contact.updated`.
-5. **Cut Over Outbound Provider:**
+6. **Cut Over Outbound Provider (Only After Live Verification):**
    - Wait for `/api/cron/run` advisory lock to finish if active, then update `WHATSAPP_PROVIDER="wanotifier"` in Render environment variables and restart/redeploy.
-   - Keep `POST /api/webhooks/aisensy` intact until inbound traffic stabilization is confirmed.
+   - Keep `POST /api/webhooks/aisensy` and AiSensy credentials intact until inbound & outbound traffic stabilization is confirmed.
 
 ---
 
-## 3. Rollback Procedure (WANotifier -> AiSensy)
+## 3. Rollback Considerations (Schema & Provider)
 
-If WANotifier experiences an outage, template rejection, or webhook mismatch after cutover:
-
-1. **Immediate Switch Back to AiSensy:**
+1. **Immediate Provider Rollback (`WANOTIFIER` -> `AISENSY`):**
    - Change `WHATSAPP_PROVIDER="aisensy"` in Render and redeploy/restart.
-   - **Zero Duplicate Guarantees:** Any message already marked `status = 'accepted'` under `provider = 'wanotifier'` inside `whatsapp_outbound_jobs` retains its `UNIQUE(job_key)` lock and legacy sent flag (`dropoff_nudge_sent` / `reminder_24h_sent` / `reminder_1h_sent`). AiSensy **will not** resend already-accepted nudges, booking confirmations, alerts, or reminders.
-   - Any `failed_retryable` jobs queued during a brief WANotifier outage will automatically retry using `aisensy` on the next `/api/cron/run`.
-2. **Inspect & Reconcile Uncertain Timeouts:**
-   - Query `GET /api/admin/whatsapp-jobs?status=uncertain_timeout` (with Admin Bearer token).
-   - Check the WANotifier dashboard (`Analytics & Reports > Notifications`) for each flagged recipient:
-     - If WANotifier actually sent it -> `POST /api/admin/whatsapp-jobs/:id/reconcile` with `{"action":"confirm_sent"}` (prevents AiSensy resend and syncs lead flags).
-     - If WANotifier never received/sent it -> `POST /api/admin/whatsapp-jobs/:id/reconcile` with `{"action":"requeue_retry"}` so `/api/cron/run` retries safely under `aisensy`.
-3. **Keep Consent & Opt-Outs Synced:**
-   - Never drop `whatsapp_consents`, `whatsapp_opt_outs`, `webhook_events`, or `whatsapp_outbound_jobs` during rollback. All Phase 6 consent gates remain enforced under `aisensy`.
+   - **Zero Duplicate Guarantees:** Any message already marked `status = 'accepted'` under `provider = 'wanotifier'` inside `whatsapp_outbound_jobs` retains its `UNIQUE(job_key)` lock and legacy sent flag (`dropoff_nudge_sent` / `nudge_stage_sent` / `last_morning_reminder_date` / `reminder_24h_sent` / `reminder_1h_sent`). AiSensy **will not** resend already-accepted messages.
+2. **Database Schema Rollback Considerations:**
+   - Phase 1 columns are strictly additive (`NULL`/default-populated) and do not remove or alter existing columns; prior application code ignores them safely, so no destructive `DROP COLUMN` is required during an emergency rollback.
+   - Never drop `whatsapp_consents`, `whatsapp_opt_outs`, `webhook_events`, `whatsapp_outbound_jobs`, or `whatsapp_message_logs` during rollback.
+3. **Inspect & Reconcile Uncertain Timeouts:**
+   - Query `GET /api/admin/whatsapp-jobs?status=uncertain_timeout` (with Admin Bearer token) and reconcile via `POST /api/admin/whatsapp-jobs/:id/reconcile` (`confirm_sent` or `requeue_retry`).

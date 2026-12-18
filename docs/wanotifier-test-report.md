@@ -15,10 +15,12 @@ This report separates results into four categories:
 3. **Verified through actual WANotifier account testing:** **0 tests executed against a live WANotifier account** (no account credentials, live notification URLs, or live WABA available in this environment).
 4. **Still awaiting account-side evidence:** Listed in Section 4 below.
 
-**Automated Commands Executed (after final edits):**
-- `npm run lint` (`tsc --noEmit`) — Exit Code **`0`**
-- `npm run build` (`vite build`, 2266 modules transformed into `dist/`) — Exit Code **`0`**
-- `npm test` (`node --test server/__tests__/*.test.ts`) — **64/64 tests passed across 19 suites** (`0` failed, `0` skipped, `0` cancelled)
+**Automated Commands & Test Instructions:**
+- Typecheck: `npm run lint` (`tsc --noEmit`)
+- Production UI build: `npm run build` (`vite build`)
+- Config validator: `npm run config:validate:wanotifier`
+- Full test suite (mocked harnesses): `npm test` (`node --test server/__tests__/*.test.ts`)
+- Phase 1 architecture suite specifically: `node --test server/__tests__/whatsapp-phase1-architecture.test.ts`
 
 ---
 
@@ -26,14 +28,14 @@ This report separates results into four categories:
 
 | Category | Scenarios Covered | Suite Evidence | Status |
 | :--- | :--- | :--- | :--- |
-| **Official Webhook Payloads** | `message.received` (`data.message.to/from/direction/wa_message_id/message.body/message_type/created_datetime` + `data.contact.first_name/last_name/whatsapp_number/subscription`); `contact.created` (`whatsapp_number`, `subscription`, `attributes`); `contact.updated` (`data.contact` + `data.previous_contact` ignored) | `wanotifier-webhook.test.ts` | **PASS (Mocked)** |
-| **Webhook Auth & Raw Body** | Valid lowercase/uppercase hex `X-Notifier-Signature`, invalid `401`, missing `401`, missing prod secret `503`, malformed signed JSON `400`, unsupported events & outbound echoes `ignored` | `wanotifier-webhook.test.ts` | **PASS (Mocked)** |
-| **Retry & Delivery ID Idempotency** | Duplicate `X-Notifier-Delivery-Id` (`200 { duplicate: true }`), retry with same ID after `500` DB failure re-claims & processes, missing `X-Notifier-Delivery-Id` deterministic fallback dedup, bounded `202` acknowledgement under slow outbound provider (`<10s` limit) | `wanotifier-webhook.test.ts` | **PASS (Mocked)** |
-| **Consent, Opt-Out & Suppression** | `STOP`/`UNSUBSCRIBE` opt-out without outbound reply, duplicate `STOP` preserves original `opted_out_at`, unsubscribed `message.received` & `contact.updated` suppression, non-reactivation on `subscribed`, web consent checks | `wanotifier-webhook.test.ts`, `consent-compliance.test.ts`, `whatsapp-consent-db.test.ts` | **PASS (Mocked)** |
-| **Notification API & Param Validation** | 5 independent notification URLs (`custom` and `default` modes), missing notification URL (`MISSING_WORKFLOW_WEBHOOK_URL`), `video_dropoff_nudge` `TEMPLATE_PARAM_COUNT_MISMATCH` (`WANOTIFIER_NUDGE_PARAM_COUNT=2` & mismatched `VAR_KEYS`) fails with `0` HTTP calls | `wanotifier-outbound.test.ts`, `wanotifier-config-validator.test.ts`, `whatsapp-abstraction.test.ts` | **PASS (Mocked)** |
-| **Provider Failure Modes** | HTTP `400` (`132000` / `VALIDATION_ERROR`), `401`/`403` permanent auth error, `429` rate limit retry, `500` transient recovery, `AbortError` timeout (`uncertain_timeout`, no blind retry), URL/token redaction | `wanotifier-outbound.test.ts`, `whatsapp-abstraction.test.ts`, `whatsapp-consent-db.test.ts` | **PASS (Mocked)** |
-| **Honest Delivery Status Separation** | `deriveWhatsAppDeliveryStages` separates Attempted, Provider Accepted, Message Sent (`null` unless manual confirm), Delivered (`null`), Read (`null`), and Failed | `wanotifier-outbound.test.ts` | **PASS (Unit)** |
-| **End-to-End Business & Scheduling** | Inbound referral -> `leadCapture` (`sponsor_lock`) -> Cal ID / Webinar.gg `booking_confirmed` -> 30m nudge -> 24h & 1h reminders -> crash recovery -> AiSensy rollback safety | `wanotifier-regression-e2e.test.ts`, `durable-scheduling.test.ts`, `aisensy-webhook.test.ts`, `e2e-referral-journey.test.ts` | **PASS (Mocked)** |
+| **Phase 1 Nudge Sequence** | Nudge 1 (30m), Nudge 2 (24h), Nudge 3 (48h), booking cancellation, timestamp preservation on repeat submit, stale/superseded guards, `STOP` marketing suppression, `video_dropoff_nudge` 2-param alignment | `whatsapp-phase1-architecture.test.ts`, `durable-scheduling.test.ts` | **PASS (Mocked)** |
+| **Phase 1 Booking & DL Isolation** | Lead (`crestline_booking_confirmation_lead`) vs individual DL (`crestline_booking_confirmation_dl`), missing/invalid DL safety, Cal ID vs Webinar.gg join URLs, token stripping on DL, independent Lead vs DL consent/`STOP` | `whatsapp-phase1-architecture.test.ts`, `wanotifier-regression-e2e.test.ts` | **PASS (Mocked)** |
+| **Phase 1 IST Reminders & Reconciliation** | Next-day & alternate-day 09:00 AM IST (`D>2`), event-day 09:00 AM IST + preceding-day & same-day duplicate guards, after-9AM same-day skip, late-night/midnight IST crossing, T-60m Lead & DL (participant count, zero PII), reschedule & cancel | `whatsapp-phase1-architecture.test.ts` | **PASS (Mocked)** |
+| **Official Webhook Payloads & Auth** | `message.received`, `contact.created`, `contact.updated`, raw-body HMAC-SHA256 verification, replay dedup on `X-Notifier-Delivery-Id`, `STOP`/`START` + outbound suppression | `wanotifier-webhook.test.ts`, `whatsapp-phase1-architecture.test.ts` | **PASS (Mocked)** |
+| **Consent, Opt-Out & Compliance** | Marketing & transactional Lead consent vs DL opt-out checks, `STOP` suppression, non-reactivation on `subscribed` webhooks | `consent-compliance.test.ts`, `whatsapp-consent-db.test.ts` | **PASS (Mocked)** |
+| **Notification API & Param Validation** | 11 independent Phase 1 notification URLs (+ 3 legacy fallbacks) in `custom`/`default` modes, duplicate URL & `TEMPLATE_PARAM_COUNT_MISMATCH` (`0` HTTP calls) | `wanotifier-outbound.test.ts`, `wanotifier-config-validator.test.ts`, `whatsapp-abstraction.test.ts` | **PASS (Mocked)** |
+| **Reliability & Crash Recovery** | Concurrent cron runs, stale `processing` lock recovery, transient retry backoff, `AbortError` `uncertain_timeout` safety without auto-resend | `whatsapp-phase1-architecture.test.ts`, `durable-scheduling.test.ts` | **PASS (Mocked)** |
+| **Phase 1 Scope Protection** | Verified zero `REPLAY` or `JOIN` workflows/templates exist and inbound `REPLAY`/`JOIN` keywords trigger zero replay/join sends | `whatsapp-phase1-architecture.test.ts` | **PASS (Mocked)** |
 
 ---
 
@@ -46,12 +48,12 @@ This report separates results into four categories:
 - Messaging API (`POST /api/v1/messages`) is limited to an active 24-hour customer-service window.
 
 ### Still Awaiting Account-Side Evidence (Not Testable Offline)
-1. Exact `Default` JSON payload keys (or saved `Custom` mappings) for all 5 Crestline templates in the live WANotifier dashboard.
+1. Exact `Default` JSON payload keys (or saved `Custom` mappings) for all **11 Phase 1 Crestline templates** in the live WANotifier dashboard.
 2. Actual HTTP `200`/`201` and `4xx` response bodies returned by a saved Transactional Notification URL (and whether `wamid` / `message_id` is returned synchronously).
-3. Confirmation of `video_dropoff_nudge` Meta-approved variable count (`1` vs `2`) and Meta category (`Utility` vs `Marketing`).
+3. Confirmation of Meta approval & Marketing/Utility categorization for all 11 Phase 1 templates inside Meta Business Manager / WANotifier.
 4. Live webhook captures for `message.received` (text + any interactive/media types), `contact.created`, and `contact.updated` (confirming `STOP` automation emits `contact.updated` with `subscription: "unsubscribed"`).
 5. Confirmation of whether `"unsubscribed"` blocks Transactional Notifications on WANotifier's side.
-6. Live NeonDB migration runs (`db:migrate:webhooks`, `db:migrate:consent`, `db:migrate:jobs`, `db:reconcile:consent`) and controlled end-to-end smoke testing against live WANotifier numbers.
+6. Live NeonDB migration runs (`db:migrate:webhooks`, `db:migrate:consent`, `db:migrate:jobs`, `db:migrate:phase1`, `db:reconcile:consent`) and controlled end-to-end smoke testing against live WANotifier numbers.
 
 ---
 

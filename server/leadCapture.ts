@@ -34,6 +34,7 @@ export interface LeadCaptureDeps {
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
   dispatchJob?: typeof enqueueAndDispatchWhatsAppJob;
   scheduleNudges?: typeof scheduleLeadNudgeSequence;
+  lookupExistingNudgeAnchor?: (phoneKey: string) => Promise<string | Date | null>;
   sendAiSensyTemplate?: typeof sendAiSensyTemplate;
   getAlertCampaignName?: () => string;
 }
@@ -159,29 +160,39 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
     // Preserve the original qualifying event timestamp across repeated lead submissions for the same phone.
     let preservedAnchorIso = now;
     const phoneKeyForAnchor = normalizePhoneKey(phone);
-    if (phoneKeyForAnchor && !hasExplicitTxMock && (process.env.DATABASE_URL || '').trim()) {
-      try {
-        const existingAnchorRes = await query<{ anchor_at: string | Date | null }>(
-          `SELECT COALESCE(nudge_anchor_at, created_at::timestamptz) AS anchor_at
-           FROM leads
-           WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = $1
-             AND booking_status = 'lead'
-             AND nudge_cancelled_at IS NULL
-             AND booking_cancelled_at IS NULL
-             AND COALESCE(nudge_anchor_at, created_at::timestamptz) >= NOW() - INTERVAL '72 hours'
-           ORDER BY COALESCE(nudge_anchor_at, created_at::timestamptz) ASC
-           LIMIT 1`,
-          [phoneKeyForAnchor]
-        );
-        const priorAnchor = existingAnchorRes.rows[0]?.anchor_at;
+    if (phoneKeyForAnchor) {
+      if (deps.lookupExistingNudgeAnchor) {
+        const priorAnchor = await deps.lookupExistingNudgeAnchor(phoneKeyForAnchor);
         if (priorAnchor) {
           const parsedPrior = new Date(priorAnchor);
           if (!Number.isNaN(parsedPrior.getTime())) {
             preservedAnchorIso = parsedPrior.toISOString();
           }
         }
-      } catch {
-        // Fallback to current timestamp if lookup fails
+      } else if (!hasExplicitTxMock && (process.env.DATABASE_URL || '').trim()) {
+        try {
+          const existingAnchorRes = await query<{ anchor_at: string | Date | null }>(
+            `SELECT COALESCE(nudge_anchor_at, created_at::timestamptz) AS anchor_at
+             FROM leads
+             WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = $1
+               AND booking_status = 'lead'
+               AND nudge_cancelled_at IS NULL
+               AND booking_cancelled_at IS NULL
+               AND COALESCE(nudge_anchor_at, created_at::timestamptz) >= NOW() - INTERVAL '72 hours'
+             ORDER BY COALESCE(nudge_anchor_at, created_at::timestamptz) ASC
+             LIMIT 1`,
+            [phoneKeyForAnchor]
+          );
+          const priorAnchor = existingAnchorRes.rows[0]?.anchor_at;
+          if (priorAnchor) {
+            const parsedPrior = new Date(priorAnchor);
+            if (!Number.isNaN(parsedPrior.getTime())) {
+              preservedAnchorIso = parsedPrior.toISOString();
+            }
+          }
+        } catch {
+          // Fallback to current timestamp if lookup fails
+        }
       }
     }
 

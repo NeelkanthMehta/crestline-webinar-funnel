@@ -80,12 +80,10 @@ cp .env.example .env
 | `NODE_ENV` | Set to `production` to serve `dist/` | Development uses Vite middleware |
 | `ADMIN_PASSCODE` | Passcode for `/admin` and `/api/admin/*` | If unset, `/admin` offers a one-time first-run passcode setup stored in `admin_auth` |
 | `SESSION_SECRET` | HMAC secret for admin Bearer tokens | Ephemeral random key if unset (tokens reset on restart) |
+| `WHATSAPP_PROVIDER` | Outbound WhatsApp provider (`"aisensy"` or `"wanotifier"`) | Defaults to `"aisensy"` (preserved until WANotifier verification) |
 | `AISENSY_API_KEY` | AiSensy API key for WhatsApp template campaigns | Server-only secret |
-| `AISENSY_ALERT_CAMPAIGN` | Campaign notifying an attributed downline about a new lead | Optional |
-| `AISENSY_FUNNEL_CAMPAIGN` | Campaign sending the prospect funnel link to an inbound WhatsApp sender | Optional |
-| `AISENSY_BOOKING_CAMPAIGN` | Campaign confirming a Cal ID or Webinar.gg booking | Optional |
-| `AISENSY_NUDGE_CAMPAIGN` | Campaign nudging leads still in `lead` status after 30 minutes | Optional |
-| `AISENSY_REMINDER_CAMPAIGN` | Campaign for 24-hour and 1-hour scheduled reminders | Optional |
+| `AISENSY_*_CAMPAIGN` | Campaign names for `funnel_link_reply`, `downline_lead_alert`, Phase 1 `crestline_*` workflows & legacy fallbacks | See `.env.example` & `docs/whatsapp-messaging-specification.md` |
+| `WANOTIFIER_*` | WANotifier notification webhook URLs, `WANOTIFIER_PAYLOAD_MODE`, `WANOTIFIER_WEBHOOK_SECRET`, param counts | Required only when `WHATSAPP_PROVIDER="wanotifier"` |
 | `CRON_SECRET` | Required shared secret for `GET /api/cron/run` | Send in `x-cron-secret` or `?secret=` |
 | `CAL_ID_WEBHOOK_SECRET` | Optional shared secret checked on `/api/webhooks/cal-id` | `x-cal-id-secret` or `x-webhook-secret` header |
 | `FUNNEL_VIDEO_URL` | Default Step 2 YouTube video URL | Overridden by `/admin` Settings |
@@ -100,18 +98,21 @@ cp .env.example .env
 ### 3. Initialize NeonDB & run in development
 
 ```bash
-npm run db:init    # Optional: verify connection & initialize schema/migrations
-npm run db:migrate # Optional: copy existing rows from data/funnel.db into NeonDB
-npm run dev        # Starts tsx server.ts on http://localhost:3000
+npm run db:init           # Verify connection & initialize schema/migrations
+npm run db:migrate:phase1 # Additive Phase 1 WhatsApp scheduling columns & indexes
+npm run db:migrate        # Optional: copy existing rows from data/funnel.db into NeonDB
+npm run dev               # Starts tsx server.ts on http://localhost:3000
 ```
 
 Starts `tsx server.ts` on `http://localhost:3000` (with Vite HMR middleware). `db:init` creates/migrates the schema without seeding dummy downlines.
 
-### 4. Type-check & production build
+### 4. Tests, Type-check & production build
 
 ```bash
-npm run lint     # tsc --noEmit
-npm run build    # vite build -> dist/
+npm run lint                       # tsc --noEmit
+npm test                           # node --test server/__tests__/*.test.ts
+npm run config:validate:wanotifier # Validate WANotifier env completeness safely
+npm run build                      # vite build -> dist/
 NODE_ENV=production npm start
 ```
 

@@ -22,25 +22,27 @@
 
 ## B. Verified Through Automated Tests (Mocked Providers & In-Memory DB Harnesses)
 
-- [x] 5 independent `WANOTIFIER_*_WEBHOOK_URL` routing + duplicate URL rejection (`wanotifierConfigValidator.ts`, `wanotifier.ts`)
-- [x] Fail-safe template parameter count validation (`TEMPLATE_PARAM_COUNT_MISMATCH`) including `video_dropoff_nudge` mismatch protection
+- [x] 11 independent Phase 1 `WANOTIFIER_*_WEBHOOK_URL` routes (plus legacy fallbacks) + duplicate URL rejection (`wanotifierConfigValidator.ts`, `wanotifier.ts`)
+- [x] Fail-safe template parameter count validation (`TEMPLATE_PARAM_COUNT_MISMATCH`) including `video_dropoff_nudge` aligned on `2` parameters
 - [x] Raw-body HMAC-SHA256 signature verification (`401` invalid/missing, `503` missing prod secret)
 - [x] Official `message.received`, `contact.created`, and `contact.updated` (ignoring `previous_contact`) payload parsing
-- [x] Replay idempotency on `X-Notifier-Delivery-Id` (duplicate suppression, retry re-claim after `500`, deterministic fallback when header omitted, bounded `202` timeout budget)
+- [x] Webhook idempotency on `X-Notifier-Delivery-Id` + `STOP` immediate cancellation of pending/retryable outbox jobs
+- [x] Progressive 30m / 24h / 48h Nudge lifecycle (`crestline_nudge_01_gentle..03_action`), timestamp preservation, and booking cancellation
+- [x] Separate Lead (`crestline_booking_confirmation_lead`) and individual DL (`crestline_booking_confirmation_dl`) confirmations + IST morning/alternate-day/event-day/60m reminders
 - [x] PostgreSQL consent & opt-out enforcement (`STOP` audit preservation, unsubscribed suppression, non-reactivation on `subscribed` webhooks)
 - [x] Honest delivery status separation (`Attempted` / `Provider Accepted` / `Sent` / `Delivered` / `Read` / `Failed`) in API & Admin UI
-- [x] AiSensy adapter & `/api/webhooks/aisensy` preserved for rollback; `npm run lint`, `npm test`, and `npm run build` pass
+- [x] AiSensy adapter & `/api/webhooks/aisensy` preserved for rollback; no `REPLAY` or `JOIN` workflows present; `npm run lint`, `npm test`, and `npm run build` pass
 
 ---
 
 ## C. Still Awaiting Account-Side Evidence & Owner Setup (Pre-Cutover Blockers)
 
 - [ ] **WABA & Phone Number Retention:** Confirm whether AiSensy's existing WABA ID & number migrate cleanly to WANotifier; confirm `FUNNEL_WHATSAPP_NUMBER`.
-- [ ] **Resolve `video_dropoff_nudge` Variable Count:** Confirm approved Meta template copy in WANotifier (`1` vs `2` variables), align code/template if `2`, and set `WANOTIFIER_NUDGE_PARAM_COUNT` (plus `WANOTIFIER_*_PARAM_COUNT` for all 5 workflows).
-- [ ] **Live Notification Setup Evidence:** Save all 5 Transactional Notifications in WANotifier, capture `Default` JSON schemas or `Custom` mapping screenshots, and record real `200`/`201` and `4xx` response bodies.
+- [ ] **Create & Approve All 11 Phase 1 Meta Templates:** Create and verify Meta approval + exact Marketing/Utility categorization for all 11 Phase 1 templates (`crestline_nudge_01..03`, `crestline_booking_confirmation_lead/dl`, `crestline_reminder_booking/event_day/final_lead/final_dl`, `funnel_link_reply`, `downline_lead_alert`), plus optional legacy fallback templates.
+- [ ] **Live Notification Setup Evidence:** Save all 11 Transactional Notifications in WANotifier, set `WANOTIFIER_*_PARAM_COUNT`, capture `Default` JSON schemas or `Custom` mapping screenshots, and record real `200`/`201` and `4xx` response bodies.
 - [ ] **Live Inbound Webhook Captures:** Capture real `message.received` (text + any interactive/media types if used), `contact.created`, and `contact.updated` (`STOP` automation) payloads; verify whether `"unsubscribed"` blocks Transactional Notifications on WANotifier's side.
 - [ ] **Export & Reconcile AiSensy Consents & Opt-Outs:** Run `npm run db:reconcile:consent -- --dry-run` then live reconcile.
-- [ ] **Legal / Policy Sign-Off & DB Backup:** Complete [`docs/whatsapp-consent-policy-review.md`](./whatsapp-consent-policy-review.md) and take NeonDB snapshot before migrations.
+- [ ] **Legal / Policy Sign-Off & DB Backup:** Complete [`docs/whatsapp-consent-policy-review.md`](./whatsapp-consent-policy-review.md) and take NeonDB snapshot before running `npm run db:migrate:phase1`.
 
 ---
 
@@ -48,7 +50,7 @@
 
 - [ ] Run `npm run config:validate:wanotifier` against Render/staging env -> confirm `valid: true` with 0 errors/warnings.
 - [ ] Verify inbound `[Ref:...]` + `STOP` + `START` webhook deliveries from live WANotifier account (confirming `X-Notifier-Signature` and `X-Notifier-Delivery-Id`).
-- [ ] Verify all 5 outbound workflows on controlled test recipients and reconcile Sent / Delivered / Read logs in **WANotifier Dashboard -> Analytics & Reports -> Notifications**.
+- [ ] Verify all 11 outbound Phase 1 workflows on controlled test recipients and reconcile Sent / Delivered / Read logs in **WANotifier Dashboard -> Analytics & Reports -> Notifications**.
 - [ ] Verify `/api/cron/run` end-to-end against staging NeonDB.
 
 ---

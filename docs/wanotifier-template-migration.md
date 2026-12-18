@@ -22,9 +22,24 @@ Do **not** assume existing AiSensy templates automatically transfer to WANotifie
 
 ---
 
-## 2. Five Required Templates & Transactional Notifications
+## 2. Phase 1 Required Templates (11 Active + 3 Legacy Fallbacks)
 
-Exact template copy and sample values below reflect the Meta template definitions documented during migration onboarding alongside the exact parameter order currently implemented in [`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts). **Do not rewrite or alter approved template copy without logging the change and flagging Meta reapproval.**
+See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md) for the complete Phase 1 variable mapping, scheduling rules, and consent requirements. Exact template copy below reflects Meta definitions alongside [`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts). **No `REPLAY` or `JOIN` templates exist in Phase 1 (`JOIN` is deferred to a separate future phase).**
+
+### Phase 1 Required Notification Endpoints (`11` Unique WANotifier Webhook URLs)
+1. `funnel_link_reply` -> `WANOTIFIER_FUNNEL_WEBHOOK_URL` (`[recipientName, trackedUrl]`, Utility)
+2. `downline_lead_alert` -> `WANOTIFIER_ALERT_WEBHOOK_URL` (`[leadName, age, location]`, Utility)
+3. `crestline_nudge_01_gentle` -> `WANOTIFIER_NUDGE_01_WEBHOOK_URL` (`[firstName, resumeUrl]`, **Marketing**, T+30m)
+4. `crestline_nudge_02_interest` -> `WANOTIFIER_NUDGE_02_WEBHOOK_URL` (`[firstName, resumeUrl]`, **Marketing**, T+24h)
+5. `crestline_nudge_03_action` -> `WANOTIFIER_NUDGE_03_WEBHOOK_URL` (`[firstName, resumeUrl]`, **Marketing**, T+48h)
+6. `crestline_booking_confirmation_lead` -> `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` (`[leadName, eventDate, eventTime, venueOrMode, joinUrl]`, Utility)
+7. `crestline_booking_confirmation_dl` -> `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` (`[participantName, participantMobile, participantEmail, eventName, eventDateTime, bookingRef]`, Utility)
+8. `crestline_reminder_booking` -> `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` (`[leadName, eventDate, eventTime, joinUrl]`, Utility — next-day & alternate-day 09:00 AM IST)
+9. `crestline_reminder_event_day` -> `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` (`[leadName, eventDate, eventTime, joinUrl]`, Utility — event-day 09:00 AM IST)
+10. `crestline_reminder_final_lead` -> `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` (`[leadName, eventDate, eventTime, joinUrl]`, Utility — T-60 min Lead)
+11. `crestline_reminder_final_dl` -> `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` (`[eventDate, eventTime, participantCount, joinUrl]`, Utility — T-60 min DL, zero participant PII)
+
+### Core Reference Copy & Discrepancy Resolution
 
 ### 1) Funnel link reply (`funnel_link_reply`)
 | Field | Value / Owner Entry |
@@ -83,16 +98,10 @@ Exact template copy and sample values below reflect the Meta template definition
 | **Transactional Notification Name** | `Crestline - Booking Confirmation` |
 | **Generated Notification URL (Env Var)** | Store only in Render: `WANOTIFIER_BOOKING_WEBHOOK_URL` |
 
-### 4) Video drop-off nudge (`video_dropoff_nudge`) — FLAGGED FOR REAPPROVAL / CODE ALIGNMENT
-> [!WARNING]
-> **Critical Variable Count Mismatch Found in Repository:**
-> - **Supplied Template Body** contains **2 variables** (`{{1}}` = name, `{{2}}` = funnel resume URL):  
->   `Hi {{1}}, you unlocked your training session earlier. Finish watching the remaining portion and book your 1-on-1 or webinar slot here: {{2}}`
-> - **Current Application Code** ([`server/whatsappTemplates.ts:73,161-171`](../server/whatsappTemplates.ts) & [`server.ts:635`](../server.ts)) passes only **1 variable** (`leadName`).
-> - If this 2-variable template is invoked by the current 1-variable payload, Meta rejects the request with error **`132000` (Template parameter count mismatch)**.
-> - **Required Decision Before Go-Live:**
->   1. **Option A (Code Update):** Add `{{2}}` (tracked resume URL `/?phone=...&ref=...`) in `server/whatsappTemplates.ts` and `server.ts` `/api/cron/run` so it supplies `[leadName, trackedUrl]` matching the 2-variable template.
->   2. **Option B (Template Edit -> Meta Reapproval Required):** Remove `{{2}}` in the WANotifier template (`Hi {{1}}, ...`), which **requires Meta reapproval** and also risks Meta reclassifying promotional nudge wording as **`Marketing`** instead of `Utility`.
+### 4) Video drop-off nudge (`video_dropoff_nudge` — legacy fallback; aligned to 2 parameters)
+> [!NOTE]
+> **Variable Count Discrepancy Resolved:**  
+> Code ([`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts) & [`server/cronJobs.ts`](../server/cronJobs.ts)), `WANOTIFIER_NUDGE_PARAM_COUNT`, `server/wanotifierConfigValidator.ts`, and automated tests are now aligned on **2 variables** (`leadName`, `resumeUrl`), matching the 2-variable template body below. New Phase 1 nudges use `crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, and `crestline_nudge_03_action` (`[firstName, resumeUrl]`).
 
 | Field | Value / Owner Entry |
 | :--- | :--- |
@@ -100,11 +109,11 @@ Exact template copy and sample values below reflect the Meta template definition
 | **Exact Template Name** | `video_dropoff_nudge` |
 | **Template Text** | `Hi {{1}}, you unlocked your training session earlier. Finish watching the remaining portion and book your 1-on-1 or webinar slot here: {{2}}` |
 | **Language** | `English` (`en`) |
-| **Meta Category** | `Utility` *(Flagged: Meta may reclassify nudge follow-ups as `Marketing`)* |
+| **Meta Category** | `Marketing` |
 | **Header / Footer** | None confirmed *(verify AiSensy export)* |
 | **Buttons** | None confirmed *(verify AiSensy export)* |
 | **Media Requirements** | None (Text only) |
-| **Variable Order (Code -> Meta)** | Template expects `{{1}}` = `leadName`, `{{2}}` = URL; Code currently sends `[leadName]` only |
+| **Variable Order (Code -> Meta)** | `{{1}}` = `leadName`, `{{2}}` = `resumeUrl` (aligned) |
 | **Example Variable Values** | `{{1}}`: `Rahul`, `{{2}}`: `https://crestline-webinar-funnel.onrender.com/?phone=919876543210` |
 | **WANotifier Template Name** | *Owner to fill after resolving 1-var vs 2-var alignment* |
 | **WANotifier Approval Status** | *Pending (`Requires Variable Count & Category Verification`)* |
@@ -163,12 +172,17 @@ In each of the 5 WANotifier notifications, select **Webhook Request Data Format 
 Map `recipient.whatsapp_number` (or `recipient.phone`) to the WhatsApp recipient field and `templateParams.0`, `templateParams.1`, `templateParams.2` (or `variables.<key>`) to `{{1}}`, `{{2}}`, `{{3}}` inside the WANotifier UI, then **Save** the notification before sending test traffic.
 
 ### Alternative: `WANOTIFIER_PAYLOAD_MODE="default"`
-If you keep WANotifier's dynamically generated `Default` JSON (`{ recipients, data }`), copy the exact key names under `data` from WANotifier's UI for each notification and set:
-- `WANOTIFIER_FUNNEL_VAR_KEYS` (2 comma-separated keys)
-- `WANOTIFIER_ALERT_VAR_KEYS` (3 comma-separated keys)
-- `WANOTIFIER_BOOKING_VAR_KEYS` (3 comma-separated keys)
-- `WANOTIFIER_NUDGE_VAR_KEYS` (1 key in current code; 2 if `video_dropoff_nudge` is updated)
-- `WANOTIFIER_REMINDER_VAR_KEYS` (3 comma-separated keys)
+If you keep WANotifier's dynamically generated `Default` JSON (`{ recipients, data }`), copy the exact key names under `data` from WANotifier's UI for each of the 11 Phase 1 notifications and set the corresponding `WANOTIFIER_*_VAR_KEYS`:
+- `WANOTIFIER_FUNNEL_VAR_KEYS` (2 keys)
+- `WANOTIFIER_ALERT_VAR_KEYS` (3 keys)
+- `WANOTIFIER_NUDGE_01_VAR_KEYS`, `WANOTIFIER_NUDGE_02_VAR_KEYS`, `WANOTIFIER_NUDGE_03_VAR_KEYS` (2 keys each)
+- `WANOTIFIER_BOOKING_LEAD_VAR_KEYS` (5 keys)
+- `WANOTIFIER_BOOKING_DL_VAR_KEYS` (6 keys)
+- `WANOTIFIER_REMINDER_BOOKING_VAR_KEYS` (4 keys)
+- `WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS` (4 keys)
+- `WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS` (4 keys)
+- `WANOTIFIER_REMINDER_FINAL_DL_VAR_KEYS` (4 keys)
+- Plus any optional configured legacy fallback (`WANOTIFIER_BOOKING_VAR_KEYS` (3), `WANOTIFIER_NUDGE_VAR_KEYS` (2), `WANOTIFIER_REMINDER_VAR_KEYS` (3)).
 
 ---
 
@@ -181,7 +195,7 @@ npm run config:validate:wanotifier
 ```
 
 It checks that:
-1. All 5 `WANOTIFIER_*_WEBHOOK_URL` variables are valid `https://` URLs and distinct across workflows (no accidental duplicate webhook URLs).
+1. All 11 required Phase 1 `WANOTIFIER_*_WEBHOOK_URL` variables are valid `https://` URLs and distinct across workflows (plus validates any configured optional legacy URLs).
 2. `WANOTIFIER_WEBHOOK_SECRET` is configured (with strong length check for HMAC-SHA256 verification).
 3. If `WANOTIFIER_PAYLOAD_MODE="default"`, every `WANOTIFIER_*_VAR_KEYS` matches the expected variable count.
 4. No secret URLs or tokens are printed to stdout/logs.

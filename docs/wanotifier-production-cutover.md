@@ -47,12 +47,12 @@
    ```
    - Verify legacy contacts with unknown consent remain `NULL` (not auto-marked opted in) and all known `STOP` / unsubscribed numbers stay `suppressed = TRUE`.
 
-### Step 3 — Confirm WANotifier Templates & 5 Transactional Notifications Are Approved
-1. Complete [wanotifier-template-migration.xlsx](./wanotifier-template-migration.xlsx) & confirm WABA/number status.
-2. Confirm all 5 Meta templates have status **Approved** in WANotifier (`funnel_link_reply`, `downline_lead_alert`, `booking_confirmed`, `video_dropoff_nudge`, `session_reminder`).
-3. Confirm **`video_dropoff_nudge` parameter count alignment** (1 variable vs 2 variables) matches what the deployed code expects so Meta error `132000` cannot fire.
-4. Confirm each of the 5 Transactional Notifications in WANotifier is saved cleanly (with **Custom** format schema mapped via "Listen for incoming request", OR **Default** `data` keys recorded for `WANOTIFIER_*_VAR_KEYS`).
-5. Disable any conflicting default WANotifier auto-reply bots so inbound referral messages do not get two replies.
+### Step 3 — Confirm WANotifier Templates & All 11 Phase 1 Transactional Notifications Are Approved
+1. Complete [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md) & confirm WABA/number status.
+2. Confirm all 11 Phase 1 Meta templates have status **Approved** in WANotifier (`funnel_link_reply`, `downline_lead_alert`, `crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, `crestline_nudge_03_action`, `crestline_booking_confirmation_lead`, `crestline_booking_confirmation_dl`, `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`, `crestline_reminder_final_dl`), with `video_dropoff_nudge` aligned on 2 variables if retained.
+3. Run PostgreSQL migrations before deploying (`npm run db:migrate:webhooks`, `npm run db:migrate:consent`, `npm run db:migrate:jobs`, `npm run db:migrate:phase1`).
+4. Confirm each of the 11 Transactional Notifications in WANotifier is saved cleanly (with **Custom** format schema mapped via "Listen for incoming request", OR **Default** `data` keys recorded for `WANOTIFIER_*_VAR_KEYS`).
+5. Disable any conflicting default WANotifier auto-reply bots (and confirm zero `REPLAY` or `JOIN` bots are active; `JOIN` belongs to Phase 2).
 
 ### Step 4 — Confirm Inbound Webhook Configuration
 1. In WANotifier **Integrations > Webhooks > Manage**:
@@ -72,13 +72,10 @@
 
 ### Step 7 — Configure WANotifier Environment Variables in Render
 1. In Render **Environment**, set (never commit to Git):
-   - `WANOTIFIER_PAYLOAD_MODE="custom"` *(or `"default"` + the 5 `WANOTIFIER_*_VAR_KEYS`)*
+   - `WANOTIFIER_PAYLOAD_MODE="custom"` *(or `"default"` + the `WANOTIFIER_*_VAR_KEYS` for all workflows)*
    - `WANOTIFIER_WEBHOOK_SECRET="<signing secret from Step 4>"`
-   - `WANOTIFIER_FUNNEL_WEBHOOK_URL="https://..."`
-   - `WANOTIFIER_ALERT_WEBHOOK_URL="https://..."`
-   - `WANOTIFIER_BOOKING_WEBHOOK_URL="https://..."`
-   - `WANOTIFIER_NUDGE_WEBHOOK_URL="https://..."`
-   - `WANOTIFIER_REMINDER_WEBHOOK_URL="https://..."`
+   - All 11 required Phase 1 `WANOTIFIER_*_WEBHOOK_URL` keys (`WANOTIFIER_FUNNEL_WEBHOOK_URL`, `WANOTIFIER_ALERT_WEBHOOK_URL`, `WANOTIFIER_NUDGE_01_WEBHOOK_URL`, `WANOTIFIER_NUDGE_02_WEBHOOK_URL`, `WANOTIFIER_NUDGE_03_WEBHOOK_URL`, `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL`, `WANOTIFIER_BOOKING_DL_WEBHOOK_URL`, `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL`, `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL`, `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL`, `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL`)
+   - Corresponding `WANOTIFIER_*_PARAM_COUNT` guards
    - Verify `FUNNEL_WHATSAPP_NUMBER` and `/admin` Settings -> WhatsApp number match the retained WABA number (no `+`).
 2. Validate config without echoing secrets:
    ```bash
@@ -94,13 +91,13 @@
    - `funnel_link_reply` arrived on the test phone with `https://<APP_URL>/?phone=<10-digits>&ref=<member-id>`.
    - Send `STOP` from a second test phone and confirm `whatsapp_opt_outs` + `whatsapp_consents` block follow-ups (`templateSent: false`).
 
-### Step 9 — Test All Five Outbound Notifications With Controlled Recipients
+### Step 9 — Test Outbound Phase 1 Notifications With Controlled Recipients
 With **cron still paused**, test with internal/team phone numbers only:
 1. `funnel_link_reply`: Verified in Step 8.
 2. `downline_lead_alert`: Submit `/` with a test referral belonging to a test downline (with WhatsApp consent box checked) -> sponsor test phone receives alert.
-3. `booking_confirmed` (Cal ID & Webinar.gg): Trigger a controlled test booking -> test phone receives confirmation with exact join URL.
-4. `video_dropoff_nudge`: Verify test lead job row in `whatsapp_outbound_jobs` or trigger one cron pass with controlled test data; confirm delivery & `1`-variable/`2`-variable parameter match.
-5. `session_reminder`: Trigger a controlled reminder for a test booking -> confirm IST time formatting and exact join URL.
+3. `crestline_booking_confirmation_lead` & `crestline_booking_confirmation_dl` (Cal ID & Webinar.gg): Trigger controlled test bookings -> Lead & responsible DL test phones each receive their separate confirmation with exact mode/join URL & no cross-DL broadcast.
+4. `crestline_nudge_01_gentle`..`03_action`: Verify test lead job rows in `whatsapp_outbound_jobs` or trigger controlled cron runs at T+30m/24h/48h; confirm booking cancels pending nudges.
+5. `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`, `crestline_reminder_final_dl`: Verify IST `09:00 AM` morning & T-60 min Lead/DL reminders cleanly with zero PII on DL.
 
 ### Step 10 — Resume External Cron
 1. Re-enable the external cron scheduler calling `GET /api/cron/run` with `x-cron-secret`.
@@ -119,5 +116,5 @@ Monitor closely for the first **24–48 hours**:
 - PostgreSQL `whatsapp_outbound_jobs`, `whatsapp_message_logs`, and `webhook_events` tables.
 
 ### Step 13 — Retain AiSensy Configuration Until Cutover Acceptance
-- Keep `AISENSY_API_KEY`, `AISENSY_*_CAMPAIGN`, and `POST /api/webhooks/aisensy` intact until all 5 workflows, cron cycles, and WABA inbound messages pass 48+ hours of healthy production monitoring.
+- Keep `AISENSY_API_KEY`, all `AISENSY_*_CAMPAIGN` env vars, and `POST /api/webhooks/aisensy` intact until all Phase 1 workflows, cron cycles, and WABA inbound messages pass 48+ hours of healthy production monitoring.
 - Do **not** delete AiSensy account exports or opt-out archives.
