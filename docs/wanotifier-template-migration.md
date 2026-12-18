@@ -26,18 +26,20 @@ Do **not** assume existing AiSensy templates automatically transfer to WANotifie
 
 See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md) for the complete Phase 1 variable mapping, scheduling rules, and consent requirements. Exact template copy below reflects Meta definitions alongside [`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts). **No `REPLAY` or `JOIN` templates exist in Phase 1 (`JOIN` is deferred to a separate future phase).**
 
-### Phase 1 Required Notification Endpoints (`11` Unique WANotifier Webhook URLs)
-1. `funnel_link_reply` -> `WANOTIFIER_FUNNEL_WEBHOOK_URL` (`[recipientName, trackedUrl]`, Utility)
-2. `downline_lead_alert` -> `WANOTIFIER_ALERT_WEBHOOK_URL` (`[leadName, age, location]`, Utility)
-3. `crestline_nudge_01_gentle` -> `WANOTIFIER_NUDGE_01_WEBHOOK_URL` (`[firstName, resumeUrl]`, **Marketing**, T+30m)
-4. `crestline_nudge_02_interest` -> `WANOTIFIER_NUDGE_02_WEBHOOK_URL` (`[firstName, resumeUrl]`, **Marketing**, T+24h)
-5. `crestline_nudge_03_action` -> `WANOTIFIER_NUDGE_03_WEBHOOK_URL` (`[firstName, resumeUrl]`, **Marketing**, T+48h)
-6. `crestline_booking_confirmation_lead` -> `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` (`[leadName, eventDate, eventTime, venueOrMode, joinUrl]`, Utility)
-7. `crestline_booking_confirmation_dl` -> `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` (`[participantName, participantMobile, participantEmail, eventName, eventDateTime, bookingRef]`, Utility)
-8. `crestline_reminder_booking` -> `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` (`[leadName, eventDate, eventTime, joinUrl]`, Utility — next-day & alternate-day 09:00 AM IST)
-9. `crestline_reminder_event_day` -> `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` (`[leadName, eventDate, eventTime, joinUrl]`, Utility — event-day 09:00 AM IST)
-10. `crestline_reminder_final_lead` -> `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` (`[leadName, eventDate, eventTime, joinUrl]`, Utility — T-60 min Lead)
-11. `crestline_reminder_final_dl` -> `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` (`[eventDate, eventTime, participantCount, joinUrl]`, Utility — T-60 min DL, zero participant PII)
+### Phase 1 Required Notification Endpoints (`11` Unique WANotifier Webhook URLs + `VAR_KEYS` + `PARAM_COUNT`)
+| # | Workflow | Webhook URL Env Var | Var Keys Env Var (`default` mode) | Param Count Env Var | Params (`{{1}}..{{N}}`) | Meta Category |
+| :---: | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `funnel_link_reply` | `WANOTIFIER_FUNNEL_WEBHOOK_URL` | `WANOTIFIER_FUNNEL_VAR_KEYS` | `WANOTIFIER_FUNNEL_PARAM_COUNT` | `[recipientName, trackedUrl]` (2) | Utility |
+| 2 | `downline_lead_alert` | `WANOTIFIER_ALERT_WEBHOOK_URL` | `WANOTIFIER_ALERT_VAR_KEYS` | `WANOTIFIER_ALERT_PARAM_COUNT` | `[leadName, age, location]` (3) | Utility |
+| 3 | `crestline_nudge_01_gentle` | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `WANOTIFIER_NUDGE_01_VAR_KEYS` | `WANOTIFIER_NUDGE_01_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** |
+| 4 | `crestline_nudge_02_interest` | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `WANOTIFIER_NUDGE_02_VAR_KEYS` | `WANOTIFIER_NUDGE_02_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** |
+| 5 | `crestline_nudge_03_action` | `WANOTIFIER_NUDGE_03_WEBHOOK_URL` | `WANOTIFIER_NUDGE_03_VAR_KEYS` | `WANOTIFIER_NUDGE_03_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** |
+| 6 | `crestline_booking_confirmation_lead` | `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` | `WANOTIFIER_BOOKING_LEAD_VAR_KEYS` | `WANOTIFIER_BOOKING_LEAD_PARAM_COUNT` | `[leadName, eventDate, eventTime, venueOrMode, joinUrl]` (5) | Utility |
+| 7 | `crestline_booking_confirmation_dl` | `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` | `WANOTIFIER_BOOKING_DL_VAR_KEYS` | `WANOTIFIER_BOOKING_DL_PARAM_COUNT` | `[participantName, participantMobile, participantEmail, eventName, eventDateTime, bookingRef]` (6) | Utility |
+| 8 | `crestline_reminder_booking` | `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` | `WANOTIFIER_REMINDER_BOOKING_VAR_KEYS` | `WANOTIFIER_REMINDER_BOOKING_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility |
+| 9 | `crestline_reminder_event_day` | `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` | `WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS` | `WANOTIFIER_REMINDER_EVENT_DAY_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility |
+| 10 | `crestline_reminder_final_lead` | `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` | `WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS` | `WANOTIFIER_REMINDER_FINAL_LEAD_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility |
+| 11 | `crestline_reminder_final_dl` | `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` | `WANOTIFIER_REMINDER_FINAL_DL_VAR_KEYS` | `WANOTIFIER_REMINDER_FINAL_DL_PARAM_COUNT` | `[eventDate, eventTime, participantCount, joinUrl]` (4) | Utility |
 
 ### Core Reference Copy & Discrepancy Resolution
 

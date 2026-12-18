@@ -12,6 +12,7 @@ import {
   isWhatsAppPhoneOptedOut,
   logWhatsAppMessageAttempt,
   normalizePhoneKey,
+  recordDownlineConsent,
   recordLeadConsentAtCapture,
   recordWhatsAppOptOut,
   syncProviderContactSubscription,
@@ -187,6 +188,8 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
 
   function addDownline(partial: Partial<DownlineRecord> = {}): DownlineRecord {
     const id = nextDownlineId++;
+    const optIn = partial.whatsapp_opt_in !== undefined ? partial.whatsapp_opt_in : true;
+    const optOut = partial.whatsapp_opt_out ?? false;
     const dl: DownlineRecord = {
       id,
       slot_number: partial.slot_number ?? id,
@@ -197,6 +200,12 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       city: partial.city ?? 'Mumbai',
       is_active: partial.is_active ?? true,
       leads_assigned_count: partial.leads_assigned_count ?? 0,
+      whatsapp_opt_in: optIn,
+      whatsapp_opt_in_at: optIn === true ? isoNow() : null,
+      whatsapp_consent_source: optIn === true ? 'admin_verified_dl_opt_in' : null,
+      whatsapp_consent_version: optIn === true ? 'dl-v1-2026-12' : null,
+      whatsapp_opt_out: optOut,
+      whatsapp_opt_out_at: optOut ? isoNow() : null,
       updated_at: partial.updated_at ?? isoNow(),
     };
     downlines.push(dl);
@@ -755,6 +764,70 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         }
         return { rows: [], rowCount: 1 };
       }
+      if (/SELECT whatsapp_opt_in, COALESCE\(whatsapp_opt_out, FALSE\) AS whatsapp_opt_out\s+FROM downlines/i.test(text)) {
+        const pk = String(params[0]);
+        const match = [...downlines]
+          .filter((d) => normalizePhoneKey(d.whatsapp_phone) === pk)
+          .sort((a, b) => Number(b.is_active) - Number(a.is_active) || b.id - a.id)[0];
+        return {
+          rows: match
+            ? ([
+                {
+                  whatsapp_opt_in: match.whatsapp_opt_in ?? null,
+                  whatsapp_opt_out: Boolean(match.whatsapp_opt_out),
+                },
+              ] as unknown as T[])
+            : [],
+          rowCount: match ? 1 : 0,
+        };
+      }
+      if (/UPDATE downlines\s+SET whatsapp_opt_out = TRUE/i.test(text)) {
+        const pk = String(params[1]);
+        for (const d of downlines) {
+          if (normalizePhoneKey(d.whatsapp_phone) === pk) {
+            d.whatsapp_opt_out = true;
+            d.whatsapp_opt_in = false;
+            d.whatsapp_opt_out_at = d.whatsapp_opt_out_at || String(params[0] || isoNow());
+          }
+        }
+        return { rows: [], rowCount: 1 };
+      }
+      if (/UPDATE downlines\s+SET whatsapp_opt_out = FALSE,\s+whatsapp_opt_in = TRUE/i.test(text)) {
+        const pk = String(params[0]);
+        for (const d of downlines) {
+          if (normalizePhoneKey(d.whatsapp_phone) === pk) {
+            d.whatsapp_opt_out = false;
+            d.whatsapp_opt_in = true;
+            d.whatsapp_opt_in_at = d.whatsapp_opt_in_at || String(params[1] || isoNow());
+            d.whatsapp_consent_source = d.whatsapp_consent_source || 'inbound_whatsapp_start';
+          }
+        }
+        return { rows: [], rowCount: 1 };
+      }
+      if (/UPDATE downlines\s+SET whatsapp_opt_in = TRUE/i.test(text)) {
+        const id = Number(params[0]);
+        const d = downlines.find((item) => item.id === id);
+        if (d) {
+          d.whatsapp_opt_in = true;
+          d.whatsapp_opt_out = false;
+          d.whatsapp_opt_in_at = d.whatsapp_opt_in_at || String(params[1] || isoNow());
+          d.whatsapp_consent_source = String(params[2] || 'admin_verified_dl_opt_in');
+          d.whatsapp_consent_version = String(params[3] || 'dl-v1-2026-12');
+        }
+        return { rows: [], rowCount: d ? 1 : 0 };
+      }
+      if (/UPDATE downlines\s+SET whatsapp_opt_in = FALSE/i.test(text)) {
+        const id = Number(params[0]);
+        const d = downlines.find((item) => item.id === id);
+        if (d) {
+          d.whatsapp_opt_in = false;
+        }
+        return { rows: [], rowCount: d ? 1 : 0 };
+      }
+      if (/SELECT\s+suppressed\s+FROM whatsapp_consents/i.test(text)) {
+        const c = consents.get(String(params[0]));
+        return { rows: c ? ([{ suppressed: c.suppressed }] as unknown as T[]) : [], rowCount: c ? 1 : 0 };
+      }
       if (/UPDATE leads\s+SET whatsapp_opt_out = TRUE/i.test(text)) {
         const pk = String(params[1]);
         for (const l of leads) {
@@ -1137,8 +1210,8 @@ function createCapturingService(
     retryDelayMs: 1,
     maxAttempts: 2,
     checkOptOut: (phoneKey) => isWhatsAppPhoneOptedOut(phoneKey, db.runner),
-    checkConsent: (phoneKey, reqExplicit) =>
-      checkWhatsAppConsentAndSuppression(phoneKey, reqExplicit, db.runner),
+    checkConsent: (phoneKey, reqExplicit, recipientRole) =>
+      checkWhatsAppConsentAndSuppression(phoneKey, reqExplicit, db.runner, recipientRole),
     logAttempt: (entry) => logWhatsAppMessageAttempt(entry, db.runner),
     fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
       if (forceTimeout) {
@@ -1714,6 +1787,141 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
     assert.equal(outDlOptedOut.dlConfirmed, false);
     assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-lead'), true);
     assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-dl'), false);
+  });
+
+  it('requires independent DL consent: active DL without DL opt-in stays suppressed and never borrows Lead consent', async () => {
+    const db = createPhase1MockDb(Date.parse('2026-12-18T10:00:00.000Z'));
+    // DL is active in roster, but has NO recorded WhatsApp consent (whatsapp_opt_in: null)
+    const unconsentedDl = db.addDownline({
+      member_name: 'Unconsented DL',
+      whatsapp_phone: '9833339999',
+      is_active: true,
+      whatsapp_opt_in: null,
+    });
+    const consentedLead = db.addLead({
+      name: 'Opted In Lead',
+      phone: '9811119999',
+      email: 'lead@example.com',
+      assigned_downline_id: unconsentedDl.id,
+      whatsapp_opt_in: true,
+    });
+    const { service, sentCalls } = createCapturingService(db);
+
+    // 1. Booking with active but unconsented DL -> Lead confirmed, DL suppressed!
+    const bookingOut = await handlePostBookingNotifications(
+      {
+        bookingType: 'cal_id',
+        lead: consentedLead,
+        downlineId: unconsentedDl.id,
+        eventName: 'Personal 1-on-1 Call',
+        eventStartUtc: '2026-12-18T13:30:00.000Z',
+        leadJoinUrl: 'https://cal.id/priya/dl-consent-test',
+        bookingRef: 'CAL-DLC-1',
+        bookingKeySuffix: 'cal:dlc-1',
+      },
+      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+    );
+    assert.equal(bookingOut.leadConfirmed, true);
+    assert.equal(bookingOut.dlConfirmed, false);
+    assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-lead'), true);
+    assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-dl'), false);
+
+    // Direct DL notification checks (confirmation, final reminder, downline lead alert) all block with MISSING_WHATSAPP_CONSENT
+    const directDlAlert = await service.sendNotification({
+      workflow: 'downline_lead_alert',
+      destinationPhone: unconsentedDl.whatsapp_phone,
+      variables: { leadName: 'Test', age: '28', location: 'Mumbai' },
+    });
+    assert.equal(directDlAlert.accepted, false);
+    assert.equal(directDlAlert.state, 'suppressed_no_consent');
+
+    const directDlFinal = await service.sendNotification({
+      workflow: 'crestline_reminder_final_dl',
+      destinationPhone: unconsentedDl.whatsapp_phone,
+      variables: {
+        eventDate: '18 Dec 2026',
+        eventTime: '7:00 PM IST',
+        participantCount: '1',
+        joinUrl: 'https://cal.id/priya/dl-consent-test',
+      },
+    });
+    assert.equal(directDlFinal.accepted, false);
+    assert.equal(directDlFinal.state, 'suppressed_no_consent');
+
+    // 2. Even if someone enters the DL's phone in web_lead_form, Lead web form consent NEVER substitutes for DL consent
+    const samePhoneLead = db.addLead({
+      name: 'Self Form Test',
+      phone: '9833338888',
+      whatsapp_opt_in: true,
+      whatsapp_consent_source: 'web_lead_form',
+    });
+    const samePhoneDl = db.addDownline({
+      member_name: 'Same Phone DL',
+      whatsapp_phone: '9833338888',
+      is_active: true,
+      whatsapp_opt_in: null,
+    });
+    const borrowedCheck = await checkWhatsAppConsentAndSuppression(
+      samePhoneDl.whatsapp_phone,
+      true,
+      db.runner,
+      'downline'
+    );
+    assert.equal(borrowedCheck.allowed, false);
+    assert.equal(borrowedCheck.reasonCode, 'MISSING_WHATSAPP_CONSENT');
+    const ownLeadCheck = await checkWhatsAppConsentAndSuppression(
+      samePhoneLead.phone,
+      true,
+      db.runner,
+      'lead'
+    );
+    assert.equal(ownLeadCheck.allowed, true);
+
+    // 3. Explicit DL opt-in recorded -> DL notifications succeed independently even if Lead subsequently sends STOP!
+    const dlConsentRes = await recordDownlineConsent(
+      {
+        downlineId: unconsentedDl.id,
+        rawPhone: unconsentedDl.whatsapp_phone,
+        optInRequested: true,
+        consentSource: 'admin_verified_dl_opt_in',
+      },
+      db.runner
+    );
+    assert.equal(dlConsentRes.effectiveOptIn, true);
+    assert.equal(unconsentedDl.whatsapp_opt_in, true);
+
+    await recordWhatsAppOptOut(consentedLead.phone, 'inbound_keyword', 'STOP', db.runner);
+    sentCalls.length = 0;
+    const postLeadStopOut = await handlePostBookingNotifications(
+      {
+        bookingType: 'cal_id',
+        lead: { ...consentedLead, whatsapp_opt_out: true, whatsapp_suppressed: true },
+        downlineId: unconsentedDl.id,
+        eventName: 'Personal 1-on-1 Call',
+        eventStartUtc: '2026-12-19T13:30:00.000Z',
+        leadJoinUrl: 'https://cal.id/priya/dl-consent-test-2',
+        bookingRef: 'CAL-DLC-2',
+        bookingKeySuffix: 'cal:dlc-2',
+      },
+      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+    );
+    assert.equal(postLeadStopOut.leadConfirmed, false);
+    assert.equal(postLeadStopOut.dlConfirmed, true);
+    assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-lead'), false);
+    assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-dl'), true);
+
+    // 4. recordDownlineConsent preserves active STOP and refuses to override DL STOP
+    await recordWhatsAppOptOut(unconsentedDl.whatsapp_phone, 'inbound_keyword', 'STOP', db.runner);
+    const blockedOverride = await recordDownlineConsent(
+      {
+        downlineId: unconsentedDl.id,
+        rawPhone: unconsentedDl.whatsapp_phone,
+        optInRequested: true,
+      },
+      db.runner
+    );
+    assert.equal(blockedOverride.suppressed, true);
+    assert.equal(blockedOverride.effectiveOptIn, false);
   });
 });
 

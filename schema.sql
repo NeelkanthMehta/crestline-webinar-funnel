@@ -11,6 +11,12 @@ CREATE TABLE IF NOT EXISTS downlines (
   city TEXT NOT NULL DEFAULT '',
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   leads_assigned_count INTEGER NOT NULL DEFAULT 0,
+  whatsapp_opt_in BOOLEAN DEFAULT NULL,
+  whatsapp_opt_in_at TIMESTAMPTZ DEFAULT NULL,
+  whatsapp_consent_source TEXT DEFAULT NULL,
+  whatsapp_consent_version TEXT DEFAULT NULL,
+  whatsapp_opt_out BOOLEAN NOT NULL DEFAULT FALSE,
+  whatsapp_opt_out_at TIMESTAMPTZ DEFAULT NULL,
   updated_at TEXT NOT NULL
 );
 

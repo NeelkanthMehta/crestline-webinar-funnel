@@ -24,7 +24,11 @@
 3. **Central & Route-Level Send Enforcement (`server/whatsapp.ts`, `server/whatsappScheduler.ts`, `server/cronJobs.ts`)**
    - **Marketing Workflows** (`crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, `crestline_nudge_03_action`, and legacy `video_dropoff_nudge`) **require explicit opt-in consent (`TRUE`)** and are **blocked** whenever opted out, suppressed, declined (`FALSE`), or unknown (`NULL`).
    - **Utility Prospect Booking & Reminder Workflows** (`crestline_booking_confirmation_lead`, `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`, and legacy `booking_confirmed`/`session_reminder`) also preserve the **explicit opt-in (`TRUE`) + opt-out/suppression** requirement cleanly (we never weaken consent checks for transactional messages).
-   - **Downline Leader (DL) Notifications** (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`) and **`funnel_link_reply`** verify opt-out and suppression on the DL / inbound recipient phone **independently** of the Lead's consent state.
+   - **Downline Leader (DL) Notifications** (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`) now **also set `requiresExplicitConsent: true` (`recipientRole = 'downline'`)** and evaluate consent strictly from `downlines.whatsapp_opt_in = TRUE` or non-lead verified `whatsapp_consents` records (`inbound_whatsapp_start`, `partner_onboarding`, `admin_verified_dl_opt_in`).
+     - Being active in `downlines` (`is_active = TRUE`) **never** substitutes for WhatsApp opt-in.
+     - Lead consent (`leads.whatsapp_opt_in` or `consent_source = 'web_lead_form'`) **never** substitutes for DL consent, and vice versa (`role`-isolated in `checkWhatsAppConsentAndSuppression()`).
+     - Historical DLs remain `whatsapp_opt_in = NULL` (unconsented/suppressed) after Phase 1 migrations until explicit DL opt-in is recorded via partner onboarding (`/admin` Downlines tab `WA` verification toggle) or inbound `START`/`RESTART`.
+   - **`funnel_link_reply`** enforces recipient-level opt-out and suppression checks without requiring prior web form opt-in (one-time utility reply inside a user-initiated chat).
    - Receiving a `STOP` webhook or `"unsubscribed"` event immediately sets opt-out/suppression and **cancels/suppresses all pending and retryable jobs** in `whatsapp_outbound_jobs` (`suppressPendingJobsForPhone()`).
    - No `REPLAY` or `JOIN` keyword workflows exist in Phase 1 (`JOIN` is deferred to Phase 2).
 

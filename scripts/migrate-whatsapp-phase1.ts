@@ -5,6 +5,13 @@ async function main() {
   console.log('Running Crestline WhatsApp Phase 1 additive schema migration...');
   await withTransaction(async (client) => {
     await client.query(`
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_opt_in BOOLEAN DEFAULT NULL;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_opt_in_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_consent_source TEXT DEFAULT NULL;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_consent_version TEXT DEFAULT NULL;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_opt_out BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_opt_out_at TIMESTAMPTZ DEFAULT NULL;
+
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS booking_cancelled_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS booking_event_name TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS nudge_anchor_at TIMESTAMPTZ DEFAULT NULL;

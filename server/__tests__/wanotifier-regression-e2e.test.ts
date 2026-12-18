@@ -100,6 +100,8 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       city: 'Delhi',
       is_active: true,
       leads_assigned_count: 0,
+      whatsapp_opt_in: true,
+      whatsapp_opt_out: false,
       updated_at: new Date(initialNowMs).toISOString(),
     },
     {
@@ -112,6 +114,8 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       city: 'Mumbai',
       is_active: true,
       leads_assigned_count: 0,
+      whatsapp_opt_in: true,
+      whatsapp_opt_out: false,
       updated_at: new Date(initialNowMs).toISOString(),
     },
   ];
@@ -159,6 +163,16 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       if (/INSERT INTO app_meta/i.test(text)) {
         if (/last_assigned_slot/i.test(text)) appMeta.set('last_assigned_slot', String(params[0]));
         return { rows: [], rowCount: 1 };
+      }
+      if (/SELECT whatsapp_opt_in, COALESCE\(whatsapp_opt_out, FALSE\) AS whatsapp_opt_out\s+FROM downlines/i.test(text)) {
+        const pk = String(params[0]);
+        const match = downlines.find((d) => normalizePhoneKey(d.whatsapp_phone) === pk);
+        return {
+          rows: match
+            ? ([{ whatsapp_opt_in: match.whatsapp_opt_in ?? null, whatsapp_opt_out: Boolean(match.whatsapp_opt_out) }] as unknown as T[])
+            : [],
+          rowCount: match ? 1 : 0,
+        };
       }
       if (/UPDATE downlines SET leads_assigned_count/i.test(text)) {
         const d = downlines.find((item) => item.id === Number(params[1]));
@@ -683,8 +697,15 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
         WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-final-dl',
       }),
       maxAttempts: 1,
-      checkConsent: async (phoneKey, requireExplicit) => {
+      checkConsent: async (phoneKey, requireExplicit, recipientRole) => {
         if (!requireExplicit) return { allowed: true, reasonCode: null, reasonMessage: null };
+        if (recipientRole === 'downline') {
+          const dl = db.downlines.find((d) => normalizePhoneKey(d.whatsapp_phone) === phoneKey);
+          if (!dl || dl.whatsapp_opt_out || dl.whatsapp_opt_in !== true) {
+            return { allowed: false, reasonCode: 'MISSING_WHATSAPP_CONSENT', reasonMessage: 'DL consent required' };
+          }
+          return { allowed: true, reasonCode: null, reasonMessage: null };
+        }
         const lead = db.leads.find((l) => normalizePhoneKey(l.phone) === phoneKey);
         if (!lead || lead.whatsapp_opt_in !== true || lead.whatsapp_opt_out || lead.whatsapp_suppressed) {
           return { allowed: false, reasonCode: 'MISSING_WHATSAPP_CONSENT', reasonMessage: 'Consent required' };

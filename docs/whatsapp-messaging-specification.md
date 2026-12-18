@@ -15,22 +15,24 @@
 
 Defined authoritatively in [`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts).
 
-| # | Workflow / Template ID | Category | Recipient Role | Explicit Lead Consent Req. | Opt-Out / Suppression Check | Exact Variable Order (Index `{{1}}..{{N}}`) | WANotifier URL Env Var | AiSensy Campaign Env Var |
+| # | Workflow / Template ID | Category | Recipient Role | Explicit Consent Req. | Opt-Out / Suppression Check | Exact Variable Order (Index `{{1}}..{{N}}`) | WANotifier URL Env Var | AiSensy Campaign Env Var |
 | :---: | :--- | :--- | :--- | :---: | :---: | :--- | :--- | :--- |
 | 1 | `funnel_link_reply` | Utility | Inbound Contact | No (User-initiated chat) | Yes | 1. `recipientName`, 2. `trackedUrl` | `WANOTIFIER_FUNNEL_WEBHOOK_URL` | `AISENSY_FUNNEL_CAMPAIGN` |
-| 2 | `downline_lead_alert` | Utility | Responsible DL | No (Partner account) | Yes | 1. `leadName`, 2. `age`, 3. `location` | `WANOTIFIER_ALERT_WEBHOOK_URL` | `AISENSY_ALERT_CAMPAIGN` |
-| 3 | `crestline_nudge_01_gentle` | **Marketing** | Lead (30 min) | **Yes** | Yes | 1. `firstName`, 2. `resumeUrl` | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `AISENSY_NUDGE_01_CAMPAIGN` |
-| 4 | `crestline_nudge_02_interest` | **Marketing** | Lead (24 hours) | **Yes** | Yes | 1. `firstName`, 2. `resumeUrl` | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `AISENSY_NUDGE_02_CAMPAIGN` |
-| 5 | `crestline_nudge_03_action` | **Marketing** | Lead (48 hours) | **Yes** | Yes | 1. `firstName`, 2. `resumeUrl` | `WANOTIFIER_NUDGE_03_WEBHOOK_URL` | `AISENSY_NUDGE_03_CAMPAIGN` |
-| 6 | `crestline_booking_confirmation_lead` | Utility | Booked Lead | **Yes** | Yes | 1. `leadName`, 2. `eventDate`, 3. `eventTime`, 4. `venueOrMode`, 5. `joinUrl` | `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` | `AISENSY_BOOKING_LEAD_CAMPAIGN` |
-| 7 | `crestline_booking_confirmation_dl` | Utility | Responsible DL | No (Partner alert) | Yes (DL phone) | 1. `participantName`, 2. `participantMobile`, 3. `participantEmail`, 4. `eventName`, 5. `eventDateTime`, 6. `bookingRef` | `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` | `AISENSY_BOOKING_DL_CAMPAIGN` |
-| 8 | `crestline_reminder_booking` | Utility | Booked Lead | **Yes** | Yes | 1. `leadName`, 2. `eventDate`, 3. `eventTime`, 4. `joinUrl` | `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` | `AISENSY_REMINDER_BOOKING_CAMPAIGN` |
-| 9 | `crestline_reminder_event_day` | Utility | Booked Lead | **Yes** | Yes | 1. `leadName`, 2. `eventDate`, 3. `eventTime`, 4. `joinUrl` | `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` | `AISENSY_REMINDER_EVENT_DAY_CAMPAIGN` |
-| 10 | `crestline_reminder_final_lead` | Utility | Booked Lead | **Yes** | Yes | 1. `leadName`, 2. `eventDate`, 3. `eventTime`, 4. `joinUrl` | `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` | `AISENSY_REMINDER_FINAL_LEAD_CAMPAIGN` |
-| 11 | `crestline_reminder_final_dl` | Utility | Responsible DL | No (Partner alert) | Yes (DL phone) | 1. `eventDate`, 2. `eventTime`, 3. `participantCount`, 4. `joinUrl` | `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` | `AISENSY_REMINDER_FINAL_DL_CAMPAIGN` |
-| L1 | `booking_confirmed` *(Legacy rollback)* | Utility | Lead | **Yes** | Yes | 1. `recipientName`, 2. `sessionTimeLabel`, 3. `actionUrl` | `WANOTIFIER_BOOKING_WEBHOOK_URL` | `AISENSY_BOOKING_CAMPAIGN` |
-| L2 | `video_dropoff_nudge` *(Legacy — aligned to 2 params)* | **Marketing** | Lead | **Yes** | Yes | 1. `leadName`, 2. `resumeUrl` | `WANOTIFIER_NUDGE_WEBHOOK_URL` | `AISENSY_NUDGE_CAMPAIGN` |
-| L3 | `session_reminder` *(Legacy rollback)* | Utility | Lead | **Yes** | Yes | 1. `recipientName`, 2. `sessionTimeLabel`, 3. `joinUrl` | `WANOTIFIER_REMINDER_WEBHOOK_URL` | `AISENSY_REMINDER_CAMPAIGN` |
+| 2 | `downline_lead_alert` | Utility | Responsible DL | **Yes (Independent DL opt-in)** | Yes (DL phone) | 1. `leadName`, 2. `age`, 3. `location` | `WANOTIFIER_ALERT_WEBHOOK_URL` | `AISENSY_ALERT_CAMPAIGN` |
+| 3 | `crestline_nudge_01_gentle` | **Marketing** | Lead (30 min) | **Yes (Lead opt-in)** | Yes | 1. `firstName`, 2. `resumeUrl` | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `AISENSY_NUDGE_01_CAMPAIGN` |
+| 4 | `crestline_nudge_02_interest` | **Marketing** | Lead (24 hours) | **Yes (Lead opt-in)** | Yes | 1. `firstName`, 2. `resumeUrl` | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `AISENSY_NUDGE_02_CAMPAIGN` |
+| 5 | `crestline_nudge_03_action` | **Marketing** | Lead (48 hours) | **Yes (Lead opt-in)** | Yes | 1. `firstName`, 2. `resumeUrl` | `WANOTIFIER_NUDGE_03_WEBHOOK_URL` | `AISENSY_NUDGE_03_CAMPAIGN` |
+| 6 | `crestline_booking_confirmation_lead` | Utility | Booked Lead | **Yes (Lead opt-in)** | Yes | 1. `leadName`, 2. `eventDate`, 3. `eventTime`, 4. `venueOrMode`, 5. `joinUrl` | `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` | `AISENSY_BOOKING_LEAD_CAMPAIGN` |
+| 7 | `crestline_booking_confirmation_dl` | Utility | Responsible DL | **Yes (Independent DL opt-in)** | Yes (DL phone) | 1. `participantName`, 2. `participantMobile`, 3. `participantEmail`, 4. `eventName`, 5. `eventDateTime`, 6. `bookingRef` | `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` | `AISENSY_BOOKING_DL_CAMPAIGN` |
+| 8 | `crestline_reminder_booking` | Utility | Booked Lead | **Yes (Lead opt-in)** | Yes | 1. `leadName`, 2. `eventDate`, 3. `eventTime`, 4. `joinUrl` | `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` | `AISENSY_REMINDER_BOOKING_CAMPAIGN` |
+| 9 | `crestline_reminder_event_day` | Utility | Booked Lead | **Yes (Lead opt-in)** | Yes | 1. `leadName`, 2. `eventDate`, 3. `eventTime`, 4. `joinUrl` | `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` | `AISENSY_REMINDER_EVENT_DAY_CAMPAIGN` |
+| 10 | `crestline_reminder_final_lead` | Utility | Booked Lead (T-60m) | **Yes (Lead opt-in)** | Yes | 1. `leadName`, 2. `eventDate`, 3. `eventTime`, 4. `joinUrl` | `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` | `AISENSY_REMINDER_FINAL_LEAD_CAMPAIGN` |
+| 11 | `crestline_reminder_final_dl` | Utility | Responsible DL (T-60m) | **Yes (Independent DL opt-in)** | Yes (DL phone) | 1. `eventDate`, 2. `eventTime`, 3. `participantCount`, 4. `joinUrl` | `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` | `AISENSY_REMINDER_FINAL_DL_CAMPAIGN` |
+| L1 | `booking_confirmed` *(Legacy rollback)* | Utility | Lead | **Yes (Lead opt-in)** | Yes | 1. `recipientName`, 2. `sessionTimeLabel`, 3. `actionUrl` | `WANOTIFIER_BOOKING_WEBHOOK_URL` | `AISENSY_BOOKING_CAMPAIGN` |
+| L2 | `video_dropoff_nudge` *(Legacy — aligned to 2 params)* | **Marketing** | Lead | **Yes (Lead opt-in)** | Yes | 1. `leadName`, 2. `resumeUrl` | `WANOTIFIER_NUDGE_WEBHOOK_URL` | `AISENSY_NUDGE_CAMPAIGN` |
+| L3 | `session_reminder` *(Legacy rollback)* | Utility | Lead | **Yes (Lead opt-in)** | Yes | 1. `recipientName`, 2. `sessionTimeLabel`, 3. `joinUrl` | `WANOTIFIER_REMINDER_WEBHOOK_URL` | `AISENSY_REMINDER_CAMPAIGN` |
+
+*(Each of the 11 required workflows also has its corresponding `WANOTIFIER_*_VAR_KEYS` and `WANOTIFIER_*_PARAM_COUNT` environment variable documented in [`.env.example`](../.env.example), [`render.yaml`](../render.yaml), and [`docs/wanotifier-template-migration.md`](./wanotifier-template-migration.md).)*
 
 ---
 
@@ -63,9 +65,9 @@ Implemented in `handlePostBookingNotifications()` in [`server/whatsappScheduler.
     - **Webinar.gg:** `venueOrMode = "Live Online Webinar (Webinar.gg)"`, `joinUrl` = participant's personalized one-time Webinar.gg room link.
 - **Responsible DL Confirmation (`crestline_booking_confirmation_dl`):**
   - Resolved strictly via `leads.assigned_downline_id` (Tier 1 sponsor lock or Tier 2 fallback routing).
-  - Active status (`downlines.is_active = TRUE`) and valid 10-digit WhatsApp phone required before creating an outbound job.
-  - Never broadcasts to other DLs or groups. If no active valid DL exists, the scheduler logs `[BookingConfirmation] No active responsible DL resolved...` and proceeds safely with the Lead notification.
-  - Checked independently against DL-specific opt-out / suppression records.
+  - Requires active routing status (`downlines.is_active = TRUE`), valid 10-digit WhatsApp phone, **AND** explicit independent DL WhatsApp opt-in (`downlines.whatsapp_opt_in = TRUE` or non-lead verified consent in `whatsapp_consents` such as `'inbound_whatsapp_start'` / `'admin_verified_dl_opt_in'`). Being active in `downlines` NEVER grants WhatsApp consent automatically, and Lead consent NEVER substitutes for DL consent.
+  - Never broadcasts to other DLs or groups. If no consented active valid DL exists, the scheduler skips DL notification conservatively (`MISSING_WHATSAPP_CONSENT` / `RECIPIENT_OPTED_OUT`) and proceeds safely with the Lead notification.
+  - **DL Consent Capture & Reconciliation:** Explicit DL consent is captured either via (a) verified partner opt-in in `/admin` (`recordDownlineConsent()`, unchecked/NULL by default for all new and historical DLs), (b) inbound WhatsApp `START`/`RESTART` (`clearWhatsAppOptOut()`), or (c) verified consent import (`npm run db:reconcile:consent` -> non-`web_lead_form` `whatsapp_consents`). Historical DLs are never migrated to opted-in automatically. Any active `STOP` suppression is never overridden by admin toggles.
 - **Duplicate Webhook Idempotency:** Outbox `job_key` scopes confirmations per booking (`crestline_booking_confirmation_lead:lead:<id>:<bookingKeySuffix>` and `crestline_booking_confirmation_dl:dl:<dlId>:lead:<id>:<bookingKeySuffix>`).
 
 ---

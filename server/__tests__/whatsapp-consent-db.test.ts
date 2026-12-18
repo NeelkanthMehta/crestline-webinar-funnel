@@ -93,6 +93,10 @@ function createConsentMockRunner() {
         return { rows: [{ id: messageLogs.length } as unknown as T], rowCount: 1 };
       }
 
+      if (/UPDATE downlines/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+
       if (/INSERT INTO whatsapp_consents/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }

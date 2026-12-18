@@ -1,5 +1,6 @@
 import { buildTrackedFunnelUrl } from './aisensyWebhook.ts';
 import {
+  checkWhatsAppConsentAndSuppression,
   type DownlineRecord,
   getPool,
   normalizePhoneKey,
@@ -523,6 +524,51 @@ export async function loadActiveDownlineForNotification(
   return res.rows[0] ?? null;
 }
 
+/**
+ * Evaluates independent DL WhatsApp consent:
+ * - Being active in `downlines` (`is_active = TRUE`) NEVER implies WhatsApp consent.
+ * - Lead consent NEVER substitutes for DL consent (`recipientRole = 'downline'`).
+ */
+export async function isDownlineConsentEligible(
+  dl: DownlineRecord | null | undefined,
+  runner: QueryRunner = getPool()
+): Promise<{
+  allowed: boolean;
+  reasonCode: string | null;
+  reasonMessage: string | null;
+}> {
+  if (!dl || !dl.is_active) {
+    return {
+      allowed: false,
+      reasonCode: 'MISSING_DOWNLINE',
+      reasonMessage: 'Responsible downline is missing or inactive.',
+    };
+  }
+  const dlPhoneCheck = normalizeWhatsAppRecipient(dl.whatsapp_phone);
+  if (!dlPhoneCheck.ok) {
+    return {
+      allowed: false,
+      reasonCode: 'INVALID_RECIPIENT_PHONE',
+      reasonMessage: dlPhoneCheck.errorMessage,
+    };
+  }
+  if (dl.whatsapp_opt_out) {
+    return {
+      allowed: false,
+      reasonCode: 'RECIPIENT_OPTED_OUT',
+      reasonMessage: 'Downline leader has opted out of WhatsApp notifications.',
+    };
+  }
+  if (dl.whatsapp_opt_in === false) {
+    return {
+      allowed: false,
+      reasonCode: 'MISSING_WHATSAPP_CONSENT',
+      reasonMessage: 'Downline leader declined WhatsApp notifications.',
+    };
+  }
+  return checkWhatsAppConsentAndSuppression(dl.whatsapp_phone, true, runner, 'downline');
+}
+
 export async function handlePostBookingNotifications(
   input: {
     bookingType: 'cal_id' | 'webinar_gg';
@@ -631,39 +677,46 @@ export async function handlePostBookingNotifications(
         `[BookingConfirmation] Responsible DL id=${dl.id} (${dl.sponsor_code}) has invalid WhatsApp number; skipping DL confirmation safely.`
       );
     } else {
-      const cleanEmail = (input.lead.email || '').trim();
-      const participantEmail =
-        cleanEmail && !cleanEmail.endsWith('@crestline-lead.local') ? cleanEmail : 'Not provided';
-      const dlConfirmOutcome = await enqueueAndDispatchWhatsAppJob(
-        {
-          jobKey: `crestline_booking_confirmation_dl:dl:${dl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
-          workflow: 'crestline_booking_confirmation_dl',
-          destinationPhone: dl.whatsapp_phone,
-          recipientName: dl.member_name || dl.sponsor_code || 'Partner',
-          leadId: input.lead.id,
-          webinarRegistrationId: input.webinarRegistrationId ?? null,
-          downlineId: dl.id,
-          variables: {
-            participantName: input.lead.name,
-            participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
-            participantEmail,
-            eventName: input.eventName,
-            eventDateTime,
-            bookingRef: input.bookingRef,
-          },
-          metadata: {
-            bookingType: input.bookingType,
-            bookingRef: input.bookingRef,
+      const dlConsent = await isDownlineConsentEligible(dl, runner);
+      if (!dlConsent.allowed) {
+        console.info(
+          `[BookingConfirmation] Responsible DL id=${dl.id} (${dl.sponsor_code}) suppressed (${dlConsent.reasonCode || 'MISSING_WHATSAPP_CONSENT'}); skipping DL confirmation safely.`
+        );
+      } else {
+        const cleanEmail = (input.lead.email || '').trim();
+        const participantEmail =
+          cleanEmail && !cleanEmail.endsWith('@crestline-lead.local') ? cleanEmail : 'Not provided';
+        const dlConfirmOutcome = await enqueueAndDispatchWhatsAppJob(
+          {
+            jobKey: `crestline_booking_confirmation_dl:dl:${dl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
+            workflow: 'crestline_booking_confirmation_dl',
+            destinationPhone: dl.whatsapp_phone,
+            recipientName: dl.member_name || dl.sponsor_code || 'Partner',
+            leadId: input.lead.id,
+            webinarRegistrationId: input.webinarRegistrationId ?? null,
             downlineId: dl.id,
+            variables: {
+              participantName: input.lead.name,
+              participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
+              participantEmail,
+              eventName: input.eventName,
+              eventDateTime,
+              bookingRef: input.bookingRef,
+            },
+            metadata: {
+              bookingType: input.bookingType,
+              bookingRef: input.bookingRef,
+              downlineId: dl.id,
+            },
           },
-        },
-        {
-          runner,
-          sendWhatsAppNotification: deps.sendWhatsAppNotification,
-          getNowMs: deps.getNowMs,
-        }
-      );
-      dlConfirmed = dlConfirmOutcome.finalStatus === 'accepted';
+          {
+            runner,
+            sendWhatsAppNotification: deps.sendWhatsAppNotification,
+            getNowMs: deps.getNowMs,
+          }
+        );
+        dlConfirmed = dlConfirmOutcome.finalStatus === 'accepted';
+      }
     }
   }
 
@@ -820,61 +873,68 @@ export async function scheduleBookingReminders(
     }
   }
 
-  // Schedule final 60-minute DL reminder independently
+  // Schedule final 60-minute DL reminder independently (requires valid DL consent)
   if (plan.final60m && input.downline && input.downline.is_active) {
     const dlPhoneCheck = normalizeWhatsAppRecipient(input.downline.whatsapp_phone);
-    if (dlPhoneCheck.ok) {
-      const dlJobKey =
-        input.bookingType === 'cal_id'
-          ? `crestline_reminder_final_dl:dl:${input.downline.id}:lead:${input.lead.id}:cal:${startEpochSec}`
-          : `crestline_reminder_final_dl:dl:${input.downline.id}:webinar:${input.webinarId || 'occ'}:${startEpochSec}`;
-      const dlJoinUrl =
-        input.bookingType === 'webinar_gg'
-          ? sanitizeDlWebinarJoinUrl(input.dlJoinUrl || input.leadJoinUrl)
-          : input.dlJoinUrl || input.leadJoinUrl;
-
-      let participantCount = 1;
-      if (input.bookingType === 'webinar_gg' && input.webinarId) {
-        participantCount = await countConfirmedWebinarParticipantsForDownline(
-          input.downline.id,
-          input.webinarId,
-          runner
-        );
-        if (participantCount < 1) participantCount = 1;
-      }
-
-      const insertedDl = await schedulePendingOutboundJob(
-        {
-          jobKey: dlJobKey,
-          workflow: 'crestline_reminder_final_dl',
-          destinationPhone: input.downline.whatsapp_phone,
-          recipientName: input.downline.member_name || input.downline.sponsor_code || 'Partner',
-          leadId: input.bookingType === 'cal_id' ? input.lead.id : null,
-          webinarRegistrationId:
-            input.bookingType === 'webinar_gg' ? (input.webinarRegistrationId ?? null) : null,
-          downlineId: input.downline.id,
-          scheduledFor: plan.final60m.scheduledForUtc,
-          expiresAt: plan.final60m.expiresAtUtc,
-          variables: {
-            eventDate,
-            eventTime,
-            participantCount: String(participantCount),
-            joinUrl: dlJoinUrl,
-          },
-          metadata: {
-            bookingType: input.bookingType,
-            webinarId: input.webinarId ?? null,
-            eventStartUtc: eventIso,
-            downlineId: input.downline.id,
-          },
-        },
-        runner
-      );
-      if (insertedDl) scheduled += 1;
-    } else {
+    if (!dlPhoneCheck.ok) {
       console.warn(
         `[ReminderSchedule] Skipping DL 60-min reminder for downline=${input.downline.id}: invalid WhatsApp phone.`
       );
+    } else {
+      const dlConsent = await isDownlineConsentEligible(input.downline, runner);
+      if (!dlConsent.allowed) {
+        console.info(
+          `[ReminderSchedule] Skipping DL 60-min reminder for downline=${input.downline.id}: ${dlConsent.reasonCode || 'MISSING_WHATSAPP_CONSENT'}.`
+        );
+      } else {
+        const dlJobKey =
+          input.bookingType === 'cal_id'
+            ? `crestline_reminder_final_dl:dl:${input.downline.id}:lead:${input.lead.id}:cal:${startEpochSec}`
+            : `crestline_reminder_final_dl:dl:${input.downline.id}:webinar:${input.webinarId || 'occ'}:${startEpochSec}`;
+        const dlJoinUrl =
+          input.bookingType === 'webinar_gg'
+            ? sanitizeDlWebinarJoinUrl(input.dlJoinUrl || input.leadJoinUrl)
+            : input.dlJoinUrl || input.leadJoinUrl;
+
+        let participantCount = 1;
+        if (input.bookingType === 'webinar_gg' && input.webinarId) {
+          participantCount = await countConfirmedWebinarParticipantsForDownline(
+            input.downline.id,
+            input.webinarId,
+            runner
+          );
+          if (participantCount < 1) participantCount = 1;
+        }
+
+        const insertedDl = await schedulePendingOutboundJob(
+          {
+            jobKey: dlJobKey,
+            workflow: 'crestline_reminder_final_dl',
+            destinationPhone: input.downline.whatsapp_phone,
+            recipientName: input.downline.member_name || input.downline.sponsor_code || 'Partner',
+            leadId: input.bookingType === 'cal_id' ? input.lead.id : null,
+            webinarRegistrationId:
+              input.bookingType === 'webinar_gg' ? (input.webinarRegistrationId ?? null) : null,
+            downlineId: input.downline.id,
+            scheduledFor: plan.final60m.scheduledForUtc,
+            expiresAt: plan.final60m.expiresAtUtc,
+            variables: {
+              eventDate,
+              eventTime,
+              participantCount: String(participantCount),
+              joinUrl: dlJoinUrl,
+            },
+            metadata: {
+              bookingType: input.bookingType,
+              webinarId: input.webinarId ?? null,
+              eventStartUtc: eventIso,
+              downlineId: input.downline.id,
+            },
+          },
+          runner
+        );
+        if (insertedDl) scheduled += 1;
+      }
     }
   }
 

@@ -227,7 +227,7 @@ function createMockWebhookDb() {
         return { rows: [], rowCount: existing ? 1 : 0 };
       }
 
-      if (/UPDATE leads/i.test(text)) {
+      if (/UPDATE (leads|downlines)/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }
 

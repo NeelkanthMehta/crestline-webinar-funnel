@@ -93,6 +93,12 @@ export async function initDb(): Promise<void> {
         city TEXT NOT NULL DEFAULT '',
         is_active BOOLEAN NOT NULL DEFAULT TRUE,
         leads_assigned_count INTEGER NOT NULL DEFAULT 0,
+        whatsapp_opt_in BOOLEAN DEFAULT NULL,
+        whatsapp_opt_in_at TIMESTAMPTZ DEFAULT NULL,
+        whatsapp_consent_source TEXT DEFAULT NULL,
+        whatsapp_consent_version TEXT DEFAULT NULL,
+        whatsapp_opt_out BOOLEAN NOT NULL DEFAULT FALSE,
+        whatsapp_opt_out_at TIMESTAMPTZ DEFAULT NULL,
         updated_at TEXT NOT NULL
       );
 
@@ -333,6 +339,12 @@ export async function initDb(): Promise<void> {
     // Safe idempotent column migrations for pre-existing tables
     await client.query(`
       ALTER TABLE downlines ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_opt_in BOOLEAN DEFAULT NULL;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_opt_in_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_consent_source TEXT DEFAULT NULL;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_consent_version TEXT DEFAULT NULL;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_opt_out BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE downlines ADD COLUMN IF NOT EXISTS whatsapp_opt_out_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS email TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS sponsor_id TEXT DEFAULT NULL;
       ALTER TABLE leads ADD COLUMN IF NOT EXISTS referral_phone TEXT DEFAULT NULL;
@@ -475,6 +487,12 @@ export interface DownlineRecord {
   city: string;
   is_active: boolean;
   leads_assigned_count: number;
+  whatsapp_opt_in?: boolean | null;
+  whatsapp_opt_in_at?: string | Date | null;
+  whatsapp_consent_source?: string | null;
+  whatsapp_consent_version?: string | null;
+  whatsapp_opt_out?: boolean;
+  whatsapp_opt_out_at?: string | Date | null;
   updated_at: string;
 }
 
@@ -801,6 +819,16 @@ export async function recordWhatsAppOptOut(
     [now, phoneKey]
   );
 
+  await runner.query(
+    `UPDATE downlines
+     SET whatsapp_opt_out = TRUE,
+         whatsapp_opt_out_at = COALESCE(whatsapp_opt_out_at, $1::timestamptz),
+         whatsapp_opt_in = FALSE
+     WHERE whatsapp_phone <> ''
+       AND right(regexp_replace(whatsapp_phone, '[^0-9]', '', 'g'), 10) = $2`,
+    [now, phoneKey]
+  );
+
   return true;
 }
 
@@ -852,7 +880,123 @@ export async function clearWhatsAppOptOut(
     [phoneKey, now]
   );
 
+  await runner.query(
+    `UPDATE downlines
+     SET whatsapp_opt_out = FALSE,
+         whatsapp_opt_in = TRUE,
+         whatsapp_opt_in_at = COALESCE(whatsapp_opt_in_at, $2::timestamptz),
+         whatsapp_consent_source = COALESCE(NULLIF(whatsapp_consent_source, ''), 'inbound_whatsapp_start'),
+         whatsapp_consent_version = COALESCE(NULLIF(whatsapp_consent_version, ''), 'whatsapp-keyword-start-v1')
+     WHERE whatsapp_phone <> ''
+       AND right(regexp_replace(whatsapp_phone, '[^0-9]', '', 'g'), 10) = $1
+       AND (whatsapp_opt_out = TRUE OR whatsapp_opt_in IS DISTINCT FROM TRUE)`,
+    [phoneKey, now]
+  );
+
   return true;
+}
+
+export const DL_WHATSAPP_CONSENT_SOURCE = 'admin_verified_dl_opt_in';
+export const DL_WHATSAPP_CONSENT_VERSION = 'dl-v1-2026-12';
+
+/**
+ * Records explicit independent WhatsApp consent for a Downline Leader (DL),
+ * while strictly preserving any active phone-level STOP opt-out or suppression.
+ */
+export async function recordDownlineConsent(
+  input: {
+    downlineId?: number | null;
+    rawPhone: string;
+    optInRequested: boolean | null;
+    consentSource?: string | null;
+    consentVersion?: string | null;
+    now?: string;
+  },
+  runner: QueryRunner = getPool()
+): Promise<{
+  effectiveOptIn: boolean | null;
+  effectiveOptInAt: string | null;
+  suppressed: boolean;
+}> {
+  const phoneKey = normalizePhoneKey(input.rawPhone);
+  const now = input.now || new Date().toISOString();
+  const cleanSource = (input.consentSource || DL_WHATSAPP_CONSENT_SOURCE).trim().slice(0, 64);
+  const cleanVersion = (input.consentVersion || DL_WHATSAPP_CONSENT_VERSION).trim().slice(0, 64);
+  const cleanRawPhone = String(input.rawPhone || '').trim().slice(0, 32);
+
+  if (phoneKey) {
+    const optOutRes = await runner.query<{ is_opted_out: boolean }>(
+      'SELECT is_opted_out FROM whatsapp_opt_outs WHERE phone_key = $1 AND is_opted_out = TRUE LIMIT 1',
+      [phoneKey]
+    );
+    const consentRes = await runner.query<{ suppressed: boolean }>(
+      'SELECT suppressed FROM whatsapp_consents WHERE phone_key = $1 LIMIT 1',
+      [phoneKey]
+    );
+    if (optOutRes.rows[0]?.is_opted_out || consentRes.rows[0]?.suppressed) {
+      if (input.downlineId) {
+        await runner.query(
+          `UPDATE downlines
+           SET whatsapp_opt_out = TRUE,
+               whatsapp_opt_out_at = COALESCE(whatsapp_opt_out_at, $2::timestamptz),
+               whatsapp_opt_in = FALSE
+           WHERE id = $1`,
+          [input.downlineId, now]
+        );
+      }
+      return { effectiveOptIn: false, effectiveOptInAt: null, suppressed: true };
+    }
+  }
+
+  if (input.optInRequested === true) {
+    if (phoneKey) {
+      await runner.query(
+        `INSERT INTO whatsapp_consents (
+          phone_key, raw_phone, opt_in_status, consent_at,
+          consent_source, consent_version, consent_text, suppressed
+        ) VALUES ($1, $2, TRUE, $3::timestamptz, $4, $5, 'Verified Downline Leader WhatsApp opt-in consent', FALSE)
+        ON CONFLICT (phone_key) DO UPDATE
+        SET raw_phone = CASE WHEN EXCLUDED.raw_phone <> '' THEN EXCLUDED.raw_phone ELSE whatsapp_consents.raw_phone END,
+            opt_in_status = TRUE,
+            consent_at = COALESCE(whatsapp_consents.consent_at, EXCLUDED.consent_at),
+            consent_source = EXCLUDED.consent_source,
+            consent_version = EXCLUDED.consent_version,
+            consent_text = EXCLUDED.consent_text,
+            suppressed = FALSE,
+            updated_at = NOW()`,
+        [phoneKey, cleanRawPhone || phoneKey, now, cleanSource, cleanVersion]
+      );
+    }
+    if (input.downlineId) {
+      await runner.query(
+        `UPDATE downlines
+         SET whatsapp_opt_in = TRUE,
+             whatsapp_opt_in_at = COALESCE(whatsapp_opt_in_at, $2::timestamptz),
+             whatsapp_consent_source = $3,
+             whatsapp_consent_version = $4,
+             whatsapp_opt_out = FALSE
+         WHERE id = $1`,
+        [input.downlineId, now, cleanSource, cleanVersion]
+      );
+    }
+    return { effectiveOptIn: true, effectiveOptInAt: now, suppressed: false };
+  }
+
+  if (input.optInRequested === false) {
+    if (input.downlineId) {
+      await runner.query(
+        `UPDATE downlines
+         SET whatsapp_opt_in = FALSE,
+             whatsapp_consent_source = $2,
+             whatsapp_consent_version = $3
+         WHERE id = $1`,
+        [input.downlineId, cleanSource, cleanVersion]
+      );
+    }
+    return { effectiveOptIn: false, effectiveOptInAt: null, suppressed: false };
+  }
+
+  return { effectiveOptIn: null, effectiveOptInAt: null, suppressed: false };
 }
 
 export const WHATSAPP_CONSENT_VERSION = 'v2-2026-12';
@@ -1124,10 +1268,18 @@ export async function syncProviderContactSubscription(
   };
 }
 
+const LEAD_ONLY_CONSENT_SOURCES = new Set(['web_lead_form', 'legacy_explicit_opt_in']);
+const DL_ONLY_CONSENT_SOURCES = new Set([
+  'admin_verified_dl_opt_in',
+  'partner_onboarding',
+  'dl_opt_in_form',
+]);
+
 export async function checkWhatsAppConsentAndSuppression(
   rawPhone: string,
   requireExplicitConsent: boolean,
-  runner: QueryRunner = getPool()
+  runner: QueryRunner = getPool(),
+  recipientRole: 'lead' | 'downline' | 'inbound_contact' = 'lead'
 ): Promise<{
   allowed: boolean;
   reasonCode: 'RECIPIENT_OPTED_OUT' | 'RECIPIENT_SUPPRESSED' | 'MISSING_WHATSAPP_CONSENT' | null;
@@ -1154,8 +1306,9 @@ export async function checkWhatsAppConsentAndSuppression(
     opt_in_status: boolean | null;
     suppressed: boolean;
     opt_out_at: string | Date | null;
+    consent_source?: string | null;
   }>(
-    `SELECT opt_in_status, suppressed, opt_out_at
+    `SELECT opt_in_status, suppressed, opt_out_at, consent_source
      FROM whatsapp_consents
      WHERE phone_key = $1
      LIMIT 1`,
@@ -1169,6 +1322,52 @@ export async function checkWhatsAppConsentAndSuppression(
       reasonCode: 'RECIPIENT_SUPPRESSED',
       reasonMessage: 'Recipient is marked suppressed from WhatsApp notifications.',
     };
+  }
+
+  if (recipientRole === 'downline') {
+    const dlRes = await runner.query<{
+      whatsapp_opt_in: boolean | null;
+      whatsapp_opt_out: boolean;
+    }>(
+      `SELECT whatsapp_opt_in, COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out
+       FROM downlines
+       WHERE whatsapp_phone <> ''
+         AND right(regexp_replace(whatsapp_phone, '[^0-9]', '', 'g'), 10) = $1
+       ORDER BY is_active DESC, id DESC
+       LIMIT 1`,
+      [phoneKey]
+    );
+    const dlRow = dlRes.rows[0] ?? null;
+
+    if (dlRow?.whatsapp_opt_out === true) {
+      return {
+        allowed: false,
+        reasonCode: 'RECIPIENT_OPTED_OUT',
+        reasonMessage: 'Downline leader has opted out of WhatsApp notifications.',
+      };
+    }
+
+    if (requireExplicitConsent) {
+      const source = (consentRow?.consent_source || '').trim();
+      const hasIndependentConsentRow =
+        consentRow?.opt_in_status === true &&
+        !consentRow.suppressed &&
+        !LEAD_ONLY_CONSENT_SOURCES.has(source);
+      const hasExplicitDlConsent =
+        dlRow?.whatsapp_opt_in === true || (dlRow?.whatsapp_opt_in !== false && hasIndependentConsentRow);
+      if (!hasExplicitDlConsent) {
+        return {
+          allowed: false,
+          reasonCode: 'MISSING_WHATSAPP_CONSENT',
+          reasonMessage:
+            dlRow?.whatsapp_opt_in === false
+              ? 'Downline leader declined WhatsApp notifications.'
+              : 'Downline leader WhatsApp opt-in consent is not recorded; DL messaging stays suppressed.',
+        };
+      }
+    }
+
+    return { allowed: true, reasonCode: null, reasonMessage: null };
   }
 
   const leadRes = await runner.query<{
@@ -1194,9 +1393,11 @@ export async function checkWhatsAppConsentAndSuppression(
   }
 
   if (requireExplicitConsent) {
+    const source = (consentRow?.consent_source || '').trim();
+    const hasLeadConsentRow =
+      consentRow?.opt_in_status === true && !DL_ONLY_CONSENT_SOURCES.has(source);
     const hasExplicitConsent =
-      consentRow?.opt_in_status === true ||
-      (consentRow === null && latestLead?.whatsapp_opt_in === true);
+      hasLeadConsentRow || (consentRow === null && latestLead?.whatsapp_opt_in === true);
     if (!hasExplicitConsent) {
       return {
         allowed: false,

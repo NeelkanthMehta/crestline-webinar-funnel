@@ -92,6 +92,11 @@ function validateWorkflowConfigEntry(
     .split(',')
     .map((k) => k.trim())
     .filter(Boolean);
+  if (keys.length > 0 && new Set(keys).size !== keys.length) {
+    errors.push(
+      `${cfg.wanotifierVarKeysEnvVar} contains duplicate variable key names for workflow "${workflow}".`
+    );
+  }
   if (rawPayloadMode === 'default' && (required || rawUrl || rawVarKeys)) {
     if (keys.length !== expected) {
       errors.push(

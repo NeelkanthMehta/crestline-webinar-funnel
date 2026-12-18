@@ -71,12 +71,13 @@
 3. Verify `GET /api/health` returns `200 {"ok":true,"database":"postgresql"}`.
 
 ### Step 7 — Configure WANotifier Environment Variables in Render
-1. In Render **Environment**, set (never commit to Git):
-   - `WANOTIFIER_PAYLOAD_MODE="custom"` *(or `"default"` + the `WANOTIFIER_*_VAR_KEYS` for all workflows)*
+1. In Render **Environment**, set (never commit to Git; keep `sync: false` in `render.yaml`):
+   - `WANOTIFIER_PAYLOAD_MODE="custom"` *(or `"default"` + `WANOTIFIER_RECIPIENT_PHONE_KEY` and all 11 `WANOTIFIER_*_VAR_KEYS`)*
    - `WANOTIFIER_WEBHOOK_SECRET="<signing secret from Step 4>"`
    - All 11 required Phase 1 `WANOTIFIER_*_WEBHOOK_URL` keys (`WANOTIFIER_FUNNEL_WEBHOOK_URL`, `WANOTIFIER_ALERT_WEBHOOK_URL`, `WANOTIFIER_NUDGE_01_WEBHOOK_URL`, `WANOTIFIER_NUDGE_02_WEBHOOK_URL`, `WANOTIFIER_NUDGE_03_WEBHOOK_URL`, `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL`, `WANOTIFIER_BOOKING_DL_WEBHOOK_URL`, `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL`, `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL`, `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL`, `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL`)
-   - Corresponding `WANOTIFIER_*_PARAM_COUNT` guards
+   - All 11 corresponding `WANOTIFIER_*_PARAM_COUNT` guards (and `WANOTIFIER_*_VAR_KEYS` if `WANOTIFIER_PAYLOAD_MODE="default"`)
    - Verify `FUNNEL_WHATSAPP_NUMBER` and `/admin` Settings -> WhatsApp number match the retained WABA number (no `+`).
+   - Confirm historical DLs remain unconsented (`whatsapp_opt_in = NULL`) until explicit partner consent is recorded via `/admin` (`WA`) or inbound WhatsApp `START`.
 2. Validate config without echoing secrets:
    ```bash
    npm run config:validate:wanotifier

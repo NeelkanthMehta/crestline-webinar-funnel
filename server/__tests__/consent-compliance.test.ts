@@ -337,6 +337,14 @@ function createPhase6Db() {
         return { rows: [], rowCount: 1 };
       }
 
+      if (/UPDATE downlines/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (/SELECT whatsapp_opt_in, COALESCE\(whatsapp_opt_out, FALSE\) AS whatsapp_opt_out\s+FROM downlines/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+
       if (/INSERT INTO whatsapp_message_logs/i.test(text)) {
         messageLogs.push({ params });
         return { rows: [{ id: messageLogs.length } as unknown as T], rowCount: 1 };
@@ -401,8 +409,8 @@ function createProviderTestService(db: ReturnType<typeof createPhase6Db>) {
       const eligibility = await checkWhatsAppConsentAndSuppression(phoneKey, false, db.runner);
       return !eligibility.allowed && eligibility.reasonCode === 'RECIPIENT_OPTED_OUT';
     },
-    checkConsent: async (phoneKey, requireExplicitConsent) =>
-      checkWhatsAppConsentAndSuppression(phoneKey, requireExplicitConsent, db.runner),
+    checkConsent: async (phoneKey, requireExplicitConsent, recipientRole) =>
+      checkWhatsAppConsentAndSuppression(phoneKey, requireExplicitConsent, db.runner, recipientRole),
     logAttempt: async (entry) => {
       db.messageLogs.push({ ...entry });
       return db.messageLogs.length;

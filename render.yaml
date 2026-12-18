@@ -54,6 +54,8 @@ services:
         value: "session_reminder"
       - key: WANOTIFIER_PAYLOAD_MODE
         value: "custom"
+      - key: WANOTIFIER_RECIPIENT_PHONE_KEY
+        value: "whatsapp_number"
       - key: WANOTIFIER_WEBHOOK_SECRET
         sync: false
       - key: WANOTIFIER_FUNNEL_WEBHOOK_URL
@@ -83,6 +85,62 @@ services:
       - key: WANOTIFIER_NUDGE_WEBHOOK_URL
         sync: false
       - key: WANOTIFIER_REMINDER_WEBHOOK_URL
+        sync: false
+      - key: WANOTIFIER_FUNNEL_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_ALERT_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_NUDGE_01_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_NUDGE_02_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_NUDGE_03_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_BOOKING_LEAD_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_BOOKING_DL_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_REMINDER_BOOKING_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_REMINDER_FINAL_DL_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_BOOKING_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_NUDGE_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_REMINDER_VAR_KEYS
+        sync: false
+      - key: WANOTIFIER_FUNNEL_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_ALERT_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_NUDGE_01_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_NUDGE_02_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_NUDGE_03_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_BOOKING_LEAD_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_BOOKING_DL_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_REMINDER_BOOKING_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_REMINDER_EVENT_DAY_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_REMINDER_FINAL_LEAD_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_REMINDER_FINAL_DL_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_BOOKING_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_NUDGE_PARAM_COUNT
+        sync: false
+      - key: WANOTIFIER_REMINDER_PARAM_COUNT
         sync: false
       - key: CRON_SECRET
         sync: false

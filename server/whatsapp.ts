@@ -13,6 +13,7 @@ import {
   type ResolvedWorkflowTemplate,
   resolveWorkflowTemplate,
   validateWorkflowVariables,
+  type WhatsAppRecipientRole,
   type WhatsAppWorkflowId,
   type WhatsAppWorkflowVariablesMap,
 } from './whatsappTemplates.ts';
@@ -41,8 +42,9 @@ export type WhatsAppErrorCategory =
   | 'network_error';
 
 // Consent requirement is defined per workflow in WORKFLOW_TEMPLATE_REGISTRY:
-// - Marketing nudges & automated Lead confirmations/reminders require explicit opt-in consent + opt-out/suppression check.
-// - Downline Leader (DL) alerts/confirmations/reminders & inbound funnel replies enforce recipient-specific opt-out/suppression checks independently.
+// - Marketing nudges, Lead confirmations/reminders, and Downline Leader (DL) alerts/confirmations/reminders ALL require explicit consent for their own role + opt-out/suppression checks.
+// - Lead and DL consent are evaluated independently by `recipientRole` (Lead consent never substitutes for DL consent).
+// - Inbound `funnel_link_reply` replies enforce opt-out/suppression checks cleanly without requiring web form opt-in.
 
 export interface NormalizedWhatsAppRecipient {
   phoneKey: string;
@@ -158,7 +160,8 @@ export interface WhatsAppServiceDeps {
   checkOptOut?: (phoneKey: string) => Promise<boolean>;
   checkConsent?: (
     phoneKey: string,
-    requireExplicitConsent: boolean
+    requireExplicitConsent: boolean,
+    recipientRole?: WhatsAppRecipientRole
   ) => Promise<{
     allowed: boolean;
     reasonCode: 'RECIPIENT_OPTED_OUT' | 'RECIPIENT_SUPPRESSED' | 'MISSING_WHATSAPP_CONSENT' | null;
@@ -208,12 +211,21 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
   const hasExplicitConsentChecker = Boolean(deps.checkConsent);
   const checkConsent =
     deps.checkConsent ??
-    (async (phoneKey: string, requireExplicitConsent: boolean) => {
+    (async (
+      phoneKey: string,
+      requireExplicitConsent: boolean,
+      recipientRole: WhatsAppRecipientRole = 'lead'
+    ) => {
       if (!(process.env.DATABASE_URL || '').trim()) {
         return { allowed: true, reasonCode: null, reasonMessage: null };
       }
       try {
-        return await checkWhatsAppConsentAndSuppression(phoneKey, requireExplicitConsent);
+        return await checkWhatsAppConsentAndSuppression(
+          phoneKey,
+          requireExplicitConsent,
+          undefined,
+          recipientRole
+        );
       } catch (err) {
         return {
           allowed: false,
@@ -388,7 +400,8 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
       if (hasExplicitConsentChecker || (process.env.DATABASE_URL || '').trim()) {
         const consentCheck = await checkConsent(
           recipientResult.recipient.phoneKey,
-          requiresExplicitConsent
+          requiresExplicitConsent,
+          workflowCfg.recipientRole
         );
         if (!consentCheck.allowed) {
           const isMissingConsent = consentCheck.reasonCode === 'MISSING_WHATSAPP_CONSENT';

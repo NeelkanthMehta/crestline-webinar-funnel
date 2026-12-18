@@ -16,6 +16,7 @@ import {
   normalizeRefId,
   parseBrowserEnv,
   query,
+  recordDownlineConsent,
   resolveLeadBookingRouting,
   sanitizeUtm,
   saveFunnelSettings,
@@ -1885,7 +1886,10 @@ async function startServer() {
     asyncHandler(async (_req, res) => {
       const [slotsRes, assignmentMode] = await Promise.all([
         query(
-          `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at
+          `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count,
+                  whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
+                  COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out, whatsapp_opt_out_at,
+                  updated_at
            FROM downlines
            ORDER BY slot_number ASC`
         ),
@@ -1907,6 +1911,8 @@ async function startServer() {
         whatsapp_phone?: string;
         city?: string;
         is_active?: boolean;
+        whatsapp_opt_in?: boolean | null;
+        whatsapp_consent_source?: string;
       };
 
       const maxRes = await query<{ next_slot: number }>(
@@ -1940,11 +1946,13 @@ async function startServer() {
 
       const now = new Date().toISOString();
       try {
-        const insertRes = await query(
+        const insertRes = await query<{ id: number }>(
           `INSERT INTO downlines (
             slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
-          RETURNING id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at`,
+          RETURNING id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count,
+                    whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
+                    COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out, whatsapp_opt_out_at, updated_at`,
           [
             slotNumber,
             code,
@@ -1956,7 +1964,27 @@ async function startServer() {
             now,
           ]
         );
-        res.status(201).json({ ok: true, downline: insertRes.rows[0], slot: insertRes.rows[0] });
+        const insertedRow = insertRes.rows[0];
+        if (typeof body.whatsapp_opt_in === 'boolean' && insertedRow) {
+          await recordDownlineConsent({
+            downlineId: insertedRow.id,
+            rawPhone: String(body.whatsapp_phone || ''),
+            optInRequested: body.whatsapp_opt_in,
+            consentSource: body.whatsapp_consent_source,
+            now,
+          });
+          const refreshed = await query(
+            `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count,
+                    whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
+                    COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out, whatsapp_opt_out_at, updated_at
+             FROM downlines WHERE id = $1 LIMIT 1`,
+            [insertedRow.id]
+          );
+          const finalRow = refreshed.rows[0] ?? insertedRow;
+          res.status(201).json({ ok: true, downline: finalRow, slot: finalRow });
+          return;
+        }
+        res.status(201).json({ ok: true, downline: insertedRow, slot: insertedRow });
       } catch (err) {
         const pgErr = err as { code?: string };
         if (pgErr.code === '23505') {
@@ -1983,6 +2011,7 @@ async function startServer() {
           whatsapp_phone?: string;
           city?: string;
           is_active?: boolean;
+          whatsapp_opt_in?: boolean | null;
         }>;
         slots?: Array<{
           slot_number: number;
@@ -1992,6 +2021,7 @@ async function startServer() {
           whatsapp_phone?: string;
           city?: string;
           is_active?: boolean;
+          whatsapp_opt_in?: boolean | null;
         }>;
       };
       const roster = body.downlines ?? body.slots;
@@ -2053,7 +2083,7 @@ async function startServer() {
             const code = String(s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`)
               .trim()
               .toUpperCase();
-            await client.query(
+            const upserted = await client.query<{ id: number }>(
               `INSERT INTO downlines (
                 slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at
               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
@@ -2064,7 +2094,8 @@ async function startServer() {
                 whatsapp_phone = EXCLUDED.whatsapp_phone,
                 city = EXCLUDED.city,
                 is_active = EXCLUDED.is_active,
-                updated_at = EXCLUDED.updated_at`,
+                updated_at = EXCLUDED.updated_at
+              RETURNING id`,
               [
                 s.slot_number,
                 code,
@@ -2076,6 +2107,17 @@ async function startServer() {
                 now,
               ]
             );
+            if (typeof s.whatsapp_opt_in === 'boolean' && upserted.rows[0]?.id) {
+              await recordDownlineConsent(
+                {
+                  downlineId: upserted.rows[0].id,
+                  rawPhone: String(s.whatsapp_phone || ''),
+                  optInRequested: s.whatsapp_opt_in,
+                  now,
+                },
+                client
+              );
+            }
           }
         });
       } catch (err) {
@@ -2107,6 +2149,8 @@ async function startServer() {
       whatsapp_phone?: string;
       city?: string;
       is_active?: boolean;
+      whatsapp_opt_in?: boolean | null;
+      whatsapp_consent_source?: string;
     };
     const code =
       body.sponsor_code === undefined ? null : String(body.sponsor_code).trim().toUpperCase();
@@ -2122,7 +2166,7 @@ async function startServer() {
     }
 
     try {
-      const updated = await query(
+      const updated = await query<{ id: number; whatsapp_phone: string }>(
         `UPDATE downlines
          SET sponsor_code = COALESCE($2, sponsor_code),
              member_id = COALESCE($3, member_id),
@@ -2133,7 +2177,9 @@ async function startServer() {
              updated_at = $8
          WHERE id = $1
          RETURNING id, slot_number, sponsor_code, member_id, member_name,
-                   whatsapp_phone, city, is_active, leads_assigned_count, updated_at`,
+                   whatsapp_phone, city, is_active, leads_assigned_count,
+                   whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
+                   COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out, whatsapp_opt_out_at, updated_at`,
         [
           id,
           code,
@@ -2149,6 +2195,24 @@ async function startServer() {
       );
       if (!updated.rows[0]) {
         res.status(404).json({ error: 'Downline not found.' });
+        return;
+      }
+      if (typeof body.whatsapp_opt_in === 'boolean') {
+        await recordDownlineConsent({
+          downlineId: id,
+          rawPhone: updated.rows[0].whatsapp_phone,
+          optInRequested: body.whatsapp_opt_in,
+          consentSource: body.whatsapp_consent_source,
+        });
+        const refreshed = await query(
+          `SELECT id, slot_number, sponsor_code, member_id, member_name,
+                  whatsapp_phone, city, is_active, leads_assigned_count,
+                  whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
+                  COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out, whatsapp_opt_out_at, updated_at
+           FROM downlines WHERE id = $1 LIMIT 1`,
+          [id]
+        );
+        res.json({ ok: true, downline: refreshed.rows[0] ?? updated.rows[0] });
         return;
       }
       res.json({ ok: true, downline: updated.rows[0] });

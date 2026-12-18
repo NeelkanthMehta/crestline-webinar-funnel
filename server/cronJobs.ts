@@ -24,6 +24,7 @@ import {
   formatIstEventTime,
   getIstDateParts,
   hasMorningReminderSentOnIstDate,
+  isDownlineConsentEligible,
   isMorningReminderWorkflow,
   isNudgeWorkflow,
   loadActiveDownlineForNotification,
@@ -281,6 +282,14 @@ async function checkCandidateBeforeDispatch(
       const dl = await loadActiveDownlineForNotification(candidate.downline_id, runner);
       if (!dl) {
         return { action: 'cancel', reason: 'downline_inactive_or_missing', status: 'cancelled' };
+      }
+      const dlConsent = await isDownlineConsentEligible(dl, runner);
+      if (!dlConsent.allowed) {
+        return {
+          action: 'cancel',
+          reason: dlConsent.reasonCode === 'RECIPIENT_OPTED_OUT' ? 'downline_opted_out' : 'downline_missing_consent',
+          status: 'suppressed',
+        };
       }
       if (metadata.bookingType === 'webinar_gg' && typeof metadata.webinarId === 'string') {
         const count = await countConfirmedWebinarParticipantsForDownline(
@@ -729,7 +738,7 @@ export async function runWhatsAppCronCycle(
 
       if (booking.assigned_downline_id) {
         const dl = await loadActiveDownlineForNotification(booking.assigned_downline_id, runner);
-        if (dl && normalizeWhatsAppRecipient(dl.whatsapp_phone).ok) {
+        if (dl && (await isDownlineConsentEligible(dl, runner)).allowed) {
           const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
             {
               jobKey: `crestline_reminder_final_dl:dl:${dl.id}:lead:${booking.id}:cal:${startEpochSec}`,
@@ -957,7 +966,7 @@ export async function runWhatsAppCronCycle(
 
       if (booking.assigned_downline_id) {
         const dl = await loadActiveDownlineForNotification(booking.assigned_downline_id, runner);
-        if (dl && normalizeWhatsAppRecipient(dl.whatsapp_phone).ok) {
+        if (dl && (await isDownlineConsentEligible(dl, runner)).allowed) {
           let count = await countConfirmedWebinarParticipantsForDownline(
             dl.id,
             webinarKeyId,

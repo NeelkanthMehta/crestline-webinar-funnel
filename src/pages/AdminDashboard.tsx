@@ -111,6 +111,8 @@ interface SlotEditRow {
   whatsapp_phone: string;
   city: string;
   is_active: boolean;
+  whatsapp_opt_in?: boolean | null;
+  whatsapp_opt_out?: boolean;
 }
 
 interface WhatsAppDeliveryStages {
@@ -350,6 +352,8 @@ export default function AdminDashboard({
             whatsapp_phone: string;
             city: string;
             is_active: boolean;
+            whatsapp_opt_in?: boolean | null;
+            whatsapp_opt_out?: boolean;
           }>;
           slots?: Array<{
             id: number;
@@ -360,6 +364,8 @@ export default function AdminDashboard({
             whatsapp_phone: string;
             city: string;
             is_active: boolean;
+            whatsapp_opt_in?: boolean | null;
+            whatsapp_opt_out?: boolean;
           }>;
         };
         if (slJson.assignment_mode) {
@@ -375,6 +381,8 @@ export default function AdminDashboard({
             whatsapp_phone: s.whatsapp_phone || '',
             city: s.city || '',
             is_active: s.is_active,
+            whatsapp_opt_in: s.whatsapp_opt_in ?? null,
+            whatsapp_opt_out: Boolean(s.whatsapp_opt_out),
           }))
         );
       }
@@ -2234,7 +2242,7 @@ export default function AdminDashboard({
                         />
 
                         <div className="sm:col-span-1 flex items-center justify-end gap-2">
-                          <label className="flex items-center gap-1.5 text-xs text-[var(--color-text-primary)] cursor-pointer select-none">
+                          <label className="flex items-center gap-1 text-xs text-[var(--color-text-primary)] cursor-pointer select-none" title="Downline active in routing">
                             <input
                               type="checkbox"
                               checked={slot.is_active}
@@ -2247,6 +2255,30 @@ export default function AdminDashboard({
                               className="w-4 h-4 accent-[#111111]"
                             />
                             <span>On</span>
+                          </label>
+                          <label
+                            className="flex items-center gap-1 text-[11px] text-[var(--color-text-secondary)] cursor-pointer select-none"
+                            title={
+                              slot.whatsapp_opt_out
+                                ? 'DL opted out via WhatsApp STOP'
+                                : 'Explicit DL WhatsApp opt-in verified'
+                            }
+                          >
+                            <input
+                              type="checkbox"
+                              checked={slot.whatsapp_opt_in === true && !slot.whatsapp_opt_out}
+                              disabled={Boolean(slot.whatsapp_opt_out)}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setSlotEdits((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, whatsapp_opt_in: checked } : row
+                                  )
+                                );
+                              }}
+                              className="w-3.5 h-3.5 accent-[#111111]"
+                            />
+                            <span>{slot.whatsapp_opt_out ? 'STOP' : 'WA'}</span>
                           </label>
                           <button
                             type="button"
