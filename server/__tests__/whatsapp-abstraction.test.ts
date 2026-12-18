@@ -12,6 +12,7 @@ import {
 import {
   ALL_WHATSAPP_WORKFLOWS,
   isValidWhatsAppWorkflowId,
+  PHASE1_REQUIRED_WORKFLOWS,
   resolveWorkflowTemplate,
   type WhatsAppWorkflowId,
 } from '../whatsappTemplates.ts';
@@ -57,8 +58,9 @@ describe('WhatsApp recipient normalization & provider selection', () => {
 });
 
 describe('WhatsApp workflow selection & template-variable mapping', () => {
-  it('validates all five workflow identifiers', () => {
-    assert.equal(ALL_WHATSAPP_WORKFLOWS.length, 5);
+  it('validates all workflow identifiers', () => {
+    assert.equal(PHASE1_REQUIRED_WORKFLOWS.length, 11);
+    assert.equal(ALL_WHATSAPP_WORKFLOWS.length, 14);
     for (const wf of ALL_WHATSAPP_WORKFLOWS) {
       assert.equal(isValidWhatsAppWorkflowId(wf), true);
     }
@@ -102,8 +104,12 @@ describe('WhatsApp workflow selection & template-variable mapping', () => {
     );
     assert.deepEqual(booking.positionalParams, ['Aarav', 'Fri, 18 Dec, 7:00 pm IST', 'https://cal.id/x']);
 
-    const nudge = resolveWorkflowTemplate('video_dropoff_nudge', { leadName: 'Aarav' }, env);
-    assert.deepEqual(nudge.positionalParams, ['Aarav']);
+    const nudge = resolveWorkflowTemplate(
+      'video_dropoff_nudge',
+      { leadName: 'Aarav', resumeUrl: 'https://example.com/resume' },
+      env
+    );
+    assert.deepEqual(nudge.positionalParams, ['Aarav', 'https://example.com/resume']);
 
     const reminder = resolveWorkflowTemplate(
       'session_reminder',
@@ -130,7 +136,7 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     const badProviderRes = await badProviderSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(badProviderRes.ok, false);
     assert.equal(badProviderRes.accepted, false);
@@ -147,7 +153,7 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     const noKeyRes = await noAiSensyKeySvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(noKeyRes.state, 'rejected_permanent');
     assert.equal(noKeyRes.errorCode, 'MISSING_API_KEY');
@@ -183,7 +189,7 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     const noVarKeysRes = await missingVarKeysSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(noVarKeysRes.state, 'rejected_permanent');
     assert.equal(noVarKeysRes.errorCode, 'MISSING_WANOTIFIER_VAR_KEYS');
@@ -304,7 +310,7 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     const authRes = await authFailSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(authAttempts, 1);
     assert.equal(authRes.ok, false);
@@ -334,7 +340,7 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     const templateErrRes = await templateErrSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(templateErrAttempts, 1);
     assert.equal(templateErrRes.state, 'rejected_permanent');
@@ -391,7 +397,7 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     const rateLimitedRes = await rateLimitedSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(rateLimitedAttempts, 2);
     assert.equal(rateLimitedRes.accepted, false);
@@ -422,7 +428,7 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     const res = await svc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(res.accepted, false);
     assert.equal(res.state, 'uncertain_timeout');

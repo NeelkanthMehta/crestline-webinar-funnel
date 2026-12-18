@@ -19,6 +19,7 @@
     "db:migrate:webhooks": "tsx scripts/migrate-webhook-events.ts",
     "db:migrate:consent": "tsx scripts/migrate-consent-compliance.ts",
     "db:migrate:jobs": "tsx scripts/migrate-whatsapp-jobs.ts",
+    "db:migrate:phase1": "tsx scripts/migrate-whatsapp-phase1.ts",
     "db:reconcile:consent": "tsx scripts/reconcile-aisensy-consents.ts",
     "config:validate:wanotifier": "tsx scripts/validate-wanotifier-config.ts"
   },

@@ -14,8 +14,16 @@ interface MockLead {
   id: number;
   name: string;
   phone: string;
+  ref_id?: string | null;
+  assigned_downline_id?: number | null;
   booking_status: 'lead' | 'booked';
   created_at: string;
+  booked_at?: string | null;
+  nudge_anchor_at?: string | null;
+  nudge_stage_sent?: number;
+  nudge_cancelled_at?: string | null;
+  booking_cancelled_at?: string | null;
+  last_morning_reminder_date?: string | null;
   appointment_start_at: string | null;
   appointment_join_url: string | null;
   dropoff_nudge_sent: boolean;
@@ -29,10 +37,15 @@ interface MockLead {
 interface MockWebinarReg {
   id: number;
   lead_id: number | null;
+  webinar_id?: string;
   webinar_start_utc: string;
   webinar_url: string;
   phone: string;
   full_name: string;
+  created_at?: string;
+  status?: 'confirmed' | 'cancelled';
+  cancelled_at?: string | null;
+  last_morning_reminder_date?: string | null;
   reminder_24h_sent: boolean;
   reminder_1h_sent: boolean;
 }
@@ -74,12 +87,7 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
       // 2. Reconcile accepted jobs for flag sync
       if (/SELECT id, payload\s+FROM whatsapp_outbound_jobs\s+WHERE status = 'accepted'/i.test(text)) {
         const matched = jobs
-          .filter(
-            (j) =>
-              j.status === 'accepted' &&
-              ((j.lead_id !== null && j.workflow === 'video_dropoff_nudge') ||
-                j.workflow === 'session_reminder')
-          )
+          .filter((j) => j.status === 'accepted')
           .slice(0, Number(params[0] || 100));
         return {
           rows: matched.map((m) => ({ id: m.id, payload: m.payload })) as unknown as T[],
@@ -87,7 +95,7 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         };
       }
 
-      // 3. Find due retryable jobs
+      // 3. Find due retryable/pending jobs
       if (/FROM whatsapp_outbound_jobs\s+WHERE status IN \('pending', 'failed_retryable'\)/i.test(text)) {
         const due = jobs
           .filter(
@@ -98,6 +106,107 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
           )
           .slice(0, Number(params[0] || 100));
         return { rows: due.map((d) => ({ ...d })) as unknown as T[], rowCount: due.length };
+      }
+
+      // 3b. Pre-dispatch live checks
+      if (/SELECT id, booking_status, created_at, nudge_anchor_at[\s\S]*FROM leads[\s\S]*WHERE id = \$1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        return {
+          rows: lead
+            ? ([
+                {
+                  id: lead.id,
+                  booking_status: lead.booking_status,
+                  created_at: lead.created_at,
+                  nudge_anchor_at: lead.nudge_anchor_at ?? null,
+                  nudge_stage_sent: lead.nudge_stage_sent ?? 0,
+                  nudge_cancelled_at: lead.nudge_cancelled_at ?? null,
+                  booking_cancelled_at: lead.booking_cancelled_at ?? null,
+                  whatsapp_opt_in: lead.whatsapp_opt_in,
+                  whatsapp_opt_out: lead.whatsapp_opt_out,
+                  whatsapp_suppressed: lead.whatsapp_suppressed,
+                },
+              ] as unknown as T[])
+            : [],
+          rowCount: lead ? 1 : 0,
+        };
+      }
+
+      if (/SELECT booking_status, booking_cancelled_at, appointment_start_at[\s\S]*FROM leads WHERE id = \$1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        return {
+          rows: lead
+            ? ([
+                {
+                  booking_status: lead.booking_status,
+                  booking_cancelled_at: lead.booking_cancelled_at ?? null,
+                  appointment_start_at: lead.appointment_start_at,
+                  whatsapp_opt_in: lead.whatsapp_opt_in,
+                  whatsapp_opt_out: lead.whatsapp_opt_out,
+                  whatsapp_suppressed: lead.whatsapp_suppressed,
+                },
+              ] as unknown as T[])
+            : [],
+          rowCount: lead ? 1 : 0,
+        };
+      }
+
+      if (/SELECT id FROM webinar_registrations\s+WHERE lead_id = \$1/i.test(text)) {
+        const reg = webinarRegs.find(
+          (r) => r.lead_id === Number(params[0]) && (r.status ?? 'confirmed') === 'confirmed' && !r.cancelled_at
+        );
+        return { rows: reg ? ([{ id: reg.id }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
+      }
+
+      if (/SELECT COALESCE\(status, 'confirmed'\) AS status, cancelled_at, webinar_start_utc\s+FROM webinar_registrations WHERE id = \$1/i.test(text)) {
+        const reg = webinarRegs.find((r) => r.id === Number(params[0]));
+        return {
+          rows: reg
+            ? ([
+                {
+                  status: reg.status ?? 'confirmed',
+                  cancelled_at: reg.cancelled_at ?? null,
+                  webinar_start_utc: reg.webinar_start_utc,
+                },
+              ] as unknown as T[])
+            : [],
+          rowCount: reg ? 1 : 0,
+        };
+      }
+
+      if (/SELECT id FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1[\s\S]*status IN \('suppressed', 'dead_letter'\)/i.test(text)) {
+        const [leadId, workflows, excludeId] = params as [number, string[], number];
+        const hit = jobs.find(
+          (j) =>
+            j.lead_id === leadId &&
+            workflows.includes(j.workflow) &&
+            (j.status === 'suppressed' || j.status === 'dead_letter') &&
+            j.id !== excludeId
+        );
+        return { rows: hit ? ([{ id: hit.id }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
+      }
+
+      if (/SELECT id\s+FROM whatsapp_outbound_jobs\s+WHERE phone_key = \$1/i.test(text)) {
+        const [phoneKey, workflows, istDateKey] = params as [string, string[], string];
+        const hit = jobs.find((j) => {
+          if (j.phone_key !== phoneKey || !workflows.includes(j.workflow)) return false;
+          if (!['accepted', 'processing', 'uncertain_timeout'].includes(j.status)) return false;
+          const p = parseJobPayload(j.payload);
+          return p.sentIstDate === istDateKey || p.metadata?.istDateKey === istDateKey;
+        });
+        return { rows: hit ? ([{ id: hit.id }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
+      }
+
+      if (/SELECT id\s+FROM whatsapp_message_logs\s+WHERE phone_key = \$1/i.test(text)) {
+        const [phoneKey, workflows, istDateKey] = params as [string, string[], string];
+        const hit = logs.find(
+          (l) =>
+            l.phoneKey === phoneKey &&
+            workflows.includes(String(l.workflow)) &&
+            l.accepted === true &&
+            l.sentIstDate === istDateKey
+        );
+        return { rows: hit ? ([{ id: Number(hit.id) }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
       }
 
       // 4. Claim existing due job by ID
@@ -119,6 +228,20 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         return { rows: [{ ...job }] as unknown as T[], rowCount: 1 };
       }
 
+      // 4b. Cancel job by ID
+      if (/UPDATE whatsapp_outbound_jobs\s+SET status = \$2,\s+cancelled_at/i.test(text)) {
+        const [id, nextStatus, reason] = params as [number, WhatsAppOutboundJobRow['status'], string];
+        const job = jobs.find((j) => j.id === id);
+        if (job && ['pending', 'failed_retryable', 'processing'].includes(job.status)) {
+          job.status = nextStatus;
+          job.cancelled_at = new Date(currentNowMs).toISOString();
+          job.cancel_reason = reason;
+          job.locked_at = null;
+          return { rows: [{ id: job.id } as unknown as T], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+
       // 5. Enqueue + atomic claim by job_key
       if (/INSERT INTO whatsapp_outbound_jobs/i.test(text)) {
         const [
@@ -131,6 +254,9 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
           recipientName,
           payloadJson,
           maxAttempts,
+          downlineId,
+          scheduledFor,
+          expiresAt,
         ] = params as [
           string,
           WhatsAppOutboundJobRow['workflow'],
@@ -141,6 +267,9 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
           string,
           string,
           number,
+          number | null,
+          string | null,
+          string | null,
         ];
         const existing = jobs.find((j) => j.job_key === jobKey);
         if (existing) {
@@ -165,6 +294,7 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
           workflow,
           lead_id: leadId,
           webinar_registration_id: webinarRegId,
+          downline_id: downlineId ?? null,
           phone_key: phoneKey,
           destination_phone: destinationPhone,
           recipient_name: recipientName,
@@ -174,6 +304,8 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
           provider_message_id: null,
           attempts: 1,
           max_attempts: maxAttempts,
+          scheduled_for: scheduledFor ?? null,
+          expires_at: expiresAt ?? null,
           next_attempt_at: nowIso,
           locked_at: nowIso,
           last_http_status: null,
@@ -181,6 +313,8 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
           last_error_message: null,
           accepted_at: null,
           reconciled_at: null,
+          cancelled_at: null,
+          cancel_reason: null,
           created_at: nowIso,
           updated_at: nowIso,
         };
@@ -271,23 +405,29 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
 
       // 9. Due drop-off nudges query
       if (/FROM leads\s+WHERE booking_status = 'lead'/i.test(text)) {
+        const nudgeWorkflows = (params[0] as string[]) || [];
         const thirtyMinAgo = currentNowMs - 30 * 60 * 1000;
         const matched = leads.filter((l) => {
-          if (l.booking_status !== 'lead' || l.dropoff_nudge_sent) return false;
-          if (new Date(l.created_at).getTime() > thirtyMinAgo) return false;
+          if (l.booking_status !== 'lead' || l.nudge_cancelled_at || l.booking_cancelled_at) return false;
+          if ((l.nudge_stage_sent ?? 0) >= 3) return false;
+          const anchor = l.nudge_anchor_at || l.created_at;
+          if (new Date(anchor).getTime() > thirtyMinAgo) return false;
           if (l.whatsapp_opt_out || l.whatsapp_suppressed || l.whatsapp_opt_in !== true) return false;
-          const existingJob = jobs.find(
-            (j) =>
-              j.job_key === `video_dropoff_nudge:lead:${l.id}` &&
-              ['accepted', 'processing', 'uncertain_timeout', 'suppressed', 'dead_letter'].includes(
-                j.status
-              )
+          const hasReg = webinarRegs.some(
+            (wr) => wr.lead_id === l.id && (wr.status ?? 'confirmed') === 'confirmed' && !wr.cancelled_at
           );
-          if (existingJob) return false;
+          if (hasReg) return false;
+          const blockedJob = jobs.find(
+            (j) =>
+              j.lead_id === l.id &&
+              nudgeWorkflows.includes(j.workflow) &&
+              ['suppressed', 'dead_letter'].includes(j.status)
+          );
+          if (blockedJob) return false;
           const unresolvedLog = logs.some(
             (log) =>
               log.leadId === l.id &&
-              log.workflow === 'video_dropoff_nudge' &&
+              nudgeWorkflows.includes(String(log.workflow)) &&
               log.status === 'uncertain_timeout' &&
               !log.reconciledAt
           );
@@ -299,14 +439,13 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
       // 10. Due appointment reminders query
       if (/FROM leads\s+WHERE booking_status = 'booked'/i.test(text)) {
         const matched = leads.filter((l) => {
-          if (l.booking_status !== 'booked' || !l.appointment_start_at) return false;
+          if (l.booking_status !== 'booked' || l.booking_cancelled_at || !l.appointment_start_at) return false;
           if (new Date(l.appointment_start_at).getTime() <= currentNowMs) return false;
-          if (l.reminder_24h_sent && l.reminder_1h_sent) return false;
           if (l.whatsapp_opt_out || l.whatsapp_suppressed || l.whatsapp_opt_in !== true) return false;
           const unresolvedLog = logs.some(
             (log) =>
               log.leadId === l.id &&
-              log.workflow === 'session_reminder' &&
+              ['session_reminder', 'crestline_reminder_booking', 'crestline_reminder_event_day', 'crestline_reminder_final_lead'].includes(String(log.workflow)) &&
               log.status === 'uncertain_timeout' &&
               !log.reconciledAt
           );
@@ -317,19 +456,27 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
 
       // 11. Due webinar reminders query
       if (/FROM webinar_registrations wr/i.test(text)) {
-        const matched = webinarRegs.filter((wr) => {
-          if (new Date(wr.webinar_start_utc).getTime() <= currentNowMs) return false;
-          if (wr.reminder_24h_sent && wr.reminder_1h_sent) return false;
-          const lead = wr.lead_id ? leads.find((l) => l.id === wr.lead_id) : null;
-          if (!lead || lead.whatsapp_opt_out || lead.whatsapp_suppressed || lead.whatsapp_opt_in !== true) {
-            return false;
-          }
-          return true;
-        });
+        const matched = webinarRegs
+          .filter((wr) => {
+            if (new Date(wr.webinar_start_utc).getTime() <= currentNowMs) return false;
+            if ((wr.status ?? 'confirmed') === 'cancelled' || wr.cancelled_at) return false;
+            const lead = wr.lead_id ? leads.find((l) => l.id === wr.lead_id) : null;
+            if (!lead || lead.whatsapp_opt_out || lead.whatsapp_suppressed || lead.whatsapp_opt_in !== true) {
+              return false;
+            }
+            return true;
+          })
+          .map((wr) => {
+            const lead = wr.lead_id ? leads.find((l) => l.id === wr.lead_id) : null;
+            return {
+              ...wr,
+              assigned_downline_id: lead?.assigned_downline_id ?? null,
+            };
+          });
         return { rows: matched as unknown as T[], rowCount: matched.length };
       }
 
-      // 12. Legacy flag updates
+      // 12. Legacy flag updates & stage/date updates
       if (/UPDATE leads SET dropoff_nudge_sent = TRUE/i.test(text)) {
         if (failFlagSyncOnce) {
           failFlagSyncOnce = false;
@@ -339,9 +486,20 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         if (lead) lead.dropoff_nudge_sent = true;
         return { rows: [], rowCount: lead ? 1 : 0 };
       }
+      if (/UPDATE leads SET nudge_stage_sent = GREATEST/i.test(text)) {
+        const [id, stage] = params as [number, number];
+        const lead = leads.find((l) => l.id === id);
+        if (lead) lead.nudge_stage_sent = Math.max(lead.nudge_stage_sent ?? 0, stage);
+        return { rows: [], rowCount: lead ? 1 : 0 };
+      }
       if (/UPDATE leads SET reminder_24h_sent = TRUE/i.test(text)) {
         const lead = leads.find((l) => l.id === Number(params[0]) && !l.reminder_24h_sent);
         if (lead) lead.reminder_24h_sent = true;
+        return { rows: [], rowCount: lead ? 1 : 0 };
+      }
+      if (/UPDATE leads SET last_morning_reminder_date = \$2/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        if (lead) lead.last_morning_reminder_date = String(params[1]);
         return { rows: [], rowCount: lead ? 1 : 0 };
       }
       if (/UPDATE leads SET reminder_1h_sent = TRUE/i.test(text)) {
@@ -354,10 +512,25 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         if (reg) reg.reminder_24h_sent = true;
         return { rows: [], rowCount: reg ? 1 : 0 };
       }
+      if (/UPDATE webinar_registrations SET last_morning_reminder_date = \$2/i.test(text)) {
+        const reg = webinarRegs.find((r) => r.id === Number(params[0]));
+        if (reg) reg.last_morning_reminder_date = String(params[1]);
+        return { rows: [], rowCount: reg ? 1 : 0 };
+      }
       if (/UPDATE webinar_registrations SET reminder_1h_sent = TRUE/i.test(text)) {
         const reg = webinarRegs.find((r) => r.id === Number(params[0]) && !r.reminder_1h_sent);
         if (reg) reg.reminder_1h_sent = true;
         return { rows: [], rowCount: reg ? 1 : 0 };
+      }
+
+      if (/UPDATE leads\s+SET nudge_cancelled_at/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        if (lead) lead.nudge_cancelled_at = new Date(currentNowMs).toISOString();
+        return { rows: [], rowCount: lead ? 1 : 0 };
+      }
+
+      if (/UPDATE whatsapp_outbound_jobs\s+SET status = 'cancelled'/i.test(text)) {
+        return { rows: [], rowCount: 0 };
       }
 
       if (/UPDATE whatsapp_message_logs\s+SET reconciled_at/i.test(text)) {
@@ -407,18 +580,36 @@ function createServiceHarness(
       AISENSY_API_KEY: 'aisensy-key',
       AISENSY_FUNNEL_CAMPAIGN: 'funnel_link_reply',
       AISENSY_ALERT_CAMPAIGN: 'downline_lead_alert',
+      AISENSY_NUDGE_01_CAMPAIGN: 'crestline_nudge_01_gentle',
+      AISENSY_NUDGE_02_CAMPAIGN: 'crestline_nudge_02_interest',
+      AISENSY_NUDGE_03_CAMPAIGN: 'crestline_nudge_03_action',
+      AISENSY_BOOKING_LEAD_CAMPAIGN: 'crestline_booking_confirmation_lead',
+      AISENSY_BOOKING_DL_CAMPAIGN: 'crestline_booking_confirmation_dl',
+      AISENSY_REMINDER_BOOKING_CAMPAIGN: 'crestline_reminder_booking',
+      AISENSY_REMINDER_EVENT_DAY_CAMPAIGN: 'crestline_reminder_event_day',
+      AISENSY_REMINDER_FINAL_LEAD_CAMPAIGN: 'crestline_reminder_final_lead',
+      AISENSY_REMINDER_FINAL_DL_CAMPAIGN: 'crestline_reminder_final_dl',
       AISENSY_BOOKING_CAMPAIGN: 'booking_confirmed',
       AISENSY_NUDGE_CAMPAIGN: 'video_dropoff_nudge',
       AISENSY_REMINDER_CAMPAIGN: 'session_reminder',
       WANOTIFIER_PAYLOAD_MODE: 'custom',
       WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/f',
       WANOTIFIER_ALERT_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/a',
+      WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n1',
+      WANOTIFIER_NUDGE_02_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n2',
+      WANOTIFIER_NUDGE_03_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n3',
+      WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/bl',
+      WANOTIFIER_BOOKING_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/bdl',
+      WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rb',
+      WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/red',
+      WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rfl',
+      WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rfdl',
       WANOTIFIER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/b',
       WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n',
       WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/r',
     }),
     timeoutMs: 100,
-    maxAttempts: 1, // Outbox owns bounded retry cadence safely across cron ticks
+    maxAttempts: 1,
     checkConsent: async (phoneKey) => {
       const lead = db.leads.find((l) => normalizePhoneKey(l.phone) === phoneKey);
       if (lead && (lead.whatsapp_opt_out || lead.whatsapp_suppressed)) {
@@ -450,6 +641,7 @@ function createServiceHarness(
 
 describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
   it('1 & 2. processes pending nudge, Cal ID, and webinar reminders once and skips already-sent reminders', async () => {
+    // 2026-12-18T10:00:00.000Z = 3:30 PM IST Dec 18
     const baseMs = Date.parse('2026-12-18T10:00:00.000Z');
     const db = createSchedulingMockDb(baseMs);
     db.leads.push(
@@ -474,7 +666,9 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
         phone: '9811110002',
         booking_status: 'booked',
         created_at: new Date(baseMs - 120 * 60 * 1000).toISOString(),
-        appointment_start_at: new Date(baseMs + 20 * 60 * 60 * 1000).toISOString(), // 20h ahead -> 24h window
+        booked_at: new Date(baseMs - 90 * 60 * 1000).toISOString(),
+        // Event at 19 Dec 10:45 AM IST (45 min away from 10:00 AM IST, or let's put it 30m ahead of baseMs)
+        appointment_start_at: new Date(baseMs + 45 * 60 * 1000).toISOString(), // 45m ahead -> 60m final window
         appointment_join_url: 'https://cal.id/rajiv/call-2',
         dropoff_nudge_sent: false,
         reminder_24h_sent: false,
@@ -489,9 +683,10 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
         phone: '9811110003',
         booking_status: 'lead',
         created_at: new Date(baseMs - 60 * 60 * 1000).toISOString(),
+        nudge_stage_sent: 1,
         appointment_start_at: null,
         appointment_join_url: null,
-        dropoff_nudge_sent: true, // already sent!
+        dropoff_nudge_sent: true, // stage 1 already sent, stage 2 not due until 24h!
         reminder_24h_sent: false,
         reminder_1h_sent: false,
         whatsapp_opt_in: true,
@@ -502,10 +697,12 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     db.webinarRegs.push({
       id: 11,
       lead_id: 2,
-      webinar_start_utc: new Date(baseMs + 30 * 60 * 1000).toISOString(), // 30m ahead -> 1h window
+      webinar_id: 'web_11',
+      webinar_start_utc: new Date(baseMs + 30 * 60 * 1000).toISOString(), // 30m ahead -> 60m final window
       webinar_url: 'https://webinar.gg/join/tok11',
       phone: '9811110002',
       full_name: 'Cal Prospect',
+      created_at: new Date(baseMs - 2 * 60 * 60 * 1000).toISOString(),
       reminder_24h_sent: true,
       reminder_1h_sent: false,
     });
@@ -522,11 +719,13 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     });
 
     assert.equal(summary.nudges, 1);
-    assert.equal(summary.reminders, 2); // 1 Cal 24h + 1 Webinar 1h
+    assert.equal(summary.nudgeBreakdown.nudge1, 1);
+    assert.equal(summary.reminders, 2); // 1 Cal 60m + 1 Webinar 60m
+    assert.equal(summary.reminderBreakdown.finalLead, 2);
     assert.equal(providerCalls.length, 3);
     assert.equal(db.leads[0].dropoff_nudge_sent, true);
-    assert.equal(db.leads[1].reminder_24h_sent, true);
-    assert.equal(db.leads[1].reminder_1h_sent, false);
+    assert.equal(db.leads[0].nudge_stage_sent, 1);
+    assert.equal(db.leads[1].reminder_1h_sent, true);
     assert.equal(db.webinarRegs[0].reminder_1h_sent, true);
     assert.equal(db.jobs.length, 3);
     assert.ok(db.jobs.every((j) => j.status === 'accepted' && j.provider === 'wanotifier'));
@@ -586,11 +785,14 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     // Direct duplicate jobKey enqueue after accepted also returns claimed: false
     const dupAttempt = await enqueueAndDispatchWhatsAppJob(
       {
-        jobKey: 'video_dropoff_nudge:lead:21',
-        workflow: 'video_dropoff_nudge',
+        jobKey: 'crestline_nudge_01_gentle:lead:21',
+        workflow: 'crestline_nudge_01_gentle',
         destinationPhone: '9822220001',
         leadId: 21,
-        variables: { leadName: 'Concurrent Lead' },
+        variables: {
+          firstName: 'Concurrent',
+          resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9822220001',
+        },
       },
       { runner: db.runner, sendWhatsAppNotification: (req) => service.sendNotification(req) }
     );
@@ -639,7 +841,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       if ((body.recipient as Record<string, unknown>)?.name === 'Timeout Lead') {
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => {
-            const err = new Error('Timed out');
+            const err = new Error('The operation was aborted');
             err.name = 'AbortError';
             reject(err);
           });
@@ -659,17 +861,15 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       /Simulated crash/
     );
 
-    // Lead 31 timed out before crash OR let's run cron after restart
     const afterCrash = await runWhatsAppCronCycle({
       runner: db.runner,
       sendWhatsAppNotification: (req) => service.sendNotification(req),
       getNowMs: db.getNowMs,
     });
 
-    // Lead 31's job was accepted before crash -> its flag is synced WITHOUT resending!
     assert.equal(afterCrash.acceptedFlagsSynced, 1);
-    assert.equal(db.leads[0].dropoff_nudge_sent, false); // timed out
-    assert.equal(db.leads[1].dropoff_nudge_sent, true); // synced!
+    assert.equal(db.leads[0].dropoff_nudge_sent, false);
+    assert.equal(db.leads[1].dropoff_nudge_sent, true);
     const timeoutJob = db.jobs.find((j) => j.lead_id === 31);
     assert.equal(timeoutJob?.status, 'uncertain_timeout');
 
@@ -680,7 +880,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       getNowMs: db.getNowMs,
     });
     assert.equal(thirdRun.nudges, 0);
-    assert.equal(providerCalls.length, 2); // 1 for Lead 31 (timeout) + 1 for Lead 32 (accepted)
+    assert.equal(providerCalls.length, 2);
 
     // Operator confirms Lead 31 actually went out -> syncs flag cleanly
     const reconciled = await reconcileOutboundWhatsAppJob(
@@ -693,18 +893,24 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     assert.equal(reconciled.flagSynced, true);
     assert.equal(db.leads[0].dropoff_nudge_sent, true);
 
-    // Stale 'processing' lock > 5 min (mid-HTTP crash / lost response) transitions to uncertain_timeout
+    // Stale 'processing' lock > 5 min transitions to uncertain_timeout
     db.jobs.push({
       id: 999,
-      job_key: 'booking_confirmed:lead:31:cal:crashed',
-      workflow: 'booking_confirmed',
+      job_key: 'crestline_booking_confirmation_lead:lead:31:cal:crashed',
+      workflow: 'crestline_booking_confirmation_lead',
       lead_id: 31,
       webinar_registration_id: null,
       phone_key: '9833330001',
       destination_phone: '9833330001',
       recipient_name: 'Timeout Lead',
       payload: parseJobPayload({
-        variables: { recipientName: 'Timeout Lead', sessionTimeLabel: '7 PM', actionUrl: 'https://cal.id/x' },
+        variables: {
+          leadName: 'Timeout Lead',
+          eventDate: 'Fri, 18 Dec 2026',
+          eventTime: '7:00 PM IST',
+          venueOrMode: 'Personal 1-on-1 Call (Cal ID)',
+          joinUrl: 'https://cal.id/x',
+        },
       }),
       status: 'processing',
       provider: 'wanotifier',
@@ -728,7 +934,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     });
     assert.equal(staleRecovery.staleRecoveredToUncertain, 1);
     assert.equal(db.jobs.find((j) => j.id === 999)?.status, 'uncertain_timeout');
-    assert.equal(providerCalls.length, 2); // never blindly resent!
+    assert.equal(providerCalls.length, 2);
   });
 
   it('6 & 7. retries transient failures with backoff, recovers after restart, and dead-letters permanent errors', async () => {
@@ -803,7 +1009,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     });
     assert.equal(providerCalls.length, 2);
 
-    // After backoff expires (e.g. server restarted) -> retries transient ONLY, dead_letter stays untouched
+    // After backoff expires -> retries transient ONLY, dead_letter stays untouched
     db.advanceMs(90 * 1000);
     const recovered = await runWhatsAppCronCycle({
       runner: db.runner,
@@ -842,7 +1048,8 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
         phone: '9855550002',
         booking_status: 'booked',
         created_at: new Date(baseMs - 120 * 60 * 1000).toISOString(),
-        appointment_start_at: new Date(baseMs + 5 * 60 * 60 * 1000).toISOString(), // 5h -> 24h window first, then 1h later
+        booked_at: new Date(baseMs - 90 * 60 * 1000).toISOString(),
+        appointment_start_at: new Date(baseMs + 45 * 60 * 1000).toISOString(),
         appointment_join_url: 'https://cal.id/rajiv/52',
         dropoff_nudge_sent: false,
         reminder_24h_sent: false,
@@ -855,31 +1062,25 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
 
     const providerRef = { current: 'wanotifier' as 'aisensy' | 'wanotifier' };
     const { service, providerCalls } = createServiceHarness(db, providerRef, async (_url, body) => {
-      if (providerRef.current === 'wanotifier' && body.workflow === 'session_reminder') {
-        // Simulated WANotifier reminder outage triggering emergency rollback
+      if (providerRef.current === 'wanotifier' && body.workflow === 'crestline_reminder_final_lead') {
         return new Response('WANotifier 502', { status: 502 });
       }
       return new Response(JSON.stringify({ id: `msg_${providerCalls.length}` }), { status: 200 });
     });
 
-    // Step 1: Under WANotifier -> Lead 51 nudge is ACCEPTED; Lead 52 24h reminder fails 502 (queued failed_retryable)
     await runWhatsAppCronCycle({
       runner: db.runner,
       sendWhatsAppNotification: (req) => service.sendNotification(req),
       getNowMs: db.getNowMs,
     });
-    assert.equal(db.jobs.find((j) => j.job_key === 'video_dropoff_nudge:lead:51')?.provider, 'wanotifier');
-    assert.equal(db.jobs.find((j) => j.job_key === 'video_dropoff_nudge:lead:51')?.status, 'accepted');
-    assert.equal(
-      db.jobs.find((j) => j.job_key === 'session_reminder:lead:52:24h')?.status,
-      'failed_retryable'
-    );
+    assert.equal(db.jobs.find((j) => j.job_key === 'crestline_nudge_01_gentle:lead:51')?.provider, 'wanotifier');
+    assert.equal(db.jobs.find((j) => j.job_key === 'crestline_nudge_01_gentle:lead:51')?.status, 'accepted');
+    const remJob = db.jobs.find((j) => j.workflow === 'crestline_reminder_final_lead' && j.lead_id === 52);
+    assert.equal(remJob?.status, 'failed_retryable');
 
-    // Step 2: Emergency rollback -> switch WHATSAPP_PROVIDER back to 'aisensy' + advance 2 min past backoff
+    // Emergency rollback -> switch WHATSAPP_PROVIDER back to 'aisensy' + advance 2 min past backoff
     providerRef.current = 'aisensy';
     db.advanceMs(2 * 60 * 1000);
-
-    // Even if an external glitch cleared leads[0].dropoff_nudge_sent = false, AiSensy MUST NOT resend Lead 51!
     db.leads[0].dropoff_nudge_sent = false;
 
     const rollbackSummary = await runWhatsAppCronCycle({
@@ -887,13 +1088,13 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       sendWhatsAppNotification: (req) => service.sendNotification(req),
       getNowMs: db.getNowMs,
     });
-    assert.equal(rollbackSummary.retriesRecovered, 1); // Lead 52 24h recovered via AiSensy!
-    assert.equal(rollbackSummary.acceptedFlagsSynced, 1); // Lead 51 flag re-synced without resend!
+    assert.equal(rollbackSummary.retriesRecovered, 1);
+    assert.equal(rollbackSummary.acceptedFlagsSynced, 1);
     assert.equal(db.leads[0].dropoff_nudge_sent, true);
 
     const aisensyCalls = providerCalls.filter((c) => c.provider === 'aisensy');
     assert.equal(aisensyCalls.length, 1);
     assert.equal(aisensyCalls[0].phone, '919855550002');
-    assert.equal(aisensyCalls[0].workflow, 'session_reminder');
+    assert.equal(aisensyCalls[0].workflow, 'crestline_reminder_final_lead');
   });
 });

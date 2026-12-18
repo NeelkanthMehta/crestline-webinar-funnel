@@ -1,6 +1,8 @@
 import {
-  ALL_WHATSAPP_WORKFLOWS,
+  getRequiredFieldCount,
   getWorkflowTemplateConfig,
+  LEGACY_WHATSAPP_WORKFLOWS,
+  PHASE1_REQUIRED_WORKFLOWS,
   type WhatsAppWorkflowId,
 } from './whatsappTemplates.ts';
 
@@ -13,20 +15,96 @@ export interface WaNotifierConfigValidationResult {
   warnings: string[];
 }
 
-const CODE_SUPPLIED_PARAM_COUNTS: Record<WhatsAppWorkflowId, number> = {
-  funnel_link_reply: 2,
-  downline_lead_alert: 3,
-  booking_confirmed: 3,
-  video_dropoff_nudge: 1,
-  session_reminder: 3,
-};
-
 function looksLikePlaceholder(raw: string): boolean {
   return /(?:your[_-]|paste|placeholder|example\.com|<|>)/i.test(raw);
 }
 
 function summarizeHost(url: URL): string {
   return `${url.protocol}//${url.host}`;
+}
+
+function validateWorkflowConfigEntry(
+  workflow: WhatsAppWorkflowId,
+  required: boolean,
+  rawPayloadMode: string,
+  env: Record<string, string | undefined>,
+  seenUrls: Map<string, WhatsAppWorkflowId>,
+  errors: string[]
+): boolean {
+  const cfg = getWorkflowTemplateConfig(workflow);
+  const rawUrl = (env[cfg.wanotifierWebhookUrlEnvVar] || '').trim();
+  const rawParamCount = (env[cfg.wanotifierParamCountEnvVar] || '').trim();
+  const rawVarKeys = (env[cfg.wanotifierVarKeysEnvVar] || '').trim();
+
+  const isConfigured = Boolean(rawUrl || rawParamCount || rawVarKeys);
+  if (!required && !isConfigured) {
+    return false;
+  }
+
+  if (required || rawUrl) {
+    if (!rawUrl) {
+      errors.push(`${cfg.wanotifierWebhookUrlEnvVar} is not configured for workflow "${workflow}".`);
+    } else if (looksLikePlaceholder(rawUrl)) {
+      errors.push(`${cfg.wanotifierWebhookUrlEnvVar} still contains placeholder text.`);
+    } else {
+      let parsed: URL | null = null;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        errors.push(`${cfg.wanotifierWebhookUrlEnvVar} is not a valid URL.`);
+      }
+
+      if (parsed) {
+        if (parsed.protocol !== 'https:') {
+          errors.push(
+            `${cfg.wanotifierWebhookUrlEnvVar} (${summarizeHost(parsed)}) must use https:// in WANotifier production.`
+          );
+        }
+        const previousWorkflow = seenUrls.get(parsed.toString());
+        if (previousWorkflow) {
+          errors.push(
+            `${cfg.wanotifierWebhookUrlEnvVar} duplicates ${getWorkflowTemplateConfig(previousWorkflow).wanotifierWebhookUrlEnvVar}; each WANotifier transactional notification has its own unique URL.`
+          );
+        } else {
+          seenUrls.set(parsed.toString(), workflow);
+        }
+      }
+    }
+  }
+
+  const expected = getRequiredFieldCount(workflow);
+  if (rawParamCount) {
+    if (!/^\d+$/.test(rawParamCount)) {
+      errors.push(
+        `${cfg.wanotifierParamCountEnvVar} must be a non-negative integer for workflow "${workflow}".`
+      );
+    } else {
+      const configuredCount = Number.parseInt(rawParamCount, 10);
+      if (configuredCount !== expected) {
+        errors.push(
+          `TEMPLATE_PARAM_COUNT_MISMATCH: ${cfg.wanotifierParamCountEnvVar}=${configuredCount} does not match the ${expected} variable(s) supplied by code for workflow "${workflow}".`
+        );
+      }
+    }
+  }
+
+  const keys = rawVarKeys
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+  if (rawPayloadMode === 'default' && (required || rawUrl || rawVarKeys)) {
+    if (keys.length !== expected) {
+      errors.push(
+        `${cfg.wanotifierVarKeysEnvVar} must define ${expected} comma-separated variable key(s) for workflow "${workflow}" when WANOTIFIER_PAYLOAD_MODE="default" (found ${keys.length}).`
+      );
+    }
+  } else if (keys.length > 0 && keys.length !== expected) {
+    errors.push(
+      `TEMPLATE_PARAM_COUNT_MISMATCH: ${cfg.wanotifierVarKeysEnvVar} defines ${keys.length} key(s), which does not match the ${expected} variable(s) supplied by code for workflow "${workflow}".`
+    );
+  }
+
+  return true;
 }
 
 export function validateWaNotifierConfig(
@@ -57,89 +135,25 @@ export function validateWaNotifierConfig(
   }
 
   const seenUrls = new Map<string, WhatsAppWorkflowId>();
-  for (const workflow of ALL_WHATSAPP_WORKFLOWS) {
-    const cfg = getWorkflowTemplateConfig(workflow);
-    const rawUrl = (env[cfg.wanotifierWebhookUrlEnvVar] || '').trim();
-    if (!rawUrl) {
-      errors.push(`${cfg.wanotifierWebhookUrlEnvVar} is not configured for workflow "${workflow}".`);
-      continue;
-    }
+  let checkedWorkflows = 0;
 
-    if (looksLikePlaceholder(rawUrl)) {
-      errors.push(`${cfg.wanotifierWebhookUrlEnvVar} still contains placeholder text.`);
-      continue;
-    }
-
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      errors.push(`${cfg.wanotifierWebhookUrlEnvVar} is not a valid URL.`);
-      continue;
-    }
-
-    if (parsed.protocol !== 'https:') {
-      errors.push(
-        `${cfg.wanotifierWebhookUrlEnvVar} (${summarizeHost(parsed)}) must use https:// in WANotifier production.`
-      );
-    }
-
-    const previousWorkflow = seenUrls.get(parsed.toString());
-    if (previousWorkflow) {
-      errors.push(
-        `${cfg.wanotifierWebhookUrlEnvVar} duplicates ${getWorkflowTemplateConfig(previousWorkflow).wanotifierWebhookUrlEnvVar}; each WANotifier transactional notification has its own unique URL.`
-      );
-    } else {
-      seenUrls.set(parsed.toString(), workflow);
-    }
-
-    const expected = CODE_SUPPLIED_PARAM_COUNTS[workflow];
-    const rawParamCount = (env[cfg.wanotifierParamCountEnvVar] || '').trim();
-    if (rawParamCount) {
-      if (!/^\d+$/.test(rawParamCount)) {
-        errors.push(
-          `${cfg.wanotifierParamCountEnvVar} must be a non-negative integer for workflow "${workflow}".`
-        );
-      } else {
-        const configuredCount = Number.parseInt(rawParamCount, 10);
-        if (configuredCount !== expected) {
-          errors.push(
-            `TEMPLATE_PARAM_COUNT_MISMATCH: ${cfg.wanotifierParamCountEnvVar}=${configuredCount} does not match the ${expected} variable(s) supplied by code for workflow "${workflow}".`
-          );
-        }
-      }
-    }
-
-    const rawVarKeys = (env[cfg.wanotifierVarKeysEnvVar] || '').trim();
-    const keys = rawVarKeys
-      .split(',')
-      .map((k) => k.trim())
-      .filter(Boolean);
-    if (rawPayloadMode === 'default') {
-      if (keys.length !== expected) {
-        errors.push(
-          `${cfg.wanotifierVarKeysEnvVar} must define ${expected} comma-separated variable key(s) for workflow "${workflow}" when WANOTIFIER_PAYLOAD_MODE="default" (found ${keys.length}).`
-        );
-      }
-    } else if (keys.length > 0 && keys.length !== expected) {
-      errors.push(
-        `TEMPLATE_PARAM_COUNT_MISMATCH: ${cfg.wanotifierVarKeysEnvVar} defines ${keys.length} key(s), which does not match the ${expected} variable(s) supplied by code for workflow "${workflow}".`
-      );
+  for (const workflow of PHASE1_REQUIRED_WORKFLOWS) {
+    if (validateWorkflowConfigEntry(workflow, true, rawPayloadMode, env, seenUrls, errors)) {
+      checkedWorkflows += 1;
     }
   }
 
-  const nudgeParamCountRaw = (env.WANOTIFIER_NUDGE_PARAM_COUNT || '').trim();
-  if (!nudgeParamCountRaw) {
-    warnings.push(
-      'video_dropoff_nudge reminder: WANOTIFIER_NUDGE_PARAM_COUNT is not set. Confirm whether WANotifier template copy uses 1 variable ({{1}}) or 2 variables ({{1}}, {{2}}) and set WANOTIFIER_NUDGE_PARAM_COUNT (or align code) before enabling nudge cron (see docs/wanotifier-template-migration.md).'
-    );
+  for (const workflow of LEGACY_WHATSAPP_WORKFLOWS) {
+    if (validateWorkflowConfigEntry(workflow, false, rawPayloadMode, env, seenUrls, errors)) {
+      checkedWorkflows += 1;
+    }
   }
 
   return {
     valid: errors.length === 0,
     provider,
     payloadMode: rawPayloadMode,
-    checkedWorkflows: ALL_WHATSAPP_WORKFLOWS.length,
+    checkedWorkflows,
     errors,
     warnings,
   };

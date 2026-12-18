@@ -12,18 +12,23 @@ export type OutboundJobStatus =
   | 'failed_retryable'
   | 'dead_letter'
   | 'uncertain_timeout'
-  | 'suppressed';
+  | 'suppressed'
+  | 'cancelled';
 
 export interface OutboundJobFlagSync {
   table: 'leads' | 'webinar_registrations';
   id: number;
   column: 'dropoff_nudge_sent' | 'reminder_24h_sent' | 'reminder_1h_sent';
+  nudgeStage?: number;
+  morningIstDate?: string;
 }
 
 export interface WhatsAppOutboundJobPayload {
   variables: Record<string, unknown>;
   campaignNameOverride?: string;
   flagSync?: OutboundJobFlagSync;
+  sentIstDate?: string;
+  metadata?: Record<string, unknown>;
 }
 
 export interface WhatsAppOutboundJobRow {
@@ -32,6 +37,7 @@ export interface WhatsAppOutboundJobRow {
   workflow: WhatsAppWorkflowId;
   lead_id: number | null;
   webinar_registration_id: number | null;
+  downline_id?: number | null;
   phone_key: string;
   destination_phone: string;
   recipient_name: string;
@@ -41,6 +47,8 @@ export interface WhatsAppOutboundJobRow {
   provider_message_id: string | null;
   attempts: number;
   max_attempts: number;
+  scheduled_for?: string | Date | null;
+  expires_at?: string | Date | null;
   next_attempt_at: string | Date;
   locked_at: string | Date | null;
   last_http_status: number | null;
@@ -48,6 +56,8 @@ export interface WhatsAppOutboundJobRow {
   last_error_message: string | null;
   accepted_at: string | Date | null;
   reconciled_at: string | Date | null;
+  cancelled_at?: string | Date | null;
+  cancel_reason?: string | null;
   created_at: string | Date;
   updated_at: string | Date;
 }
@@ -60,6 +70,11 @@ export interface EnqueueWhatsAppJobInput<W extends WhatsAppWorkflowId = WhatsApp
   variables: WhatsAppWorkflowVariablesMap[W];
   leadId?: number | null;
   webinarRegistrationId?: number | null;
+  downlineId?: number | null;
+  scheduledFor?: string | Date | null;
+  expiresAt?: string | Date | null;
+  sentIstDate?: string | null;
+  metadata?: Record<string, unknown>;
   campaignNameOverride?: string;
   flagSync?: OutboundJobFlagSync;
   maxAttempts?: number;
@@ -108,11 +123,103 @@ export function parseJobPayload(raw: unknown): WhatsAppOutboundJobPayload {
         table: f.table as OutboundJobFlagSync['table'],
         id: f.id,
         column: f.column as OutboundJobFlagSync['column'],
+        ...(typeof f.nudgeStage === 'number' && Number.isInteger(f.nudgeStage)
+          ? { nudgeStage: f.nudgeStage }
+          : {}),
+        ...(typeof f.morningIstDate === 'string' && f.morningIstDate.trim()
+          ? { morningIstDate: f.morningIstDate.trim() }
+          : {}),
       };
     }
   }
 
-  return { variables, campaignNameOverride, flagSync };
+  const sentIstDate =
+    typeof rec.sentIstDate === 'string' && rec.sentIstDate.trim()
+      ? rec.sentIstDate.trim()
+      : undefined;
+  const metadata =
+    rec.metadata && typeof rec.metadata === 'object' && !Array.isArray(rec.metadata)
+      ? (rec.metadata as Record<string, unknown>)
+      : undefined;
+
+  return { variables, campaignNameOverride, flagSync, sentIstDate, metadata };
+}
+
+function toIsoOrNull(value: string | Date | null | undefined): string | null {
+  if (!value) return null;
+  const d = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+export async function schedulePendingOutboundJob<W extends WhatsAppWorkflowId>(
+  input: EnqueueWhatsAppJobInput<W>,
+  runner: QueryRunner = getPool()
+): Promise<WhatsAppOutboundJobRow | null> {
+  const cleanJobKey = input.jobKey.trim().slice(0, 128);
+  const phoneKey = normalizePhoneKey(input.destinationPhone) || input.destinationPhone.trim().slice(0, 32);
+  const destinationPhone = input.destinationPhone.trim().slice(0, 32);
+  const recipientName = (input.recipientName || '').trim().slice(0, 120);
+  const maxAttempts = Math.max(1, Math.min(10, Math.trunc(input.maxAttempts ?? 5)));
+  const scheduledIso = toIsoOrNull(input.scheduledFor) || new Date().toISOString();
+  const expiresIso = toIsoOrNull(input.expiresAt);
+  const payload: WhatsAppOutboundJobPayload = {
+    variables: { ...(input.variables as Record<string, unknown>) },
+    ...(input.campaignNameOverride ? { campaignNameOverride: input.campaignNameOverride } : {}),
+    ...(input.flagSync ? { flagSync: input.flagSync } : {}),
+    ...(input.sentIstDate ? { sentIstDate: input.sentIstDate } : {}),
+    ...(input.metadata ? { metadata: input.metadata } : {}),
+  };
+
+  const res = await runner.query<WhatsAppOutboundJobRow>(
+    `INSERT INTO whatsapp_outbound_jobs (
+      job_key, workflow, lead_id, webinar_registration_id, downline_id, phone_key,
+      destination_phone, recipient_name, payload, status, attempts, max_attempts,
+      scheduled_for, expires_at, next_attempt_at, updated_at
+    ) VALUES (
+      $1, $2, $3, $4, $5, $6,
+      $7, $8, $9::jsonb, 'pending', 0, $10,
+      $11::timestamptz, $12::timestamptz, $11::timestamptz, NOW()
+    )
+    ON CONFLICT (job_key) DO NOTHING
+    RETURNING *`,
+    [
+      cleanJobKey,
+      input.workflow,
+      input.leadId ?? null,
+      input.webinarRegistrationId ?? null,
+      input.downlineId ?? null,
+      phoneKey,
+      destinationPhone,
+      recipientName,
+      JSON.stringify(payload),
+      maxAttempts,
+      scheduledIso,
+      expiresIso,
+    ]
+  );
+
+  return res.rows[0] ?? null;
+}
+
+export async function cancelOutboundJobById(
+  id: number,
+  reason: string,
+  runner: QueryRunner = getPool(),
+  nextStatus: 'cancelled' | 'suppressed' = 'cancelled'
+): Promise<boolean> {
+  const res = await runner.query<{ id: number }>(
+    `UPDATE whatsapp_outbound_jobs
+     SET status = $2,
+         cancelled_at = COALESCE(cancelled_at, NOW()),
+         cancel_reason = COALESCE(cancel_reason, $3),
+         locked_at = NULL,
+         updated_at = NOW()
+     WHERE id = $1
+       AND status IN ('pending', 'failed_retryable', 'processing')
+     RETURNING id`,
+    [id, nextStatus, reason.slice(0, 200)]
+  );
+  return (res.rowCount ?? res.rows.length) > 0;
 }
 
 export async function syncLegacySentFlag(
@@ -124,19 +231,34 @@ export async function syncLegacySentFlag(
     return false;
   }
 
+  let synced = false;
   if (flagSync.table === 'leads' && flagSync.column === 'dropoff_nudge_sent') {
     const res = await runner.query(
       'UPDATE leads SET dropoff_nudge_sent = TRUE WHERE id = $1 AND dropoff_nudge_sent = FALSE',
       [flagSync.id]
     );
-    return (res.rowCount ?? 0) > 0;
+    synced = (res.rowCount ?? 0) > 0;
+    if (flagSync.nudgeStage && flagSync.nudgeStage > 0) {
+      await runner.query(
+        'UPDATE leads SET nudge_stage_sent = GREATEST(COALESCE(nudge_stage_sent, 0), $2) WHERE id = $1 AND COALESCE(nudge_stage_sent, 0) < $2',
+        [flagSync.id, flagSync.nudgeStage]
+      );
+    }
+    return synced;
   }
   if (flagSync.table === 'leads' && flagSync.column === 'reminder_24h_sent') {
     const res = await runner.query(
       'UPDATE leads SET reminder_24h_sent = TRUE WHERE id = $1 AND reminder_24h_sent = FALSE',
       [flagSync.id]
     );
-    return (res.rowCount ?? 0) > 0;
+    synced = (res.rowCount ?? 0) > 0;
+    if (flagSync.morningIstDate) {
+      await runner.query(
+        'UPDATE leads SET last_morning_reminder_date = $2 WHERE id = $1 AND COALESCE(last_morning_reminder_date, \'\') < $2',
+        [flagSync.id, flagSync.morningIstDate]
+      );
+    }
+    return synced;
   }
   if (flagSync.table === 'leads' && flagSync.column === 'reminder_1h_sent') {
     const res = await runner.query(
@@ -150,7 +272,14 @@ export async function syncLegacySentFlag(
       'UPDATE webinar_registrations SET reminder_24h_sent = TRUE WHERE id = $1 AND COALESCE(reminder_24h_sent, FALSE) = FALSE',
       [flagSync.id]
     );
-    return (res.rowCount ?? 0) > 0;
+    synced = (res.rowCount ?? 0) > 0;
+    if (flagSync.morningIstDate) {
+      await runner.query(
+        'UPDATE webinar_registrations SET last_morning_reminder_date = $2 WHERE id = $1 AND COALESCE(last_morning_reminder_date, \'\') < $2',
+        [flagSync.id, flagSync.morningIstDate]
+      );
+    }
+    return synced;
   }
   if (flagSync.table === 'webinar_registrations' && flagSync.column === 'reminder_1h_sent') {
     const res = await runner.query(
@@ -176,14 +305,19 @@ export async function claimOrEnqueueOutboundJob<W extends WhatsAppWorkflowId>(
     variables: { ...(input.variables as Record<string, unknown>) },
     ...(input.campaignNameOverride ? { campaignNameOverride: input.campaignNameOverride } : {}),
     ...(input.flagSync ? { flagSync: input.flagSync } : {}),
+    ...(input.sentIstDate ? { sentIstDate: input.sentIstDate } : {}),
+    ...(input.metadata ? { metadata: input.metadata } : {}),
   };
 
   const res = await runner.query<WhatsAppOutboundJobRow>(
     `INSERT INTO whatsapp_outbound_jobs (
       job_key, workflow, lead_id, webinar_registration_id, phone_key,
       destination_phone, recipient_name, payload, status, attempts, max_attempts,
-      next_attempt_at, locked_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'processing', 1, $9, NOW(), NOW(), NOW())
+      next_attempt_at, locked_at, updated_at, downline_id, scheduled_for, expires_at
+    ) VALUES (
+      $1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'processing', 1, $9,
+      NOW(), NOW(), NOW(), $10, $11::timestamptz, $12::timestamptz
+    )
     ON CONFLICT (job_key) DO UPDATE
     SET status = 'processing',
         attempts = whatsapp_outbound_jobs.attempts + 1,
@@ -203,6 +337,9 @@ export async function claimOrEnqueueOutboundJob<W extends WhatsAppWorkflowId>(
       recipientName,
       JSON.stringify(payload),
       maxAttempts,
+      input.downlineId ?? null,
+      toIsoOrNull(input.scheduledFor),
+      toIsoOrNull(input.expiresAt),
     ]
   );
 
@@ -329,6 +466,8 @@ export async function executeClaimedOutboundJob(
     variables: payload.variables as WhatsAppWorkflowVariablesMap[typeof job.workflow],
     leadId: job.lead_id,
     webinarRegistrationId: job.webinar_registration_id,
+    downlineId: job.downline_id ?? null,
+    sentIstDate: payload.sentIstDate ?? null,
     jobId: job.id,
     jobKey: job.job_key,
     campaignNameOverride: payload.campaignNameOverride,
@@ -406,8 +545,18 @@ export async function reconcileAcceptedJobFlags(
      FROM whatsapp_outbound_jobs
      WHERE status = 'accepted'
        AND (
-         (lead_id IS NOT NULL AND workflow = 'video_dropoff_nudge')
-         OR workflow = 'session_reminder'
+         (lead_id IS NOT NULL AND workflow IN (
+           'video_dropoff_nudge',
+           'crestline_nudge_01_gentle',
+           'crestline_nudge_02_interest',
+           'crestline_nudge_03_action'
+         ))
+         OR workflow IN (
+           'session_reminder',
+           'crestline_reminder_booking',
+           'crestline_reminder_event_day',
+           'crestline_reminder_final_lead'
+         )
        )
        AND updated_at >= NOW() - INTERVAL '7 days'
      ORDER BY id DESC
@@ -544,7 +693,8 @@ export function deriveWhatsAppDeliveryStages(input: {
   const attempts = Number(input.attempts ?? 0);
   const isSuppressed =
     status === 'suppressed' || status === 'suppressed_opt_out' || status === 'suppressed_no_consent';
-  const requestAttempted = !isSuppressed && attempts > 0;
+  const isCancelled = status === 'cancelled';
+  const requestAttempted = !isSuppressed && !isCancelled && attempts > 0;
 
   const isAccepted =
     status === 'accepted' || input.accepted === true || Boolean(input.accepted_at);
@@ -566,7 +716,9 @@ export function deriveWhatsAppDeliveryStages(input: {
         : null;
 
   let honestSummary = 'Pending attempt';
-  if (isSuppressed) {
+  if (isCancelled) {
+    honestSummary = 'Cancelled before send (booking confirmed, rescheduled, cancelled, or expired)';
+  } else if (isSuppressed) {
     honestSummary = 'Suppressed before provider request (PostgreSQL opt-out/consent guard)';
   } else if (isUncertain) {
     honestSummary =

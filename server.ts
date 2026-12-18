@@ -25,9 +25,17 @@ import {
 import { runWhatsAppCronCycle } from './server/cronJobs.ts';
 import {
   deriveWhatsAppDeliveryStages,
-  enqueueAndDispatchWhatsAppJob,
   reconcileOutboundWhatsAppJob,
 } from './server/whatsappJobs.ts';
+import {
+  cancelBookingRemindersForLead,
+  cancelCalIdBookingAndReminders,
+  cancelPendingLeadNudges,
+  handlePostBookingNotifications,
+  rescheduleCalIdBookingAndReminders,
+  rescheduleWebinarRegistrationAndReminders,
+  sanitizeDlWebinarJoinUrl,
+} from './server/whatsappScheduler.ts';
 import {
   collectWebhookRecords,
   createAiSensyWebhookHandler,
@@ -346,8 +354,15 @@ async function startServer() {
         ]
       );
 
-      const leadId =
+      let leadId =
         typeof body.lead_id === 'number' && Number.isInteger(body.lead_id) ? body.lead_id : null;
+      if (leadId === null) {
+        const linkedLeadRes = await query<{ id: number }>(
+          'SELECT id FROM leads WHERE session_id = $1 ORDER BY id DESC LIMIT 1',
+          [sessionId]
+        );
+        leadId = linkedLeadRes.rows[0]?.id ?? null;
+      }
       const videoDuration =
         typeof body.video_duration_sec === 'number' && Number.isFinite(body.video_duration_sec)
           ? Math.max(0, body.video_duration_sec)
@@ -374,6 +389,16 @@ async function startServer() {
         ON CONFLICT (session_id, event_type) DO NOTHING`,
         [sessionId, leadId, eventType, videoDuration, timeToUnlock, isScrubber, now]
       );
+
+      // Preserve the original qualifying event timestamp for the nudge sequence; never reset on repeat events
+      if (leadId !== null && (eventType === 'video_start' || eventType === 'form_submit')) {
+        await query(
+          `UPDATE leads
+           SET nudge_anchor_at = COALESCE(nudge_anchor_at, $1::timestamptz)
+           WHERE id = $2`,
+          [now, leadId]
+        );
+      }
 
       res.json({ ok: true, is_scrubber: isScrubber === 1 });
     })
@@ -439,7 +464,16 @@ async function startServer() {
         }
       }
 
-      if (normalizedEvent && !normalizedEvent.includes('BOOKING_CREATED')) {
+      const isCalCreated = !normalizedEvent || normalizedEvent.includes('BOOKING_CREATED');
+      const isCalRescheduled =
+        normalizedEvent.includes('BOOKING_RESCHEDULED') ||
+        normalizedEvent.includes('BOOKING_UPDATED');
+      const isCalCancelled =
+        normalizedEvent.includes('BOOKING_CANCELLED') ||
+        normalizedEvent.includes('BOOKING_CANCELED') ||
+        normalizedEvent.includes('BOOKING_REJECTED');
+
+      if (!isCalCreated && !isCalRescheduled && !isCalCancelled) {
         res.status(200).json({ ok: true });
         return;
       }
@@ -465,6 +499,10 @@ async function startServer() {
       const firstName = webhookText(records, ['firstName', 'first_name']);
       const lastName = webhookText(records, ['lastName', 'last_name']);
       const name = attendeeName || [firstName, lastName].filter(Boolean).join(' ');
+      const attendeeEmail = webhookText(records, ['email', 'attendeeEmail', 'attendee_email']).toLowerCase();
+      const eventTitle =
+        webhookText(records, ['title', 'eventTitle', 'event_title', 'eventType']) ||
+        'Personal 1-on-1 Call';
       const startRaw = webhookText(records, [
         'startTime',
         'start_time',
@@ -494,14 +532,35 @@ async function startServer() {
         'bookingId',
         'booking_id',
       ]);
+      const rescheduleUid = webhookText(records, [
+        'rescheduleUid',
+        'rescheduledFromUid',
+        'reschedule_uid',
+      ]);
 
       let matchedLead: MatchedLeadBookingRow | undefined;
-      if (phoneDigits.length >= 7) {
-        const lastTen = phoneDigits.slice(-10);
-        const phoneRes = await query<MatchedLeadBookingRow>(
-          `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+      const lookupUid = rescheduleUid || bookingUid;
+      if (lookupUid) {
+        const uidRes = await query<MatchedLeadBookingRow>(
+          `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
                   assigned_downline_id, assignment_source, downline_counted,
                   utm_source, utm_campaign, utm_content, ref_id,
+                  cal_booking_uid, appointment_start_at, appointment_join_url,
+                  whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+           FROM leads
+           WHERE cal_booking_uid = $1
+           ORDER BY id DESC LIMIT 1`,
+          [lookupUid]
+        );
+        matchedLead = uidRes.rows[0];
+      }
+      if (!matchedLead && phoneDigits.length >= 7) {
+        const lastTen = phoneDigits.slice(-10);
+        const phoneRes = await query<MatchedLeadBookingRow>(
+          `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
+                  assigned_downline_id, assignment_source, downline_counted,
+                  utm_source, utm_campaign, utm_content, ref_id,
+                  cal_booking_uid, appointment_start_at, appointment_join_url,
                   whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
            FROM leads
            WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), length($1)) = $1
@@ -512,9 +571,10 @@ async function startServer() {
       }
       if (!matchedLead && name) {
         const nameRes = await query<MatchedLeadBookingRow>(
-          `SELECT id, session_id, name, phone, location, sponsor_id, referral_phone,
+          `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
                   assigned_downline_id, assignment_source, downline_counted,
                   utm_source, utm_campaign, utm_content, ref_id,
+                  cal_booking_uid, appointment_start_at, appointment_join_url,
                   whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
            FROM leads
            WHERE lower(name) = lower($1)
@@ -529,8 +589,24 @@ async function startServer() {
         return;
       }
 
+      if (isCalCancelled) {
+        await cancelCalIdBookingAndReminders({
+          leadId: matchedLead.id,
+          reason: normalizedEvent ? normalizedEvent.toLowerCase() : 'cal_id_booking_cancelled',
+        });
+        res.status(200).json({ ok: true, cancelled: true });
+        return;
+      }
+
+      const bookingFallbackUrl =
+        joinUrl || matchedLead.appointment_join_url || (await getPublicFunnelConfig()).CAL_ID_URL;
+      const effectiveLeadForNotify = {
+        ...matchedLead,
+        email: attendeeEmail || matchedLead.email || null,
+      };
+
       const now = new Date().toISOString();
-      await withTransaction(async (client) => {
+      const routingResult = await withTransaction(async (client) => {
         const routing = await resolveLeadBookingRouting(client, matchedLead!, now);
         await client.query(
           `UPDATE leads
@@ -539,6 +615,8 @@ async function startServer() {
                booked_at = COALESCE(booked_at, $2::text),
                appointment_start_at = COALESCE($3::timestamptz, appointment_start_at),
                appointment_join_url = COALESCE(NULLIF($4::text, ''), appointment_join_url),
+               booking_cancelled_at = NULL,
+               booking_event_name = COALESCE(NULLIF($10::text, ''), booking_event_name),
                assigned_downline_id = $5,
                downline_slot = $6,
                assignment_source = $7,
@@ -554,33 +632,48 @@ async function startServer() {
             routing.finalSource,
             routing.shouldIncrementCount,
             matchedLead!.id,
+            eventTitle,
           ]
         );
+        return routing;
       });
 
-      const bookingFallbackUrl = joinUrl || (await getPublicFunnelConfig()).CAL_ID_URL;
-      const bookingTimeLabel = appointmentStart
-        ? formatReminderTime(appointmentStart)
-        : startRaw || 'Confirmed';
+      const previousStartIso = matchedLead.appointment_start_at
+        ? new Date(matchedLead.appointment_start_at).toISOString()
+        : null;
+      const isScheduleChanged =
+        isCalRescheduled &&
+        Boolean(appointmentStart) &&
+        previousStartIso !== appointmentStart;
 
-      if (
-        matchedLead.whatsapp_opt_in === true &&
-        !matchedLead.whatsapp_opt_out &&
-        !matchedLead.whatsapp_suppressed
-      ) {
-        void enqueueAndDispatchWhatsAppJob({
-          jobKey: `booking_confirmed:lead:${matchedLead.id}:cal:${bookingUid || 'default'}`,
-          workflow: 'booking_confirmed',
-          destinationPhone: matchedLead.phone,
-          recipientName: matchedLead.name,
-          leadId: matchedLead.id,
-          variables: {
-            recipientName: matchedLead.name,
-            sessionTimeLabel: bookingTimeLabel,
-            actionUrl: bookingFallbackUrl,
-          },
+      if (isScheduleChanged && appointmentStart) {
+        void rescheduleCalIdBookingAndReminders({
+          lead: effectiveLeadForNotify,
+          downlineId: routingResult.finalDownlineId,
+          calBookingUid: bookingUid || matchedLead.cal_booking_uid || null,
+          newStartUtc: appointmentStart,
+          newJoinUrl: bookingFallbackUrl,
+          eventName: eventTitle,
         }).catch((err) => {
-          console.warn('[CalID Webhook] Durable booking confirmation job failed:', (err as Error).message);
+          console.warn('[CalID Webhook] Reschedule reconciliation failed:', (err as Error).message);
+        });
+      } else {
+        const bookingTimeLabel = appointmentStart
+          ? formatReminderTime(appointmentStart)
+          : startRaw || 'Confirmed';
+        void handlePostBookingNotifications({
+          bookingType: 'cal_id',
+          lead: effectiveLeadForNotify,
+          downlineId: routingResult.finalDownlineId,
+          eventName: eventTitle,
+          eventStartUtc: appointmentStart,
+          fallbackTimeLabel: bookingTimeLabel,
+          leadJoinUrl: bookingFallbackUrl,
+          dlJoinUrl: bookingFallbackUrl,
+          bookingRef: `CAL-${bookingUid || matchedLead.id}`,
+          bookingKeySuffix: `cal:${bookingUid || 'default'}`,
+        }).catch((err) => {
+          console.warn('[CalID Webhook] Booking notifications/reminders failed:', (err as Error).message);
         });
       }
 
@@ -980,13 +1073,20 @@ async function startServer() {
     const uaHeader = String(req.headers['user-agent'] || '');
     const { browser_env, browser_group } = parseBrowserEnv(uaHeader);
 
-    await withTransaction(async (client) => {
+    const txBookingResult = await withTransaction(async (client) => {
+      let finalDownlineId: number | null = matchedLead?.assigned_downline_id ?? null;
+      let registrationId: number | null = null;
+      let previousStartIso: string | null = null;
+
       if (matchedLead) {
         const routing = await resolveLeadBookingRouting(client, matchedLead, now);
+        finalDownlineId = routing.finalDownlineId;
         await client.query(
           `UPDATE leads
            SET booking_status = CASE WHEN booking_status = 'lead' THEN 'booked' ELSE booking_status END,
                booked_at = COALESCE(booked_at, $1::text),
+               booking_cancelled_at = NULL,
+               booking_event_name = 'Live Training Webinar',
                webinar_slot = $2,
                webinar_id = $3,
                assigned_downline_id = $4,
@@ -1008,11 +1108,24 @@ async function startServer() {
       }
 
       if (matchedLead && matchedDateTime && storedWebinarId) {
-        await client.query(
+        const existingRegRes = await client.query<{
+          id: number;
+          webinar_start_utc: Date | string;
+        }>(
+          `SELECT id, webinar_start_utc FROM webinar_registrations
+           WHERE webinar_id = $1 AND email = $2
+           LIMIT 1`,
+          [storedWebinarId, resolvedEmail.toLowerCase()]
+        );
+        if (existingRegRes.rows[0]?.webinar_start_utc) {
+          previousStartIso = new Date(existingRegRes.rows[0].webinar_start_utc).toISOString();
+        }
+
+        const regRes = await client.query<{ id: number }>(
           `INSERT INTO webinar_registrations (
             lead_id, session_id, webinar_id, webinar_title, webinar_start_utc,
-            webinar_url, email, phone, full_name
-          ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9)
+            webinar_url, email, phone, full_name, status, cancelled_at
+          ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9, 'confirmed', NULL)
           ON CONFLICT (webinar_id, email) DO UPDATE SET
             lead_id = EXCLUDED.lead_id,
             session_id = EXCLUDED.session_id,
@@ -1020,7 +1133,10 @@ async function startServer() {
             webinar_start_utc = EXCLUDED.webinar_start_utc,
             webinar_url = EXCLUDED.webinar_url,
             phone = EXCLUDED.phone,
-            full_name = EXCLUDED.full_name`,
+            full_name = EXCLUDED.full_name,
+            status = 'confirmed',
+            cancelled_at = NULL
+          RETURNING id`,
           [
             matchedLead.id,
             effectiveSessionId || null,
@@ -1033,6 +1149,7 @@ async function startServer() {
             effectiveName,
           ]
         );
+        registrationId = regRes.rows[0]?.id ?? null;
       }
 
       if (effectiveSessionId) {
@@ -1062,29 +1179,50 @@ async function startServer() {
           [effectiveSessionId, matchedLead?.id ?? null, now]
         );
       }
+
+      return { finalDownlineId, registrationId, previousStartIso };
     });
 
-    if (
-      matchedLead &&
-      matchedLead.whatsapp_opt_in === true &&
-      !matchedLead.whatsapp_opt_out &&
-      !matchedLead.whatsapp_suppressed
-    ) {
-      void enqueueAndDispatchWhatsAppJob({
-        jobKey: `booking_confirmed:lead:${matchedLead.id}:webinar:${storedWebinarId || 'slot'}`,
-        workflow: 'booking_confirmed',
-        destinationPhone: matchedLead.phone,
-        recipientName: matchedLead.name,
-        leadId: matchedLead.id,
-        variables: {
-          recipientName: matchedLead.name,
-          sessionTimeLabel: matchedDateTime
-            ? formatReminderTime(matchedDateTime)
-            : slotLabel || 'Confirmed',
-          actionUrl: joinUrl || config.WEBINAR_GG_URL,
-        },
+    if (matchedLead) {
+      const leadWithEmail = {
+        ...matchedLead,
+        email: effectiveEmail || matchedLead.email || null,
+      };
+      const effectiveJoinUrl = joinUrl || config.WEBINAR_GG_URL;
+      const startChanged =
+        Boolean(matchedDateTime) &&
+        Boolean(txBookingResult.previousStartIso) &&
+        txBookingResult.previousStartIso !== new Date(matchedDateTime!).toISOString();
+
+      if (startChanged && txBookingResult.registrationId && matchedDateTime) {
+        void rescheduleWebinarRegistrationAndReminders({
+          registrationId: txBookingResult.registrationId,
+          lead: leadWithEmail,
+          downlineId: txBookingResult.finalDownlineId,
+          webinarId: storedWebinarId,
+          webinarTitle: 'Live Training Webinar',
+          newStartUtc: matchedDateTime,
+          newLeadJoinUrl: effectiveJoinUrl,
+        }).catch((err) => {
+          console.warn('[WebinarRegister] Reschedule reconciliation failed:', (err as Error).message);
+        });
+      }
+
+      void handlePostBookingNotifications({
+        bookingType: 'webinar_gg',
+        lead: leadWithEmail,
+        downlineId: txBookingResult.finalDownlineId,
+        eventName: 'Live Training Webinar',
+        eventStartUtc: matchedDateTime,
+        fallbackTimeLabel: slotLabel || 'Confirmed',
+        leadJoinUrl: effectiveJoinUrl,
+        dlJoinUrl: sanitizeDlWebinarJoinUrl(effectiveJoinUrl),
+        bookingRef: `WEB-${storedWebinarId || 'slot'}-${txBookingResult.registrationId || matchedLead.id}`,
+        bookingKeySuffix: `webinar:${storedWebinarId || 'slot'}`,
+        webinarRegistrationId: txBookingResult.registrationId,
+        webinarId: storedWebinarId || null,
       }).catch((err) => {
-        console.warn('[WebinarRegister] Durable booking confirmation job failed:', (err as Error).message);
+        console.warn('[WebinarRegister] Durable booking confirmation/reminder failed:', (err as Error).message);
       });
     }
 
@@ -1714,6 +1852,11 @@ async function startServer() {
              WHERE id = $3`,
             [status, now, id]
           );
+          if (status === 'lead') {
+            await cancelBookingRemindersForLead(id, 'admin_reverted_to_lead', { runner: client });
+          } else {
+            await cancelPendingLeadNudges(id, `admin_status_${status}`, client);
+          }
         }
 
         if (parsedTarget !== undefined) {

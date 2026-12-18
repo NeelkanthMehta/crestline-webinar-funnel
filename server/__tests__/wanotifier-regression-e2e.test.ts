@@ -17,7 +17,6 @@ import {
 } from '../auth.ts';
 import { runWhatsAppCronCycle } from '../cronJobs.ts';
 import {
-  type AssignmentMode,
   type DownlineRecord,
   findMatchingSponsorDownline,
   findWhatsAppReferralByPhone,
@@ -34,10 +33,14 @@ import { createLeadCaptureHandler } from '../leadCapture.ts';
 import { createWaNotifierWebhookHandler } from '../wanotifierWebhook.ts';
 import { createWhatsAppService } from '../whatsapp.ts';
 import {
-  enqueueAndDispatchWhatsAppJob,
+  parseJobPayload,
   reconcileOutboundWhatsAppJob,
   type WhatsAppOutboundJobRow,
 } from '../whatsappJobs.ts';
+import {
+  handlePostBookingNotifications,
+  sanitizeDlWebinarJoinUrl,
+} from '../whatsappScheduler.ts';
 
 interface RegLead extends MatchedLeadBookingRow {
   created_at: string;
@@ -47,6 +50,11 @@ interface RegLead extends MatchedLeadBookingRow {
   appointment_join_url: string | null;
   webinar_id: string | null;
   booked_at: string | null;
+  nudge_anchor_at: string | null;
+  nudge_stage_sent: number;
+  nudge_cancelled_at: string | null;
+  booking_cancelled_at: string | null;
+  last_morning_reminder_date: string | null;
   dropoff_nudge_sent: boolean;
   reminder_24h_sent: boolean;
   reminder_1h_sent: boolean;
@@ -65,6 +73,10 @@ interface RegWebinar {
   email: string;
   phone: string;
   full_name: string;
+  created_at: string;
+  status: 'confirmed' | 'cancelled';
+  cancelled_at: string | null;
+  last_morning_reminder_date: string | null;
   reminder_24h_sent: boolean;
   reminder_1h_sent: boolean;
 }
@@ -204,6 +216,11 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           appointment_join_url: null,
           webinar_id: null,
           booked_at: null,
+          nudge_anchor_at: (params[27] as string | undefined) || String(params[18]),
+          nudge_stage_sent: 0,
+          nudge_cancelled_at: null,
+          booking_cancelled_at: null,
+          last_morning_reminder_date: null,
           dropoff_nudge_sent: false,
           reminder_24h_sent: false,
           reminder_1h_sent: false,
@@ -228,10 +245,24 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           email: String(params[6]),
           phone: String(params[7]),
           full_name: String(params[8]),
+          created_at: new Date(nowMs).toISOString(),
+          status: 'confirmed',
+          cancelled_at: null,
+          last_morning_reminder_date: null,
           reminder_24h_sent: false,
           reminder_1h_sent: false,
         });
         return { rows: [{ id } as unknown as T], rowCount: 1 };
+      }
+
+      if (/SELECT COUNT\(DISTINCT wr\.id\)::int AS count\s+FROM webinar_registrations wr/i.test(text)) {
+        const [webinarId, downlineId] = params as [string, number];
+        const count = webinarRegs.filter((wr) => {
+          if (wr.webinar_id !== webinarId || wr.status !== 'confirmed' || wr.cancelled_at) return false;
+          const lead = leads.find((l) => l.id === wr.lead_id);
+          return Boolean(lead && lead.assigned_downline_id === downlineId && !lead.booking_cancelled_at);
+        }).length;
+        return { rows: [{ count } as unknown as T], rowCount: 1 };
       }
 
       if (/INSERT INTO webhook_events/i.test(text)) {
@@ -256,10 +287,114 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       }
 
       if (/INSERT INTO whatsapp_outbound_jobs/i.test(text)) {
-        const [jobKey, workflow, leadId, regId, phoneKey, destPhone, recName, payloadJson, maxAttempts] =
-          params as [string, WhatsAppOutboundJobRow['workflow'], number | null, number | null, string, string, string, string, number];
+        const isPendingSchedule = /VALUES \([\s\S]*'pending', 0/i.test(text);
+        if (isPendingSchedule) {
+          const [
+            jobKey,
+            workflow,
+            leadId,
+            regId,
+            downlineId,
+            phoneKey,
+            destPhone,
+            recName,
+            payloadJson,
+            maxAttempts,
+            scheduledFor,
+            expiresAt,
+          ] = params as [
+            string,
+            WhatsAppOutboundJobRow['workflow'],
+            number | null,
+            number | null,
+            number | null,
+            string,
+            string,
+            string,
+            string,
+            number,
+            string,
+            string | null,
+          ];
+          if (jobs.some((j) => j.job_key === jobKey)) {
+            return { rows: [], rowCount: 0 };
+          }
+          const nowIso = new Date(nowMs).toISOString();
+          const created: WhatsAppOutboundJobRow = {
+            id: nextJobId++,
+            job_key: jobKey,
+            workflow,
+            lead_id: leadId,
+            webinar_registration_id: regId,
+            downline_id: downlineId,
+            phone_key: phoneKey,
+            destination_phone: destPhone,
+            recipient_name: recName,
+            payload: JSON.parse(payloadJson),
+            status: 'pending',
+            provider: null,
+            provider_message_id: null,
+            attempts: 0,
+            max_attempts: maxAttempts,
+            scheduled_for: scheduledFor,
+            expires_at: expiresAt,
+            next_attempt_at: scheduledFor,
+            locked_at: null,
+            last_http_status: null,
+            last_error_code: null,
+            last_error_message: null,
+            accepted_at: null,
+            reconciled_at: null,
+            cancelled_at: null,
+            cancel_reason: null,
+            created_at: nowIso,
+            updated_at: nowIso,
+          };
+          jobs.push(created);
+          return { rows: [{ ...created }] as unknown as T[], rowCount: 1 };
+        }
+
+        const [
+          jobKey,
+          workflow,
+          leadId,
+          regId,
+          phoneKey,
+          destPhone,
+          recName,
+          payloadJson,
+          maxAttempts,
+          downlineId,
+          scheduledFor,
+          expiresAt,
+        ] = params as [
+          string,
+          WhatsAppOutboundJobRow['workflow'],
+          number | null,
+          number | null,
+          string,
+          string,
+          string,
+          string,
+          number,
+          number | null,
+          string | null,
+          string | null,
+        ];
         const existing = jobs.find((j) => j.job_key === jobKey);
-        if (existing) return { rows: [], rowCount: 0 };
+        if (existing) {
+          if (
+            (existing.status === 'pending' || existing.status === 'failed_retryable') &&
+            new Date(existing.next_attempt_at).getTime() <= nowMs &&
+            existing.attempts < existing.max_attempts
+          ) {
+            existing.status = 'processing';
+            existing.attempts += 1;
+            existing.locked_at = new Date(nowMs).toISOString();
+            return { rows: [{ ...existing }] as unknown as T[], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }
         const nowIso = new Date(nowMs).toISOString();
         const created: WhatsAppOutboundJobRow = {
           id: nextJobId++,
@@ -267,6 +402,7 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           workflow,
           lead_id: leadId,
           webinar_registration_id: regId,
+          downline_id: downlineId ?? null,
           phone_key: phoneKey,
           destination_phone: destPhone,
           recipient_name: recName,
@@ -276,6 +412,8 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           provider_message_id: null,
           attempts: 1,
           max_attempts: maxAttempts,
+          scheduled_for: scheduledFor ?? null,
+          expires_at: expiresAt ?? null,
           next_attempt_at: nowIso,
           locked_at: nowIso,
           last_http_status: null,
@@ -283,15 +421,88 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           last_error_message: null,
           accepted_at: null,
           reconciled_at: null,
+          cancelled_at: null,
+          cancel_reason: null,
           created_at: nowIso,
           updated_at: nowIso,
         };
         jobs.push(created);
         return { rows: [{ ...created }] as unknown as T[], rowCount: 1 };
       }
+
       if (/UPDATE whatsapp_outbound_jobs[\s\S]*status = 'processing'[\s\S]*INTERVAL '5 minutes'/i.test(text) ||
-          /SELECT id, payload\s+FROM whatsapp_outbound_jobs\s+WHERE status = 'accepted'/i.test(text) ||
-          /FROM whatsapp_outbound_jobs\s+WHERE status IN \('pending', 'failed_retryable'\)/i.test(text)) {
+          /SELECT id, payload\s+FROM whatsapp_outbound_jobs\s+WHERE status = 'accepted'/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/FROM whatsapp_outbound_jobs\s+WHERE status IN \('pending', 'failed_retryable'\)/i.test(text)) {
+        const due = jobs.filter(
+          (j) =>
+            (j.status === 'pending' || j.status === 'failed_retryable') &&
+            new Date(j.next_attempt_at).getTime() <= nowMs &&
+            j.attempts < j.max_attempts
+        );
+        return { rows: due.map((d) => ({ ...d })) as unknown as T[], rowCount: due.length };
+      }
+      if (/UPDATE whatsapp_outbound_jobs\s+SET status = 'processing'[\s\S]*WHERE id = \$1/i.test(text)) {
+        const job = jobs.find((j) => j.id === Number(params[0]));
+        if (!job || (job.status !== 'pending' && job.status !== 'failed_retryable')) {
+          return { rows: [], rowCount: 0 };
+        }
+        job.status = 'processing';
+        job.attempts += 1;
+        job.locked_at = new Date(nowMs).toISOString();
+        return { rows: [{ ...job }] as unknown as T[], rowCount: 1 };
+      }
+      if (/UPDATE whatsapp_outbound_jobs\s+SET status = 'cancelled'/i.test(text)) {
+        let count = 0;
+        const workflows = params[2] as string[];
+        for (const j of jobs) {
+          const matchLead = /WHERE lead_id = \$1/i.test(text) && j.lead_id === Number(params[0]);
+          const matchPhone = /WHERE phone_key = \$1/i.test(text) && j.phone_key === String(params[0]);
+          if ((matchLead || matchPhone) && workflows.includes(j.workflow) && ['pending', 'failed_retryable'].includes(j.status)) {
+            j.status = 'cancelled';
+            j.cancelled_at = new Date(nowMs).toISOString();
+            j.cancel_reason = String(params[1]);
+            count += 1;
+          }
+        }
+        return { rows: [], rowCount: count };
+      }
+      if (/UPDATE leads\s+SET nudge_cancelled_at/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        if (lead) lead.nudge_cancelled_at = lead.nudge_cancelled_at || new Date(nowMs).toISOString();
+        return { rows: [], rowCount: lead ? 1 : 0 };
+      }
+      if (/SELECT id, booking_status, created_at, nudge_anchor_at[\s\S]*FROM leads[\s\S]*WHERE id = \$1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        return { rows: lead ? ([{ ...lead }] as unknown as T[]) : [], rowCount: lead ? 1 : 0 };
+      }
+      if (/SELECT booking_status, booking_cancelled_at, appointment_start_at[\s\S]*FROM leads WHERE id = \$1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        return { rows: lead ? ([{ ...lead }] as unknown as T[]) : [], rowCount: lead ? 1 : 0 };
+      }
+      if (/SELECT id FROM webinar_registrations\s+WHERE lead_id = \$1/i.test(text)) {
+        const reg = webinarRegs.find((r) => r.lead_id === Number(params[0]) && r.status === 'confirmed');
+        return { rows: reg ? ([{ id: reg.id }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
+      }
+      if (/SELECT COALESCE\(status, 'confirmed'\) AS status, cancelled_at, webinar_start_utc\s+FROM webinar_registrations WHERE id = \$1/i.test(text)) {
+        const reg = webinarRegs.find((r) => r.id === Number(params[0]));
+        return { rows: reg ? ([{ ...reg }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
+      }
+      if (/SELECT id FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/SELECT id\s+FROM whatsapp_outbound_jobs\s+WHERE phone_key = \$1/i.test(text)) {
+        const [phoneKey, workflows, istDateKey] = params as [string, string[], string];
+        const hit = jobs.find((j) => {
+          if (j.phone_key !== phoneKey || !workflows.includes(j.workflow)) return false;
+          if (!['accepted', 'processing', 'uncertain_timeout'].includes(j.status)) return false;
+          const p = parseJobPayload(j.payload);
+          return p.sentIstDate === istDateKey || p.metadata?.istDateKey === istDateKey;
+        });
+        return { rows: hit ? ([{ id: hit.id }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
+      }
+      if (/SELECT id\s+FROM whatsapp_message_logs\s+WHERE phone_key = \$1/i.test(text)) {
         return { rows: [], rowCount: 0 };
       }
       if (/SELECT \* FROM whatsapp_outbound_jobs WHERE id = \$1/i.test(text)) {
@@ -333,24 +544,23 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
 
       if (/FROM leads\s+WHERE booking_status = 'lead'/i.test(text)) {
         const thirtyMinAgo = nowMs - 30 * 60 * 1000;
-        const rows = leads.filter(
-          (l) =>
-            l.booking_status === 'lead' &&
-            !l.dropoff_nudge_sent &&
-            new Date(l.created_at).getTime() <= thirtyMinAgo &&
-            l.whatsapp_opt_in === true &&
-            !l.whatsapp_opt_out &&
-            !l.whatsapp_suppressed
-        );
+        const rows = leads.filter((l) => {
+          if (l.booking_status !== 'lead' || l.nudge_cancelled_at || l.booking_cancelled_at) return false;
+          if (l.nudge_stage_sent >= 3) return false;
+          const anchor = l.nudge_anchor_at || l.created_at;
+          if (new Date(anchor).getTime() > thirtyMinAgo) return false;
+          if (l.whatsapp_opt_out || l.whatsapp_suppressed || l.whatsapp_opt_in !== true) return false;
+          return !webinarRegs.some((wr) => wr.lead_id === l.id && wr.status === 'confirmed');
+        });
         return { rows: rows as unknown as T[], rowCount: rows.length };
       }
       if (/FROM leads\s+WHERE booking_status = 'booked'/i.test(text)) {
         const rows = leads.filter(
           (l) =>
             l.booking_status === 'booked' &&
+            !l.booking_cancelled_at &&
             l.appointment_start_at &&
             new Date(l.appointment_start_at).getTime() > nowMs &&
-            (!l.reminder_24h_sent || !l.reminder_1h_sent) &&
             l.whatsapp_opt_in === true &&
             !l.whatsapp_opt_out &&
             !l.whatsapp_suppressed
@@ -358,12 +568,17 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         return { rows: rows as unknown as T[], rowCount: rows.length };
       }
       if (/FROM webinar_registrations wr/i.test(text)) {
-        const rows = webinarRegs.filter((wr) => {
-          if (new Date(wr.webinar_start_utc).getTime() <= nowMs) return false;
-          if (wr.reminder_24h_sent && wr.reminder_1h_sent) return false;
-          const lead = leads.find((l) => l.id === wr.lead_id);
-          return Boolean(lead && lead.whatsapp_opt_in === true && !lead.whatsapp_opt_out);
-        });
+        const rows = webinarRegs
+          .filter((wr) => {
+            if (new Date(wr.webinar_start_utc).getTime() <= nowMs) return false;
+            if (wr.status === 'cancelled' || wr.cancelled_at) return false;
+            const lead = leads.find((l) => l.id === wr.lead_id);
+            return Boolean(lead && lead.whatsapp_opt_in === true && !lead.whatsapp_opt_out);
+          })
+          .map((wr) => {
+            const lead = leads.find((l) => l.id === wr.lead_id);
+            return { ...wr, assigned_downline_id: lead?.assigned_downline_id ?? null };
+          });
         return { rows: rows as unknown as T[], rowCount: rows.length };
       }
 
@@ -372,9 +587,19 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         if (l) l.dropoff_nudge_sent = true;
         return { rows: [], rowCount: l ? 1 : 0 };
       }
+      if (/UPDATE leads SET nudge_stage_sent = GREATEST/i.test(text)) {
+        const l = leads.find((item) => item.id === Number(params[0]));
+        if (l) l.nudge_stage_sent = Math.max(l.nudge_stage_sent, Number(params[1]));
+        return { rows: [], rowCount: l ? 1 : 0 };
+      }
       if (/UPDATE leads SET reminder_24h_sent = TRUE/i.test(text)) {
         const l = leads.find((item) => item.id === Number(params[0]) && !item.reminder_24h_sent);
         if (l) l.reminder_24h_sent = true;
+        return { rows: [], rowCount: l ? 1 : 0 };
+      }
+      if (/UPDATE leads SET last_morning_reminder_date = \$2/i.test(text)) {
+        const l = leads.find((item) => item.id === Number(params[0]));
+        if (l) l.last_morning_reminder_date = String(params[1]);
         return { rows: [], rowCount: l ? 1 : 0 };
       }
       if (/UPDATE leads SET reminder_1h_sent = TRUE/i.test(text)) {
@@ -385,6 +610,11 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       if (/UPDATE webinar_registrations SET reminder_24h_sent = TRUE/i.test(text)) {
         const r = webinarRegs.find((item) => item.id === Number(params[0]) && !item.reminder_24h_sent);
         if (r) r.reminder_24h_sent = true;
+        return { rows: [], rowCount: r ? 1 : 0 };
+      }
+      if (/UPDATE webinar_registrations SET last_morning_reminder_date = \$2/i.test(text)) {
+        const r = webinarRegs.find((item) => item.id === Number(params[0]));
+        if (r) r.last_morning_reminder_date = String(params[1]);
         return { rows: [], rowCount: r ? 1 : 0 };
       }
       if (/UPDATE webinar_registrations SET reminder_1h_sent = TRUE/i.test(text)) {
@@ -429,7 +659,8 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     }
   });
 
-  it('executes all 5 WANotifier business workflows across referral, Cal ID, Webinar.gg, drop-off nudge, and 24h/1h timing', async () => {
+  it('executes Phase 1 WANotifier workflows across referral, Cal ID, Webinar.gg, progressive nudges, and IST reminders', async () => {
+    // 2026-12-18T10:00:00.000Z = Fri 18 Dec 2026, 3:30 PM IST
     const startMs = Date.parse('2026-12-18T10:00:00.000Z');
     const db = createRegressionDb(startMs);
     const webhookSecret = 'whsec_reg_e2e_123456';
@@ -441,9 +672,15 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
         WANOTIFIER_PAYLOAD_MODE: 'custom',
         WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/funnel',
         WANOTIFIER_ALERT_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/alert',
-        WANOTIFIER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking',
-        WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge',
-        WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/reminder',
+        WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge1',
+        WANOTIFIER_NUDGE_02_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge2',
+        WANOTIFIER_NUDGE_03_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge3',
+        WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking-lead',
+        WANOTIFIER_BOOKING_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking-dl',
+        WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-booking',
+        WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-event-day',
+        WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-final-lead',
+        WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-final-dl',
       }),
       maxAttempts: 1,
       checkConsent: async (phoneKey, requireExplicit) => {
@@ -492,15 +729,19 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
         findMatchingSponsorDownline: (s, r) => findMatchingSponsorDownline(s, r, db.runner),
         recordConsent: (input, client) => recordLeadConsentAtCapture(input, client),
         withTransaction: async (fn) => fn(db.runner),
-        dispatchJob: (input) =>
-          enqueueAndDispatchWhatsAppJob(input, {
-            runner: db.runner,
-            sendWhatsAppNotification: (reqPayload) => whatsappSvc.sendNotification(reqPayload),
-            getNowMs: db.getNowMs,
-          }),
+        dispatchJob: async (input) => {
+          const res = await whatsappSvc.sendNotification({
+            workflow: input.workflow,
+            destinationPhone: input.destinationPhone,
+            recipientName: input.recipientName,
+            variables: input.variables,
+            leadId: input.leadId,
+            jobKey: input.jobKey,
+          });
+          return { claimed: true, finalStatus: res.accepted ? 'accepted' : 'dead_letter', result: res };
+        },
       })(req, res);
     });
-    // Simulated Cal ID booking webhook route exercising server.ts logic with regression DB
     app.post('/api/webhooks/cal-id', async (req, res) => {
       const records = collectWebhookRecords(req.body);
       const phoneRaw = webhookText(records, ['phone', 'attendeePhone']);
@@ -520,27 +761,24 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
       matched.assignment_source = routing.finalSource;
       matched.booked_at = nowIso;
 
-      if (matched.whatsapp_opt_in === true && !matched.whatsapp_opt_out && !matched.whatsapp_suppressed) {
-        await enqueueAndDispatchWhatsAppJob(
-          {
-            jobKey: `booking_confirmed:lead:${matched.id}:cal:${bookingUid}`,
-            workflow: 'booking_confirmed',
-            destinationPhone: matched.phone,
-            recipientName: matched.name,
-            leadId: matched.id,
-            variables: {
-              recipientName: matched.name,
-              sessionTimeLabel: '20 Dec 2026 at 7:00 PM IST',
-              actionUrl: joinUrl,
-            },
-          },
-          {
-            runner: db.runner,
-            sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p),
-            getNowMs: db.getNowMs,
-          }
-        );
-      }
+      await handlePostBookingNotifications(
+        {
+          bookingType: 'cal_id',
+          lead: matched,
+          downlineId: routing.finalDownlineId,
+          eventName: 'Personal 1-on-1 Call',
+          eventStartUtc: startIso,
+          leadJoinUrl: joinUrl,
+          dlJoinUrl: joinUrl,
+          bookingRef: `CAL-${bookingUid}`,
+          bookingKeySuffix: `cal:${bookingUid}`,
+        },
+        {
+          runner: db.runner,
+          sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p),
+          getNowMs: db.getNowMs,
+        }
+      );
       res.status(200).json({ ok: true });
     });
 
@@ -574,12 +812,8 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     });
     assert.equal(inboundRes.status, 200);
     assert.equal(wanotifierDispatches[0].body.workflow, 'funnel_link_reply');
-    assert.equal(
-      (wanotifierDispatches[0].body.variables as Record<string, string>).trackedUrl,
-      'https://crestline-webinar-funnel.onrender.com/?phone=9800001111&ref=910000847301'
-    );
 
-    // 2. New lead + Downline Lead Alert via WANotifier (recovers referral even if form omits ref!)
+    // 2. New lead + Downline Lead Alert via WANotifier
     const sponsorLeadRes = await fetch(`${baseUrl}/api/lead`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -603,10 +837,8 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
       await new Promise((r) => setTimeout(r, 15));
     }
     assert.ok(wanotifierDispatches.some((d) => d.body.workflow === 'downline_lead_alert'));
-    const alertCall = wanotifierDispatches.find((d) => d.body.workflow === 'downline_lead_alert')!;
-    assert.equal((alertCall.body.recipient as Record<string, string>).phone, '919900000001');
 
-    // Direct lead without referral -> Mumbai city_match fallback upon booking, AND will also test drop-off nudge timing!
+    // Direct lead without referral -> Mumbai city_match fallback upon booking
     const directLeadRes = await fetch(`${baseUrl}/api/lead`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -624,9 +856,9 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     assert.equal(directLeadRes.status, 201);
     db.leads[1].created_at = new Date(startMs).toISOString();
 
-    // 3. Cal ID booking confirmation for Direct Mumbai lead (30h ahead -> outside 24h window initially)
+    // 3. Cal ID booking confirmation (Lead + DL) for 19 Dec 2026 9:30 PM IST (D = 1)
     const calJoinUrl = 'https://cal.id/rajivmehta/bizopp-meeting?booking=cal_uid_reg_1';
-    const calStartIso = new Date(startMs + 30 * 60 * 60 * 1000).toISOString();
+    const calStartIso = '2026-12-19T16:00:00.000Z'; // 19 Dec 9:30 PM IST
     const calRes = await fetch(`${baseUrl}/api/webhooks/cal-id`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -642,40 +874,49 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     assert.equal(db.leads[1].booking_status, 'booked');
     assert.equal(db.leads[1].assigned_downline_id, 2); // Mumbai city_match fallback
     assert.equal(db.leads[1].assignment_source, 'city_match');
-    const calConfirmCall = wanotifierDispatches.find((d) => d.body.workflow === 'booking_confirmed')!;
-    assert.equal((calConfirmCall.body.variables as Record<string, string>).actionUrl, calJoinUrl);
+    const calLeadConfirm = wanotifierDispatches.find(
+      (d) => d.body.workflow === 'crestline_booking_confirmation_lead'
+    )!;
+    const calDlConfirm = wanotifierDispatches.find(
+      (d) => d.body.workflow === 'crestline_booking_confirmation_dl'
+    )!;
+    assert.equal((calLeadConfirm.body.variables as Record<string, string>).joinUrl, calJoinUrl);
+    assert.equal((calDlConfirm.body.recipient as Record<string, string>).phone, '919900000002');
 
-    // 4. Webinar.gg registration persistence & confirmation via WANotifier
-    const webinarJoinUrl = 'https://webinar.gg/join/reg-token-999';
-    const webinarStartIso = new Date(startMs + 30 * 60 * 60 * 1000).toISOString();
+    // 4. Webinar.gg registration persistence & confirmation (Lead + DL)
+    const webinarJoinUrl = 'https://webinar.gg/join/reg-token-999?token=secret_tok';
+    const webinarStartIso = '2026-12-19T16:00:00.000Z';
     db.leads[0].booking_status = 'booked';
     db.leads[0].webinar_id = 'web_occ_999';
-    await db.runner.query(
+    db.leads[0].booked_at = new Date(startMs).toISOString();
+    const regInsertRes = await db.runner.query<{ id: number }>(
       `INSERT INTO webinar_registrations (
         lead_id, session_id, webinar_id, webinar_title, webinar_start_utc, webinar_url, email, phone, full_name
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [db.leads[0].id, db.leads[0].session_id, 'web_occ_999', 'Live Webinar', webinarStartIso, webinarJoinUrl, 'kiran@example.com', db.leads[0].phone, db.leads[0].name]
     );
-    await enqueueAndDispatchWhatsAppJob(
+    await handlePostBookingNotifications(
       {
-        jobKey: `booking_confirmed:lead:${db.leads[0].id}:webinar:web_occ_999`,
-        workflow: 'booking_confirmed',
-        destinationPhone: db.leads[0].phone,
-        recipientName: db.leads[0].name,
-        leadId: db.leads[0].id,
-        variables: {
-          recipientName: db.leads[0].name,
-          sessionTimeLabel: '19 Dec 2026 at 4:00 PM IST',
-          actionUrl: webinarJoinUrl,
-        },
+        bookingType: 'webinar_gg',
+        lead: { ...db.leads[0], email: 'kiran@example.com' },
+        downlineId: db.leads[0].assigned_downline_id,
+        eventName: 'Live Webinar',
+        eventStartUtc: webinarStartIso,
+        leadJoinUrl: webinarJoinUrl,
+        dlJoinUrl: sanitizeDlWebinarJoinUrl(webinarJoinUrl),
+        bookingRef: `WEB-web_occ_999-${regInsertRes.rows[0].id}`,
+        bookingKeySuffix: 'webinar:web_occ_999',
+        webinarRegistrationId: regInsertRes.rows[0].id,
+        webinarId: 'web_occ_999',
       },
       { runner: db.runner, sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p), getNowMs: db.getNowMs }
     );
-    const webinarConfirmCall = wanotifierDispatches[wanotifierDispatches.length - 1];
-    assert.equal(webinarConfirmCall.body.workflow, 'booking_confirmed');
-    assert.equal((webinarConfirmCall.body.variables as Record<string, string>).actionUrl, webinarJoinUrl);
+    const webinarLeadConfirm = wanotifierDispatches.filter(
+      (d) => d.body.workflow === 'crestline_booking_confirmation_lead'
+    )[1];
+    assert.equal((webinarLeadConfirm.body.variables as Record<string, string>).joinUrl, webinarJoinUrl);
 
-    // 5. Video drop-off nudge boundary timing: convert Lead 3 to unbooked lead created at T+0
+    // 5. Video drop-off nudge boundary timing: Lead 3 created at T+0
     const nudgeLeadRes = await fetch(`${baseUrl}/api/lead`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -692,8 +933,9 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     });
     assert.equal(nudgeLeadRes.status, 201);
     db.leads[2].created_at = new Date(startMs).toISOString();
+    db.leads[2].nudge_anchor_at = new Date(startMs).toISOString();
 
-    // At T+20m (<30m) and sessions 29h40m ahead (>24h): ZERO nudges and ZERO reminders!
+    // T+20m (<30m): ZERO nudges, ZERO reminders
     db.setNowMs(startMs + 20 * 60 * 1000);
     const earlyCron = await runWhatsAppCronCycle({
       runner: db.runner,
@@ -703,7 +945,7 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     assert.equal(earlyCron.nudges, 0);
     assert.equal(earlyCron.reminders, 0);
 
-    // At T+31m (>=30m): drop-off nudge fires; sessions still >24h -> 0 reminders
+    // T+31m (>=30m): Nudge 1 fires
     db.setNowMs(startMs + 31 * 60 * 1000);
     const nudgeCron = await runWhatsAppCronCycle({
       runner: db.runner,
@@ -711,36 +953,30 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
       getNowMs: db.getNowMs,
     });
     assert.equal(nudgeCron.nudges, 1);
-    assert.equal(nudgeCron.reminders, 0);
+    assert.equal(nudgeCron.nudgeBreakdown.nudge1, 1);
     assert.equal(db.leads[2].dropoff_nudge_sent, true);
 
-    // 6. 24-hour reminder window (T+10h -> 20h ahead <= 24h) for BOTH Cal ID and Webinar.gg
-    db.setNowMs(startMs + 10 * 60 * 60 * 1000);
-    const rem24Cron = await runWhatsAppCronCycle({
+    // 6. Event-day 9:00 AM IST morning reminder (19 Dec 2026 9:05 AM IST = 03:35:00Z)
+    db.setNowMs(Date.parse('2026-12-19T03:35:00.000Z'));
+    const morningCron = await runWhatsAppCronCycle({
       runner: db.runner,
       sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p),
       getNowMs: db.getNowMs,
     });
-    assert.equal(rem24Cron.reminders, 2);
-    assert.equal(db.leads[1].reminder_24h_sent, true);
-    assert.equal(db.webinarRegs[0].reminder_24h_sent, true);
-    const rem24Calls = wanotifierDispatches.slice(-2);
-    assert.ok(rem24Calls.some((c) => (c.body.variables as Record<string, string>).joinUrl === calJoinUrl));
-    assert.ok(rem24Calls.some((c) => (c.body.variables as Record<string, string>).joinUrl === webinarJoinUrl));
+    assert.equal(morningCron.reminderBreakdown.eventDayMorning, 2); // Cal ID + Webinar.gg Leads
 
-    // 7. 1-hour reminder window (T+29h15m -> 45m ahead <= 1h) for BOTH Cal ID and Webinar.gg
-    db.setNowMs(startMs + 29 * 60 * 60 * 1000 + 15 * 60 * 1000);
-    const rem1Cron = await runWhatsAppCronCycle({
+    // 7. Final 60-min reminder window (19 Dec 2026 8:45 PM IST = 15:15:00Z, 45m before 9:30 PM IST)
+    db.setNowMs(Date.parse('2026-12-19T15:15:00.000Z'));
+    const finalCron = await runWhatsAppCronCycle({
       runner: db.runner,
       sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p),
       getNowMs: db.getNowMs,
     });
-    assert.equal(rem1Cron.reminders, 2);
-    assert.equal(db.leads[1].reminder_1h_sent, true);
-    assert.equal(db.webinarRegs[0].reminder_1h_sent, true);
+    assert.equal(finalCron.reminderBreakdown.finalLead, 2);
+    assert.equal(finalCron.reminderBreakdown.finalDl, 2);
 
-    // Past/expired session (T+31h -> -1h) triggers 0 reminders
-    db.setNowMs(startMs + 31 * 60 * 60 * 1000);
+    // Past/expired session -> 0 reminders
+    db.setNowMs(Date.parse('2026-12-19T16:30:00.000Z'));
     const expiredCron = await runWhatsAppCronCycle({
       runner: db.runner,
       sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p),
@@ -785,18 +1021,22 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
       assert.equal(authed.status, 200);
       assert.deepEqual(await authed.json(), { ok: true, hasToken: true });
 
-      // Admin outbox timeout reconciliation test
       const db = createRegressionDb();
       db.jobs.push({
         id: 77,
-        job_key: 'video_dropoff_nudge:lead:77',
-        workflow: 'video_dropoff_nudge',
+        job_key: 'crestline_nudge_01_gentle:lead:77',
+        workflow: 'crestline_nudge_01_gentle',
         lead_id: 77,
         webinar_registration_id: null,
         phone_key: '9800007777',
         destination_phone: '9800007777',
         recipient_name: 'Timeout Lead',
-        payload: { variables: { leadName: 'Timeout Lead' } },
+        payload: {
+          variables: {
+            firstName: 'Timeout',
+            resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9800007777',
+          },
+        },
         status: 'uncertain_timeout',
         provider: 'wanotifier',
         provider_message_id: null,

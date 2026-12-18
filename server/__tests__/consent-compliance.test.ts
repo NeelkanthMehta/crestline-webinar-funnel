@@ -548,10 +548,11 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
     assert.equal(networkCalls.length, 1);
 
     // Unchecked user is blocked from booking confirmation, dropoff nudge & session reminder
-    for (const req of [
+    const blockedRequests = [
       {
         workflow: 'booking_confirmed' as const,
         destinationPhone: '9811112222',
+        recipientName: 'Rohan Desai',
         variables: {
           recipientName: 'Rohan Desai',
           sessionTimeLabel: 'Today 7 PM IST',
@@ -561,19 +562,25 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
       {
         workflow: 'video_dropoff_nudge' as const,
         destinationPhone: '9811112222',
-        variables: { leadName: 'Rohan Desai' },
+        recipientName: 'Rohan Desai',
+        variables: {
+          leadName: 'Rohan Desai',
+          resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9811112222',
+        },
       },
       {
         workflow: 'session_reminder' as const,
         destinationPhone: '9811112222',
+        recipientName: 'Rohan Desai',
         variables: {
           recipientName: 'Rohan Desai',
           sessionTimeLabel: 'in 1 hour',
           joinUrl: 'https://cal.id/rajiv/session',
         },
       },
-    ]) {
-      const blocked = await service.sendNotification(req);
+    ];
+    for (const req of blockedRequests) {
+      const blocked = await service.sendNotification(req as never);
       assert.equal(blocked.accepted, false);
       assert.equal(blocked.state, 'suppressed_no_consent');
       assert.equal(blocked.errorCode, 'MISSING_WHATSAPP_CONSENT');
@@ -618,7 +625,10 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
     const unknownResult = await service.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9822223333',
-      variables: { leadName: 'Legacy Unknown' },
+      variables: {
+        leadName: 'Legacy Unknown',
+        resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9822223333',
+      },
     });
     assert.equal(unknownResult.accepted, false);
     assert.equal(unknownResult.state, 'suppressed_no_consent');

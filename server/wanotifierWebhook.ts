@@ -27,6 +27,7 @@ import {
 } from './db.ts';
 import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
 import { sanitizeErrorText } from './whatsappHttp.ts';
+import { suppressPendingJobsForPhone } from './whatsappScheduler.ts';
 
 const DEFAULT_OUTBOUND_WAIT_BUDGET_MS = 6_500;
 
@@ -52,6 +53,7 @@ export interface WaNotifierWebhookDeps {
   findWhatsAppReferralByPhone?: (rawPhone: string) => Promise<string | null>;
   recordOptOut?: (rawPhone: string, source?: string, reason?: string) => Promise<boolean | void>;
   clearOptOut?: (rawPhone: string) => Promise<boolean | void>;
+  suppressPendingJobs?: (rawPhone: string, reason: string) => Promise<number | void>;
   syncContactSubscription?: typeof syncProviderContactSubscription;
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
 }
@@ -398,6 +400,14 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
   const findReferral = deps.findWhatsAppReferralByPhone ?? findWhatsAppReferralByPhone;
   const recordOptOut = deps.recordOptOut ?? recordWhatsAppOptOut;
   const clearOptOut = deps.clearOptOut ?? clearWhatsAppOptOut;
+  const suppressPendingJobs =
+    deps.suppressPendingJobs ??
+    (deps.recordOptOut
+      ? async () => 0
+      : async (rawPhone: string, reason: string) => {
+          if (!(process.env.DATABASE_URL || '').trim()) return 0;
+          return suppressPendingJobsForPhone(rawPhone, reason);
+        });
   const syncContactSubscription = deps.syncContactSubscription ?? syncProviderContactSubscription;
   const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
 
@@ -549,6 +559,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
             `wanotifier_${eventType}`,
             'contact_status_unsubscribed'
           );
+          await suppressPendingJobs(phoneCandidate.rawPhone, 'contact_status_unsubscribed');
         } else if (phoneCandidate && subStatus === 'subscribed') {
           const syncOutcome = await syncContactSubscription(
             phoneCandidate.rawPhone,
@@ -613,6 +624,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
       });
 
       if (stateOutcome.optedOut) {
+        await suppressPendingJobs(phoneCandidate.rawPhone, 'inbound_keyword_stop');
         await updateEventStatus(claim.id, {
           status: 'processed',
           phoneKey: phoneCandidate.phoneKey,
@@ -636,6 +648,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           'wanotifier_message_received',
           'contact_status_unsubscribed'
         );
+        await suppressPendingJobs(phoneCandidate.rawPhone, 'contact_status_unsubscribed');
         await updateEventStatus(claim.id, {
           status: 'processed',
           phoneKey: phoneCandidate.phoneKey,

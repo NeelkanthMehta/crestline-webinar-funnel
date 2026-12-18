@@ -8,6 +8,7 @@ import {
 } from './db.ts';
 import { sendViaWaNotifier } from './wanotifier.ts';
 import {
+  getWorkflowTemplateConfig,
   isValidWhatsAppWorkflowId,
   type ResolvedWorkflowTemplate,
   resolveWorkflowTemplate,
@@ -39,11 +40,9 @@ export type WhatsAppErrorCategory =
   | 'missing_consent_suppressed'
   | 'network_error';
 
-const CONSENT_REQUIRED_WORKFLOWS = new Set<WhatsAppWorkflowId>([
-  'booking_confirmed',
-  'video_dropoff_nudge',
-  'session_reminder',
-]);
+// Consent requirement is defined per workflow in WORKFLOW_TEMPLATE_REGISTRY:
+// - Marketing nudges & automated Lead confirmations/reminders require explicit opt-in consent + opt-out/suppression check.
+// - Downline Leader (DL) alerts/confirmations/reminders & inbound funnel replies enforce recipient-specific opt-out/suppression checks independently.
 
 export interface NormalizedWhatsAppRecipient {
   phoneKey: string;
@@ -62,6 +61,8 @@ export interface WhatsAppSendRequest<W extends WhatsAppWorkflowId = WhatsAppWork
   variables: WhatsAppWorkflowVariablesMap[W];
   leadId?: number | null;
   webinarRegistrationId?: number | null;
+  downlineId?: number | null;
+  sentIstDate?: string | null;
   jobId?: number | null;
   jobKey?: string | null;
   skipOptOutCheck?: boolean;
@@ -338,7 +339,8 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
       };
     }
 
-    const requiresExplicitConsent = CONSENT_REQUIRED_WORKFLOWS.has(request.workflow);
+    const workflowCfg = getWorkflowTemplateConfig(request.workflow);
+    const requiresExplicitConsent = workflowCfg.requiresExplicitConsent;
     if (!request.skipOptOutCheck) {
       if (await checkOptOut(recipientResult.recipient.phoneKey)) {
         const suppressedResult: WhatsAppSendResult = {
@@ -370,6 +372,8 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
           phoneKey: recipientResult.recipient.phoneKey,
           leadId: request.leadId ?? null,
           webinarRegistrationId: request.webinarRegistrationId ?? null,
+          downlineId: request.downlineId ?? null,
+          sentIstDate: request.sentIstDate ?? null,
           status: suppressedResult.state,
           accepted: false,
           deliveryConfirmed: false,
@@ -418,6 +422,8 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
             phoneKey: recipientResult.recipient.phoneKey,
             leadId: request.leadId ?? null,
             webinarRegistrationId: request.webinarRegistrationId ?? null,
+            downlineId: request.downlineId ?? null,
+            sentIstDate: request.sentIstDate ?? null,
             status: blockedResult.state,
             accepted: false,
             deliveryConfirmed: false,
@@ -486,6 +492,8 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
       phoneKey: recipientResult.recipient.phoneKey,
       leadId: request.leadId ?? null,
       webinarRegistrationId: request.webinarRegistrationId ?? null,
+      downlineId: request.downlineId ?? null,
+      sentIstDate: request.sentIstDate ?? null,
       status: finalResult.state,
       accepted: finalResult.accepted,
       deliveryConfirmed: finalResult.deliveryConfirmed,

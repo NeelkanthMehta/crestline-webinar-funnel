@@ -83,13 +83,14 @@ describe('WANotifier Advanced outbound notifications (all 5 workflows)', () => {
     assert.equal(res3.accepted, true);
     assert.equal(res3.providerMessageId, 'wamid.mock.3');
 
-    // 4. Video drop-off nudge
+    // 4. Video drop-off nudge (aligned to 2 variables: leadName, resumeUrl)
     const res4 = await svc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '09876543210',
       recipientName: 'Priya Sharma',
       variables: {
         leadName: 'Priya Sharma',
+        resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210',
       },
     });
     assert.equal(res4.accepted, true);
@@ -181,8 +182,12 @@ describe('WANotifier Advanced outbound notifications (all 5 workflows)', () => {
       },
       variables: {
         leadName: 'Priya Sharma',
+        resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210',
       },
-      templateParams: ['Priya Sharma'],
+      templateParams: [
+        'Priya Sharma',
+        'https://crestline-webinar-funnel.onrender.com/?phone=9876543210',
+      ],
     });
 
     assert.deepEqual(capturedCalls[4].body, {
@@ -220,7 +225,10 @@ describe('WANotifier Advanced outbound notifications (all 5 workflows)', () => {
         wf: 'booking_confirmed',
         vars: { recipientName: 'Aarav', sessionTimeLabel: '7 PM IST', actionUrl: 'https://cal.id/x' },
       },
-      { wf: 'video_dropoff_nudge', vars: { leadName: 'Aarav' } },
+      {
+        wf: 'video_dropoff_nudge',
+        vars: { leadName: 'Aarav', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
+      },
       {
         wf: 'session_reminder',
         vars: { recipientName: 'Aarav', sessionTimeLabel: '7 PM IST', joinUrl: 'https://webinar.gg/x' },
@@ -297,7 +305,7 @@ describe('WANotifier Advanced outbound notifications (all 5 workflows)', () => {
     const res400 = await svc400.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rahul' },
+      variables: { leadName: 'Rahul', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
     });
     assert.equal(count400, 1);
     assert.equal(res400.httpStatus, 400);
@@ -427,7 +435,7 @@ describe('WANotifier Advanced outbound notifications (all 5 workflows)', () => {
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
       leadId: 77,
-      variables: { leadName: 'Rahul' },
+      variables: { leadName: 'Rahul', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
     });
     assert.equal(timeoutCalls, 1);
     assert.equal(timeoutRes.accepted, false);
@@ -447,18 +455,18 @@ describe('WANotifier Advanced outbound notifications (all 5 workflows)', () => {
       return new Response('{}', { status: 200 });
     }) as typeof fetch;
 
-    // 1. video_dropoff_nudge configured with 2 variables in WANotifier while code supplies 1
+    // 1. video_dropoff_nudge configured with 1 variable in WANotifier while code supplies 2
     const mismatchCountSvc = createWhatsAppService({
       getEnv: () => ({
         ...MOCK_WANOTIFIER_ENV,
-        WANOTIFIER_NUDGE_PARAM_COUNT: '2',
+        WANOTIFIER_NUDGE_PARAM_COUNT: '1',
       }),
       fetchImpl: mockFetch,
     });
     const resCountMismatch = await mismatchCountSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rahul' },
+      variables: { leadName: 'Rahul', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
     });
     assert.equal(resCountMismatch.accepted, false);
     assert.equal(resCountMismatch.state, 'rejected_permanent');
@@ -471,14 +479,14 @@ describe('WANotifier Advanced outbound notifications (all 5 workflows)', () => {
       getEnv: () => ({
         ...MOCK_WANOTIFIER_ENV,
         WANOTIFIER_PAYLOAD_MODE: 'default',
-        WANOTIFIER_NUDGE_VAR_KEYS: 'body_1,body_2',
+        WANOTIFIER_NUDGE_VAR_KEYS: 'body_1',
       }),
       fetchImpl: mockFetch,
     });
     const resKeysMismatch = await mismatchKeysSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rahul' },
+      variables: { leadName: 'Rahul', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
     });
     assert.equal(resKeysMismatch.accepted, false);
     assert.equal(resKeysMismatch.state, 'rejected_permanent');

@@ -223,7 +223,7 @@ describe('Phase 3 opt-out suppression, timeout safety & secret redaction', () =>
     const timeoutRes = await timeoutSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
     });
     assert.equal(fetchCount, 1);
     assert.equal(timeoutRes.state, 'uncertain_timeout');
@@ -251,7 +251,7 @@ describe('Phase 3 opt-out suppression, timeout safety & secret redaction', () =>
     const redactRes = await redactSvc.sendNotification({
       workflow: 'video_dropoff_nudge',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan' },
+      variables: { leadName: 'Rohan', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
     });
     assert.equal(redactRes.errorMessage?.includes('mysecret123'), false);
     assert.equal(redactRes.errorMessage?.includes('[redacted-url]'), true);

@@ -9,8 +9,10 @@ import {
   type DownlineRecord,
   findMatchingSponsorDownline,
   findWhatsAppReferralByPhone,
+  normalizePhoneKey,
   normalizeRefId,
   parseBrowserEnv,
+  query,
   type QueryRunner,
   recordLeadConsentAtCapture,
   sanitizeUtm,
@@ -19,6 +21,7 @@ import {
   WHATSAPP_CONSENT_VERSION,
   withTransaction,
 } from './db.ts';
+import { scheduleLeadNudgeSequence } from './whatsappScheduler.ts';
 
 export interface LeadCaptureDeps {
   findWhatsAppReferralByPhone?: (rawPhone: string) => Promise<string | null>;
@@ -30,6 +33,7 @@ export interface LeadCaptureDeps {
   withTransaction?: <T>(fn: (client: QueryRunner) => Promise<T>) => Promise<T>;
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
   dispatchJob?: typeof enqueueAndDispatchWhatsAppJob;
+  scheduleNudges?: typeof scheduleLeadNudgeSequence;
   sendAiSensyTemplate?: typeof sendAiSensyTemplate;
   getAlertCampaignName?: () => string;
 }
@@ -48,7 +52,9 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
   const runInTx = deps.withTransaction ?? withTransaction;
   const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
   const dispatchJob = deps.dispatchJob;
+  const scheduleNudges = deps.scheduleNudges;
   const hasExplicitNotifyMock = Boolean(deps.sendWhatsAppNotification);
+  const hasExplicitTxMock = Boolean(deps.withTransaction);
   const legacySendTemplate = deps.sendAiSensyTemplate;
   const getAlertCampaign = deps.getAlertCampaignName;
 
@@ -150,6 +156,35 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
     const uaHeader = String(req.headers['user-agent'] || '');
     const { browser_env, browser_group } = parseBrowserEnv(uaHeader);
 
+    // Preserve the original qualifying event timestamp across repeated lead submissions for the same phone.
+    let preservedAnchorIso = now;
+    const phoneKeyForAnchor = normalizePhoneKey(phone);
+    if (phoneKeyForAnchor && !hasExplicitTxMock && (process.env.DATABASE_URL || '').trim()) {
+      try {
+        const existingAnchorRes = await query<{ anchor_at: string | Date | null }>(
+          `SELECT COALESCE(nudge_anchor_at, created_at::timestamptz) AS anchor_at
+           FROM leads
+           WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = $1
+             AND booking_status = 'lead'
+             AND nudge_cancelled_at IS NULL
+             AND booking_cancelled_at IS NULL
+             AND COALESCE(nudge_anchor_at, created_at::timestamptz) >= NOW() - INTERVAL '72 hours'
+           ORDER BY COALESCE(nudge_anchor_at, created_at::timestamptz) ASC
+           LIMIT 1`,
+          [phoneKeyForAnchor]
+        );
+        const priorAnchor = existingAnchorRes.rows[0]?.anchor_at;
+        if (priorAnchor) {
+          const parsedPrior = new Date(priorAnchor);
+          if (!Number.isNaN(parsedPrior.getTime())) {
+            preservedAnchorIso = parsedPrior.toISOString();
+          }
+        }
+      } catch {
+        // Fallback to current timestamp if lookup fails
+      }
+    }
+
     const txOutcome = await runInTx(async (client) => {
       const consentResolution = await recordConsent(
         {
@@ -194,8 +229,8 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
           utm_source, utm_campaign, utm_content, booking_status, created_at,
           whatsapp_opt_in, whatsapp_opt_in_at,
           whatsapp_consent_source, whatsapp_consent_version, whatsapp_consent_text,
-          whatsapp_opt_out, whatsapp_opt_out_at, whatsapp_suppressed
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17, $18, 'lead', $19, $20, $21, $22, $23, $24, $25, $26, $27)
+          whatsapp_opt_out, whatsapp_opt_out_at, whatsapp_suppressed, nudge_anchor_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17, $18, 'lead', $19, $20, $21, $22, $23, $24, $25, $26, $27, $28::timestamptz)
         RETURNING id`,
         [
           sessionId,
@@ -225,6 +260,7 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
           consentResolution.effectiveOptOut,
           consentResolution.effectiveOptOutAt,
           consentResolution.suppressed,
+          preservedAnchorIso,
         ]
       );
 
@@ -241,6 +277,27 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
     });
 
     const leadId = txOutcome.leadId;
+
+    if (
+      txOutcome.consentResolution.effectiveOptIn === true &&
+      !txOutcome.consentResolution.effectiveOptOut &&
+      !txOutcome.consentResolution.suppressed &&
+      (scheduleNudges || (!hasExplicitTxMock && (process.env.DATABASE_URL || '').trim()))
+    ) {
+      const nudgeRunner = scheduleNudges ?? scheduleLeadNudgeSequence;
+      void nudgeRunner({
+        id: leadId,
+        name,
+        phone,
+        refId: normalizedRef,
+        anchorAt: preservedAnchorIso,
+        whatsappOptIn: txOutcome.consentResolution.effectiveOptIn,
+        whatsappOptOut: txOutcome.consentResolution.effectiveOptOut,
+        whatsappSuppressed: txOutcome.consentResolution.suppressed,
+      }).catch((err) => {
+        console.warn('[LeadCapture] Failed to pre-schedule nudge jobs:', (err as Error).message);
+      });
+    }
 
     if (matchedSponsor?.is_active && matchedSponsor.whatsapp_phone) {
       if (legacySendTemplate) {

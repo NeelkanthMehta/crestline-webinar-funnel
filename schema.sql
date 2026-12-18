@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS leads (
   whatsapp_opt_out BOOLEAN NOT NULL DEFAULT FALSE,
   whatsapp_opt_out_at TEXT DEFAULT NULL,
   whatsapp_suppressed BOOLEAN NOT NULL DEFAULT FALSE,
+  booking_cancelled_at TIMESTAMPTZ DEFAULT NULL,
+  booking_event_name TEXT DEFAULT NULL,
+  nudge_anchor_at TIMESTAMPTZ DEFAULT NULL,
+  nudge_stage_sent INTEGER NOT NULL DEFAULT 0,
+  nudge_cancelled_at TIMESTAMPTZ DEFAULT NULL,
+  last_morning_reminder_date TEXT DEFAULT NULL,
   attended_at TEXT,
   closed_at TEXT,
   created_at TEXT NOT NULL
@@ -120,6 +126,9 @@ CREATE TABLE IF NOT EXISTS webinar_registrations (
   reminder_1h_sent BOOLEAN DEFAULT FALSE,
   attended BOOLEAN DEFAULT FALSE,
   watch_duration_seconds INTEGER DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'confirmed',
+  cancelled_at TIMESTAMPTZ DEFAULT NULL,
+  last_morning_reminder_date TEXT DEFAULT NULL,
   created_at TIMESTAMPTZ DEFAULT NOW(),
   UNIQUE(webinar_id, email)
 );
@@ -172,6 +181,7 @@ CREATE TABLE IF NOT EXISTS whatsapp_outbound_jobs (
   workflow TEXT NOT NULL,
   lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
   webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
+  downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
   phone_key TEXT NOT NULL,
   destination_phone TEXT NOT NULL,
   recipient_name TEXT NOT NULL DEFAULT '',
@@ -181,6 +191,8 @@ CREATE TABLE IF NOT EXISTS whatsapp_outbound_jobs (
   provider_message_id TEXT DEFAULT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 5,
+  scheduled_for TIMESTAMPTZ DEFAULT NULL,
+  expires_at TIMESTAMPTZ DEFAULT NULL,
   next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   locked_at TIMESTAMPTZ DEFAULT NULL,
   last_http_status INTEGER DEFAULT NULL,
@@ -188,6 +200,8 @@ CREATE TABLE IF NOT EXISTS whatsapp_outbound_jobs (
   last_error_message TEXT DEFAULT NULL,
   accepted_at TIMESTAMPTZ DEFAULT NULL,
   reconciled_at TIMESTAMPTZ DEFAULT NULL,
+  cancelled_at TIMESTAMPTZ DEFAULT NULL,
+  cancel_reason TEXT DEFAULT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -201,6 +215,8 @@ CREATE TABLE IF NOT EXISTS whatsapp_message_logs (
   phone_key TEXT NOT NULL,
   lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
   webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
+  downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
+  sent_ist_date TEXT DEFAULT NULL,
   status TEXT NOT NULL,
   accepted BOOLEAN NOT NULL DEFAULT FALSE,
   delivery_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
@@ -259,4 +275,10 @@ CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_job_id ON whatsapp_message_
 CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_status_due ON whatsapp_outbound_jobs(status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead ON whatsapp_outbound_jobs(lead_id);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_webinar ON whatsapp_outbound_jobs(webinar_registration_id);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead_workflow_status ON whatsapp_outbound_jobs(lead_id, workflow, status);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_downline ON whatsapp_outbound_jobs(downline_id);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_phone_workflow_status ON whatsapp_outbound_jobs(phone_key, workflow, status);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_phone_workflow_ist_date ON whatsapp_message_logs(phone_key, workflow, sent_ist_date);
+CREATE INDEX IF NOT EXISTS idx_leads_nudge_eligible ON leads(booking_status, nudge_stage_sent, nudge_cancelled_at);
+CREATE INDEX IF NOT EXISTS idx_webinar_registrations_status_start ON webinar_registrations(status, webinar_start_utc);
 CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received ON webhook_events(status, received_at);

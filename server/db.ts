@@ -147,6 +147,12 @@ export async function initDb(): Promise<void> {
         whatsapp_opt_out BOOLEAN NOT NULL DEFAULT FALSE,
         whatsapp_opt_out_at TEXT DEFAULT NULL,
         whatsapp_suppressed BOOLEAN NOT NULL DEFAULT FALSE,
+        booking_cancelled_at TIMESTAMPTZ DEFAULT NULL,
+        booking_event_name TEXT DEFAULT NULL,
+        nudge_anchor_at TIMESTAMPTZ DEFAULT NULL,
+        nudge_stage_sent INTEGER NOT NULL DEFAULT 0,
+        nudge_cancelled_at TIMESTAMPTZ DEFAULT NULL,
+        last_morning_reminder_date TEXT DEFAULT NULL,
         attended_at TEXT,
         closed_at TEXT,
         created_at TEXT NOT NULL
@@ -202,6 +208,9 @@ export async function initDb(): Promise<void> {
         reminder_1h_sent BOOLEAN DEFAULT FALSE,
         attended BOOLEAN DEFAULT FALSE,
         watch_duration_seconds INTEGER DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'confirmed',
+        cancelled_at TIMESTAMPTZ DEFAULT NULL,
+        last_morning_reminder_date TEXT DEFAULT NULL,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         UNIQUE(webinar_id, email)
       );
@@ -254,6 +263,7 @@ export async function initDb(): Promise<void> {
         workflow TEXT NOT NULL,
         lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
         webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
+        downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
         phone_key TEXT NOT NULL,
         destination_phone TEXT NOT NULL,
         recipient_name TEXT NOT NULL DEFAULT '',
@@ -263,6 +273,8 @@ export async function initDb(): Promise<void> {
         provider_message_id TEXT DEFAULT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
         max_attempts INTEGER NOT NULL DEFAULT 5,
+        scheduled_for TIMESTAMPTZ DEFAULT NULL,
+        expires_at TIMESTAMPTZ DEFAULT NULL,
         next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         locked_at TIMESTAMPTZ DEFAULT NULL,
         last_http_status INTEGER DEFAULT NULL,
@@ -270,6 +282,8 @@ export async function initDb(): Promise<void> {
         last_error_message TEXT DEFAULT NULL,
         accepted_at TIMESTAMPTZ DEFAULT NULL,
         reconciled_at TIMESTAMPTZ DEFAULT NULL,
+        cancelled_at TIMESTAMPTZ DEFAULT NULL,
+        cancel_reason TEXT DEFAULT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -283,6 +297,8 @@ export async function initDb(): Promise<void> {
         phone_key TEXT NOT NULL,
         lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
         webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
+        downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
+        sent_ist_date TEXT DEFAULT NULL,
         status TEXT NOT NULL,
         accepted BOOLEAN NOT NULL DEFAULT FALSE,
         delivery_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
@@ -341,6 +357,22 @@ export async function initDb(): Promise<void> {
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS job_id INTEGER REFERENCES whatsapp_outbound_jobs(id) ON DELETE SET NULL;
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS job_key TEXT DEFAULT NULL;
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL;
+      ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL;
+      ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS sent_ist_date TEXT DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS booking_cancelled_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS booking_event_name TEXT DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS nudge_anchor_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS nudge_stage_sent INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS nudge_cancelled_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE leads ADD COLUMN IF NOT EXISTS last_morning_reminder_date TEXT DEFAULT NULL;
+      ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'confirmed';
+      ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS last_morning_reminder_date TEXT DEFAULT NULL;
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL;
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS cancel_reason TEXT DEFAULT NULL;
     `);
 
     await client.query(`
@@ -398,6 +430,12 @@ export async function initDb(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_status_due ON whatsapp_outbound_jobs(status, next_attempt_at);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead ON whatsapp_outbound_jobs(lead_id);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_webinar ON whatsapp_outbound_jobs(webinar_registration_id);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead_workflow_status ON whatsapp_outbound_jobs(lead_id, workflow, status);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_downline ON whatsapp_outbound_jobs(downline_id);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_phone_workflow_status ON whatsapp_outbound_jobs(phone_key, workflow, status);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_phone_workflow_ist_date ON whatsapp_message_logs(phone_key, workflow, sent_ist_date);
+      CREATE INDEX IF NOT EXISTS idx_leads_nudge_eligible ON leads(booking_status, nudge_stage_sent, nudge_cancelled_at);
+      CREATE INDEX IF NOT EXISTS idx_webinar_registrations_status_start ON webinar_registrations(status, webinar_start_utc);
       CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received ON webhook_events(status, received_at);
     `);
 
@@ -1238,6 +1276,8 @@ export interface WhatsAppMessageLogEntry {
   phoneKey: string;
   leadId?: number | null;
   webinarRegistrationId?: number | null;
+  downlineId?: number | null;
+  sentIstDate?: string | null;
   status: string;
   accepted: boolean;
   deliveryConfirmed: boolean;
@@ -1257,8 +1297,9 @@ export async function logWhatsAppMessageAttempt(
     `INSERT INTO whatsapp_message_logs (
       job_id, job_key, workflow, provider, phone_key, lead_id, webinar_registration_id,
       status, accepted, delivery_confirmed,
-      retryable, http_status, provider_message_id, error_code, error_message, attempts
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+      retryable, http_status, provider_message_id, error_code, error_message, attempts,
+      downline_id, sent_ist_date
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
     RETURNING id`,
     [
       entry.jobId ?? null,
@@ -1277,6 +1318,8 @@ export async function logWhatsAppMessageAttempt(
       entry.errorCode ? entry.errorCode.slice(0, 64) : null,
       entry.errorMessage ? entry.errorMessage.slice(0, 300) : null,
       entry.attempts,
+      entry.downlineId ?? null,
+      entry.sentIstDate ? entry.sentIstDate.slice(0, 16) : null,
     ]
   );
   return res.rows[0]?.id ?? null;
@@ -1551,6 +1594,9 @@ export interface MatchedLeadBookingRow {
   whatsapp_opt_in?: boolean | null;
   whatsapp_opt_out?: boolean;
   whatsapp_suppressed?: boolean;
+  cal_booking_uid?: string | null;
+  appointment_start_at?: string | Date | null;
+  appointment_join_url?: string | null;
 }
 
 /**

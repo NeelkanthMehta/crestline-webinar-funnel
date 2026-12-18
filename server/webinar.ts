@@ -8,8 +8,13 @@ import {
   resolveLeadBookingRouting,
   withTransaction,
 } from './db.ts';
-import { enqueueAndDispatchWhatsAppJob } from './whatsappJobs.ts';
 import { getWebinarGgToken, isValidWebinarOccurrenceId } from './webinarGg.ts';
+import {
+  cancelWebinarRegistrationAndReminders,
+  handlePostBookingNotifications,
+  rescheduleWebinarRegistrationAndReminders,
+  sanitizeDlWebinarJoinUrl,
+} from './whatsappScheduler.ts';
 
 const WEBINAR_API_BASE = (
   process.env.WEBINAR_GG_API_BASE || 'https://webinar-api.webinar.gg/api/v1'
@@ -572,6 +577,8 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
       `UPDATE leads
        SET booking_status = CASE WHEN booking_status = 'lead' THEN 'booked' ELSE booking_status END,
            booked_at = COALESCE(booked_at, $1::text),
+           booking_cancelled_at = NULL,
+           booking_event_name = $8,
            webinar_slot = COALESCE(webinar_slot, 'series'),
            webinar_id = $2,
            assigned_downline_id = $3,
@@ -587,14 +594,28 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
         routing.finalSource,
         routing.shouldIncrementCount,
         matchedLead!.id,
+        webinarTitle,
       ]
     );
+
+    const existingRegRes = await client.query<{
+      id: number;
+      webinar_start_utc: Date | string;
+    }>(
+      `SELECT id, webinar_start_utc FROM webinar_registrations
+       WHERE webinar_id = $1 AND email = $2
+       LIMIT 1`,
+      [cleanWebinarId, normalizedEmail]
+    );
+    const previousStartIso = existingRegRes.rows[0]?.webinar_start_utc
+      ? new Date(existingRegRes.rows[0].webinar_start_utc).toISOString()
+      : null;
 
     const regRes = await client.query<{ id: number }>(
       `INSERT INTO webinar_registrations (
         lead_id, session_id, webinar_id, webinar_title, webinar_start_utc, webinar_url,
-        email, phone, full_name
-      ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9)
+        email, phone, full_name, status, cancelled_at
+      ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9, 'confirmed', NULL)
       ON CONFLICT (webinar_id, email) DO UPDATE SET
         lead_id = COALESCE(EXCLUDED.lead_id, webinar_registrations.lead_id),
         session_id = COALESCE(NULLIF(EXCLUDED.session_id, ''), webinar_registrations.session_id),
@@ -602,7 +623,9 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
         webinar_start_utc = EXCLUDED.webinar_start_utc,
         webinar_url = EXCLUDED.webinar_url,
         phone = EXCLUDED.phone,
-        full_name = EXCLUDED.full_name
+        full_name = EXCLUDED.full_name,
+        status = 'confirmed',
+        cancelled_at = NULL
       RETURNING id`,
       [
         matchedLead!.id,
@@ -648,29 +671,45 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
     return {
       registrationId: regRes.rows[0].id,
       routing,
+      previousStartIso,
     };
   });
 
-  if (
-    matchedLead.whatsapp_opt_in === true &&
-    !matchedLead.whatsapp_opt_out &&
-    !matchedLead.whatsapp_suppressed
-  ) {
-    void enqueueAndDispatchWhatsAppJob({
-      jobKey: `booking_confirmed:lead:${matchedLead.id}:webinar:${cleanWebinarId}`,
-      workflow: 'booking_confirmed',
-      destinationPhone: matchedLead.phone,
-      recipientName: matchedLead.name,
-      leadId: matchedLead.id,
-      variables: {
-        recipientName: matchedLead.name,
-        sessionTimeLabel: webinarStartIst,
-        actionUrl: finalWebinarUrl,
-      },
+  const leadWithEmail = { ...matchedLead, email: normalizedEmail };
+  const startChanged =
+    Boolean(txResult.previousStartIso) &&
+    txResult.previousStartIso !== new Date(webinarStartUtc).toISOString();
+
+  if (startChanged) {
+    void rescheduleWebinarRegistrationAndReminders({
+      registrationId: txResult.registrationId,
+      lead: leadWithEmail,
+      downlineId: txResult.routing.finalDownlineId,
+      webinarId: cleanWebinarId,
+      webinarTitle,
+      newStartUtc: webinarStartUtc,
+      newLeadJoinUrl: finalWebinarUrl,
     }).catch((err) => {
-      console.warn('[Webinar] Durable booking confirmation job failed:', (err as Error).message);
+      console.warn('[Webinar] Reschedule reconciliation failed:', (err as Error).message);
     });
   }
+
+  void handlePostBookingNotifications({
+    bookingType: 'webinar_gg',
+    lead: leadWithEmail,
+    downlineId: txResult.routing.finalDownlineId,
+    eventName: webinarTitle,
+    eventStartUtc: webinarStartUtc,
+    fallbackTimeLabel: webinarStartIst,
+    leadJoinUrl: finalWebinarUrl,
+    dlJoinUrl: sanitizeDlWebinarJoinUrl(finalWebinarUrl),
+    bookingRef: `WEB-${cleanWebinarId}-${txResult.registrationId}`,
+    bookingKeySuffix: `webinar:${cleanWebinarId}`,
+    webinarRegistrationId: txResult.registrationId,
+    webinarId: cleanWebinarId,
+  }).catch((err) => {
+    console.warn('[Webinar] Durable booking confirmation/reminder scheduling failed:', (err as Error).message);
+  });
 
   res.json({
     success: true,
@@ -748,7 +787,11 @@ export async function handleWebinarWebhook(req: Request, res: Response): Promise
     .trim()
     .toLowerCase();
 
-  if (eventType !== 'webinar.attendance.ready') {
+  const isAttendance = eventType === 'webinar.attendance.ready';
+  const isCancelled = eventType === 'webinar.cancelled' || eventType === 'webinar.canceled';
+  const isRescheduled = eventType === 'webinar.rescheduled' || eventType === 'webinar.updated';
+
+  if (!isAttendance && !isCancelled && !isRescheduled) {
     res.json({ ok: true, event: eventType || 'unknown', ignored: true });
     return;
   }
@@ -772,6 +815,88 @@ export async function handleWebinarWebhook(req: Request, res: Response): Promise
   const cleanWebinarId = normalizeWebinarResourceId(rawWebinarId);
   if (!cleanWebinarId || !isValidWebinarOccurrenceId(cleanWebinarId)) {
     res.status(400).json({ error: 'Missing or invalid webinarId in webhook payload.' });
+    return;
+  }
+
+  if (isCancelled) {
+    const regs = await query<{ id: number }>(
+      `SELECT id FROM webinar_registrations
+       WHERE webinar_id = $1 AND COALESCE(status, 'confirmed') = 'confirmed' AND cancelled_at IS NULL`,
+      [cleanWebinarId]
+    );
+    let totalCancelledJobs = 0;
+    for (const reg of regs.rows) {
+      const outcome = await cancelWebinarRegistrationAndReminders({
+        registrationId: reg.id,
+        reason: eventType,
+      });
+      totalCancelledJobs += outcome.cancelledJobs;
+    }
+    res.json({
+      ok: true,
+      event: eventType,
+      webinarId: cleanWebinarId,
+      cancelledRegistrations: regs.rows.length,
+      cancelledJobs: totalCancelledJobs,
+    });
+    return;
+  }
+
+  if (isRescheduled) {
+    const newStartRaw =
+      getStringField(nestedWebinar, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
+      getStringField(dataObj, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
+      getStringField(payload, ['dateTime', 'startTime', 'start_time', 'scheduledAt']);
+    const parsedStart = newStartRaw ? Date.parse(newStartRaw) : NaN;
+    if (!Number.isFinite(parsedStart)) {
+      res.json({ ok: true, event: eventType, webinarId: cleanWebinarId, ignored: true });
+      return;
+    }
+    const newStartUtc = new Date(parsedStart).toISOString();
+    const regs = await query<{
+      id: number;
+      lead_id: number | null;
+      webinar_title: string;
+      webinar_url: string;
+      email: string;
+      phone: string;
+      full_name: string;
+      assigned_downline_id: number | null;
+      whatsapp_opt_in: boolean | null;
+      whatsapp_opt_out: boolean | null;
+      whatsapp_suppressed: boolean | null;
+    }>(
+      `SELECT wr.id, wr.lead_id, wr.webinar_title, wr.webinar_url, wr.email, wr.phone, wr.full_name,
+              l.assigned_downline_id, l.whatsapp_opt_in, l.whatsapp_opt_out,
+              COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+       FROM webinar_registrations wr
+       LEFT JOIN leads l ON l.id = wr.lead_id
+       WHERE wr.webinar_id = $1 AND COALESCE(wr.status, 'confirmed') = 'confirmed' AND wr.cancelled_at IS NULL`,
+      [cleanWebinarId]
+    );
+    let reconciled = 0;
+    for (const reg of regs.rows) {
+      if (!reg.lead_id) continue;
+      await rescheduleWebinarRegistrationAndReminders({
+        registrationId: reg.id,
+        lead: {
+          id: reg.lead_id,
+          name: reg.full_name,
+          phone: reg.phone,
+          email: reg.email,
+          whatsapp_opt_in: reg.whatsapp_opt_in,
+          whatsapp_opt_out: Boolean(reg.whatsapp_opt_out),
+          whatsapp_suppressed: Boolean(reg.whatsapp_suppressed),
+        },
+        downlineId: reg.assigned_downline_id,
+        webinarId: cleanWebinarId,
+        webinarTitle: reg.webinar_title,
+        newStartUtc,
+        newLeadJoinUrl: reg.webinar_url,
+      });
+      reconciled += 1;
+    }
+    res.json({ ok: true, event: eventType, webinarId: cleanWebinarId, reconciledRegistrations: reconciled });
     return;
   }
 
