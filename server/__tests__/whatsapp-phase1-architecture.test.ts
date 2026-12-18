@@ -299,17 +299,19 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       }
 
       // 4. Cancel / suppress pending nudges or jobs by id / lead / reg / downline / phone
-      if (/UPDATE whatsapp_outbound_jobs\s+SET status = (\$[0-9]+|'(cancelled|suppressed)')/i.test(text)) {
+      if (/UPDATE whatsapp_outbound_jobs[\s\S]*cancelled_at = COALESCE/i.test(text)) {
         const cancelled: Array<{ id: number }> = [];
 
         if (/WHERE id = \$1/i.test(text)) {
           const jobId = Number(params[0]);
-          const reason = String(params[1] || 'cancelled');
-          const nextStatus = (params[2] ? String(params[2]) : 'cancelled') as
+          const nextStatus = (params[1] ? String(params[1]) : 'cancelled') as
             | 'cancelled'
             | 'suppressed';
+          const reason = String(params[2] || 'cancelled');
           const job = jobs.find(
-            (j) => j.id === jobId && (j.status === 'pending' || j.status === 'failed_retryable')
+            (j) =>
+              j.id === jobId &&
+              (j.status === 'pending' || j.status === 'failed_retryable' || j.status === 'processing')
           );
           if (job) {
             job.status = nextStatus;
@@ -1051,6 +1053,9 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         }
         return { rows: [], rowCount: 1 };
       }
+      if (/INSERT INTO funnel_sessions/i.test(text)) {
+        return { rows: [], rowCount: 1 };
+      }
       if (/SELECT ref_id FROM whatsapp_referrals WHERE phone_key = \$1/i.test(text)) {
         const row = referrals.get(String(params[0]));
         return { rows: row ? ([{ ref_id: row.ref_id }] as unknown as T[]) : [], rowCount: row ? 1 : 0 };
@@ -1171,8 +1176,10 @@ async function startTestServer(app: express.Express) {
   assert.ok(addr && typeof addr !== 'string');
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
-    close: () =>
-      new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    close: () => {
+      server.closeAllConnections?.();
+      return new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    },
   };
 }
 
@@ -1558,7 +1565,7 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       (c) =>
         c.url === 'https://wn.example/booking-lead' &&
         String((c.body.variables as Record<string, unknown>).venueOrMode) ===
-          'Live Webinar (Webinar.gg)'
+          'Live Online Webinar (Webinar.gg)'
     );
     assert.ok(webLeadCall);
     assert.equal(
