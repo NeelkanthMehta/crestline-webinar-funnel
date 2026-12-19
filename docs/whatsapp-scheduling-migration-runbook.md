@@ -1,9 +1,11 @@
 # PostgreSQL WhatsApp Scheduling Migration & Rollback Runbook
 
-**Architecture:** PostgreSQL + `GET /api/cron/run` own all reminder and follow-up schedules (`whatsapp_outbound_jobs`, `whatsapp_message_logs`, `leads`, `webinar_registrations`). Zero scheduled jobs live inside WANotifier or AiSensy. All calendar-day logic evaluates in `Asia/Kolkata` (IST) and stores UTC `TIMESTAMPTZ`.  
+**Architecture:** PostgreSQL + `GET /api/cron/run` own all reminder and follow-up schedules (`whatsapp_outbound_jobs`, `whatsapp_message_logs`, `leads`, `webinar_registrations`). Zero scheduled jobs live inside WANotifier, AiSensy, or Telegram. All calendar-day logic evaluates in `Asia/Kolkata` (IST) and stores UTC `TIMESTAMPTZ`.  
+**Revision Date:** 2026-12-19 — Target design extends the shared durable outbox with `channel` (`'whatsapp' | 'telegram'`), `recipient_role`, and `destination_ref` so Lead WhatsApp jobs (WANotifier) and DL Telegram jobs share retry, backoff, expiry, `uncertain_timeout`, and cancellation infrastructure **without** cross-role phone-keyed suppression. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).  
 **Related Migration Scripts:**
 - [`scripts/migrate-whatsapp-jobs.ts`](../scripts/migrate-whatsapp-jobs.ts) (`npm run db:migrate:jobs`)
 - [`scripts/migrate-whatsapp-phase1.ts`](../scripts/migrate-whatsapp-phase1.ts) (`npm run db:migrate:phase1`)
+- *(Future — not yet created)* `scripts/migrate-telegram-and-channels.ts` (additive `dl_telegram_*` tables + outbox `channel`/`recipient_role`/`destination_ref` columns)
 
 ---
 
@@ -51,7 +53,8 @@ Run these steps in order with **no production provider cutover yet** (`WHATSAPP_
    - Confirm no legacy `NULL` consent leads were marked opted in.
 4. **Configure Environment Variables in Render (Keep `WHATSAPP_PROVIDER="aisensy"` during setup):**
    - Set `AISENSY_NUDGE_01_CAMPAIGN`..`AISENSY_REMINDER_FINAL_DL_CAMPAIGN` if Phase 1 templates are active on AiSensy.
-   - Set `WANOTIFIER_PAYLOAD_MODE` (`custom` recommended), `WANOTIFIER_WEBHOOK_SECRET`, and all 11 Phase 1 `WANOTIFIER_*_WEBHOOK_URL` variables (+ `PARAM_COUNT` guards).
+   - Set `WANOTIFIER_PAYLOAD_MODE` (`custom` recommended), `WANOTIFIER_WEBHOOK_SECRET`, and the **8 target Lead/inbound** Phase 1 `WANOTIFIER_*_WEBHOOK_URL` variables (+ `PARAM_COUNT` guards). *(Current `1cc823a` validator still checks 11 until Phase 5 removes the 3 DL workflows; do **not** create DL templates in WANotifier.)*
+   - For future Telegram DL notifications (Phases 3–4), set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` (`sync: false`), `TELEGRAM_BOT_USERNAME`, and `TELEGRAM_DL_NOTIFICATIONS_ENABLED`.
    - Run config validation cleanly:
      ```bash
      npm run config:validate:wanotifier

@@ -4,7 +4,13 @@
 **Database:** PostgreSQL / NeonDB (`DATABASE_URL`)  
 **Target Provider:** WANotifier Advanced (`WHATSAPP_PROVIDER=wanotifier`)  
 **Source Branch:** `feature/wanotifier-migration`  
-**Security Rule:** Store all live tokens, webhook trigger URLs, `WANOTIFIER_WEBHOOK_SECRET`, and `CRON_SECRET` only inside Render environment variables. Never commit live secrets to Git.
+**Revision Date:** 2026-12-19 (**WANotifier Lead-Only + Telegram for DLs**)  
+**Security Rule:** Store all live tokens (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`), webhook trigger URLs, `WANOTIFIER_WEBHOOK_SECRET`, and `CRON_SECRET` only inside Render environment variables (`sync: false`). Never commit live secrets to Git.
+
+> [!IMPORTANT]
+> **2026-12-19 Architecture Revision:** Execute **Phase 1 (consent isolation & security fixes)**, **Phase 2 (channel-independent layer)**, and **Phases 3–4 (dedicated DL Telegram bot)** *before* reducing WANotifier to its **8 Lead/inbound Phase 1 workflows** and cutting over `WHATSAPP_PROVIDER="wanotifier"`. Keep `WHATSAPP_PROVIDER="aisensy"` unchanged until owner sign-off. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md#12-phased-implementation--production-cutover-plan).
+>
+> *Steps 3, 7, and 9 below reflect the pre-revision 11-workflow WANotifier plan for reference until Phase 5 removes the 3 DL workflows (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`). Do **not** configure those 3 DL templates in WANotifier.*
 
 ---
 

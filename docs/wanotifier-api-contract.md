@@ -2,8 +2,14 @@
 
 **Target Provider & Plan:** WANotifier Advanced (₹4,999/month base tier) — https://wanotifier.com/  
 **Application:** Crestline (*Rajiv's Forever*) Webinar Funnel (`feature/wanotifier-migration`)  
-**Reconciliation Date:** 2026-12-18  
+**Reconciliation Date:** 2026-12-18 (Channel-Scope Revision: **2026-12-19**)  
 **Current Production Provider:** `WHATSAPP_PROVIDER="aisensy"` (unchanged; AiSensy preserved for rollback)
+
+> [!IMPORTANT]
+> **2026-12-19 Architecture Revision — WANotifier Is Lead-Only:**
+> Downline Leader (DL) communications (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`) are **migrating exclusively to a dedicated Crestline Telegram bot** (no WhatsApp fallback for DLs). See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md) for the authoritative target architecture.
+>
+> **Implementation Status:** Current code & validator on `1cc823a` still define all **11** Phase 1 workflows on WhatsApp. Removing the 3 DL workflows from `server/whatsappTemplates.ts`, `server/wanotifierConfigValidator.ts`, `.env.example`, and `render.yaml` is **required future work** — **target WANotifier scope = 8 Phase 1 Lead/inbound workflows** (+ up to 3 optional legacy Lead fallbacks).
 
 ---
 
@@ -22,7 +28,7 @@ Every claim in this contract explicitly distinguishes between four verification 
 
 ---
 
-## 1. Notification API (11 Phase 1 Crestline Workflows + 3 Legacy Fallbacks)
+## 1. Notification API (Target: 8 Lead Phase 1 Workflows + 3 Legacy Lead Fallbacks; Current Code: 11 Phase 1 Workflows)
 
 ### 1.1 Documented Notification API Rules
 
@@ -50,16 +56,16 @@ Every claim in this contract explicitly distinguishes between four verification 
 | Workflow | Meta Category | Recipient Role | Notification URL Env Var | Code-Supplied Params (Order) | Param Count Env Var | Verification Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `funnel_link_reply` | Utility | Inbound Contact | `WANOTIFIER_FUNNEL_WEBHOOK_URL` | `[recipientName, trackedUrl]` (2) | `WANOTIFIER_FUNNEL_PARAM_COUNT` | Code & tests verified; live URL + mapping awaiting account evidence |
-| `downline_lead_alert` | Utility | Downline Leader (DL) | `WANOTIFIER_ALERT_WEBHOOK_URL` | `[leadName, age, location]` (3) | `WANOTIFIER_ALERT_PARAM_COUNT` | Code & tests verified; live URL + mapping awaiting account evidence |
+| `downline_lead_alert` *(MARKED FOR REMOVAL -> Telegram)* | Utility | Downline Leader (DL) | `WANOTIFIER_ALERT_WEBHOOK_URL` *(remove in Phase 5)* | `[leadName, age, location]` (3) | `WANOTIFIER_ALERT_PARAM_COUNT` *(remove in Phase 5)* | **Superseded by Telegram** — still present in code/validator until Phase 5 removal |
 | `crestline_nudge_01_gentle` | Marketing | Unbooked Lead (30m) | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `[firstName, resumeUrl]` (2) | `WANOTIFIER_NUDGE_01_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
 | `crestline_nudge_02_interest` | Marketing | Unbooked Lead (24h) | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `[firstName, resumeUrl]` (2) | `WANOTIFIER_NUDGE_02_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
 | `crestline_nudge_03_action` | Marketing | Unbooked Lead (48h) | `WANOTIFIER_NUDGE_03_WEBHOOK_URL` | `[firstName, resumeUrl]` (2) | `WANOTIFIER_NUDGE_03_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
 | `crestline_booking_confirmation_lead` | Utility | Booked Lead | `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` | `[leadName, eventDate, eventTime, venueOrMode, joinUrl]` (5) | `WANOTIFIER_BOOKING_LEAD_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
-| `crestline_booking_confirmation_dl` | Utility | Responsible DL | `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` | `[participantName, participantMobile, participantEmail, eventName, eventDateTime, bookingRef]` (6) | `WANOTIFIER_BOOKING_DL_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_booking_confirmation_dl` *(MARKED FOR REMOVAL -> Telegram)* | Utility | Responsible DL | `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` *(remove in Phase 5)* | `[participantName, participantMobile, participantEmail, eventName, eventDateTime, bookingRef]` (6) | `WANOTIFIER_BOOKING_DL_PARAM_COUNT` *(remove in Phase 5)* | **Superseded by Telegram** — still present in code/validator until Phase 5 removal |
 | `crestline_reminder_booking` | Utility | Booked Lead | `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` | `[leadName, eventDate, eventTime, joinUrl]` (4) | `WANOTIFIER_REMINDER_BOOKING_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
 | `crestline_reminder_event_day` | Utility | Booked Lead | `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` | `[leadName, eventDate, eventTime, joinUrl]` (4) | `WANOTIFIER_REMINDER_EVENT_DAY_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
 | `crestline_reminder_final_lead` | Utility | Booked Lead (T-60m) | `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` | `[leadName, eventDate, eventTime, joinUrl]` (4) | `WANOTIFIER_REMINDER_FINAL_LEAD_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
-| `crestline_reminder_final_dl` | Utility | Responsible DL (T-60m) | `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` | `[eventDate, eventTime, participantCount, joinUrl]` (4) | `WANOTIFIER_REMINDER_FINAL_DL_PARAM_COUNT` | Code & tests verified; live template + URL awaiting account setup |
+| `crestline_reminder_final_dl` *(MARKED FOR REMOVAL -> Telegram)* | Utility | Responsible DL (T-60m) | `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` *(remove in Phase 5)* | `[eventDate, eventTime, participantCount, joinUrl]` (4) | `WANOTIFIER_REMINDER_FINAL_DL_PARAM_COUNT` *(remove in Phase 5)* | **Superseded by Telegram** — still present in code/validator until Phase 5 removal |
 | `booking_confirmed` *(legacy)* | Utility | Booked Lead | `WANOTIFIER_BOOKING_WEBHOOK_URL` | `[recipientName, sessionTimeLabel, actionUrl]` (3) | `WANOTIFIER_BOOKING_PARAM_COUNT` | Legacy fallback preserved |
 | `video_dropoff_nudge` *(legacy)* | Marketing | Unbooked Lead | `WANOTIFIER_NUDGE_WEBHOOK_URL` | `[leadName, resumeUrl]` (2 — discrepancy resolved) | `WANOTIFIER_NUDGE_PARAM_COUNT` | Code/validator/tests aligned on 2 params |
 | `session_reminder` *(legacy)* | Utility | Booked Lead | `WANOTIFIER_REMINDER_WEBHOOK_URL` | `[recipientName, sessionTimeLabel, joinUrl]` (3) | `WANOTIFIER_REMINDER_PARAM_COUNT` | Legacy fallback preserved |
@@ -83,6 +89,13 @@ Every claim in this contract explicitly distinguishes between four verification 
 - `POST /api/webhooks/wanotifier` is mounted with `express.raw({ type: '*/*', limit: '1mb' })` **before** `express.json()`, preserving exact raw bytes for HMAC-SHA256 verification.
 - Missing or invalid `X-Notifier-Signature` returns HTTP `401` with zero DB writes and zero outbound calls; missing `WANOTIFIER_WEBHOOK_SECRET` in production fails closed with HTTP `503`.
 - Unsupported event names and outbound echoes are safely recorded as `ignored` (`200`) with zero replies.
+
+**Known code gaps identified during 2026-12-19 review (to fix before live cutover):**
+- `server/wanotifierWebhook.ts:418-424` skips HMAC verification when `!isProduction()` and `WANOTIFIER_WEBHOOK_SECRET` is unset (should require secret in staging too).
+- `server/wanotifier.ts:159` permits `http://` at runtime even though `wanotifierConfigValidator.ts` enforces `https://`.
+- `server/whatsapp.ts:207-209` causes `checkOptOut` to **fail open** (`return false`) on DB errors, unlike `checkConsent` (which fails closed).
+- `recordWhatsAppOptOut()`, `clearWhatsAppOptOut()`, and `suppressPendingJobsForPhone()` currently cascade across Lead and DL records sharing a phone number — must be isolated strictly to Lead WhatsApp (see [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md#62-remediation-of-existing-shared-phone-keyed-consent-bugs)).
+- `POST /api/webhooks/wanotifier` should continue handling **Lead-facing** `message.received`, `contact.created`, and `contact.updated` events only; DL inbound handling moves exclusively to `POST /api/webhooks/telegram`.
 
 ### 2.2 Documented Retry Semantics & Idempotency
 
@@ -163,4 +176,4 @@ Every claim in this contract explicitly distinguishes between four verification 
 - `POST https://app.wanotifier.com/api/v1/messages?key=YOUR_API_KEY` is strictly limited to an **active 24-hour customer-service window**.
 
 **Verified through codebase inspection:**
-- Crestline does **not** call `/api/v1/messages` anywhere in the codebase. All 5 proactive/template workflows use dedicated Transactional Notification webhook URLs, and Messaging API response schemas are never conflated with the Notification API.
+- Crestline does **not** call `/api/v1/messages` anywhere in the codebase. All proactive/template Lead workflows use dedicated Transactional Notification webhook URLs, and Messaging API response schemas are never conflated with the Notification API.

@@ -3,7 +3,12 @@
 **Companion Workbook:** [wanotifier-template-migration.xlsx](wanotifier-template-migration.xlsx)  
 **Target Provider:** WANotifier Advanced (`https://wanotifier.com/`)  
 **Codebase Reference:** [`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts), [`server/wanotifier.ts`](../server/wanotifier.ts), [`.env.example`](../.env.example)  
+**Revision Date:** 2026-12-19 (DL Templates Marked for Removal -> Migrating to Telegram)  
 **Security Rule:** Never write real API keys, signing secrets, or unique WANotifier notification trigger URLs into this Markdown file, the companion `.xlsx` workbook, or any Git-tracked file. Store all live credentials only in Render environment variables or your owner password vault.
+
+> [!IMPORTANT]
+> **Scope Reduction (2026-12-19):** Do **not** create or submit Meta templates in WANotifier for the 3 DL workflows (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`). All DL communications move exclusively to a dedicated Crestline Telegram bot (see [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md)). Target WANotifier scope is **8 Lead/inbound Phase 1 workflows** (+ up to 3 optional legacy Lead fallbacks).  
+> *Note:* The binary workbook `docs/wanotifier-template-migration.xlsx` has **not** been modified in this Markdown-only revision and should be updated/regenerated during Phase 5 cleanup to drop the 3 DL rows.
 
 ---
 
@@ -22,24 +27,24 @@ Do **not** assume existing AiSensy templates automatically transfer to WANotifie
 
 ---
 
-## 2. Phase 1 Required Templates (11 Active + 3 Legacy Fallbacks)
+## 2. Phase 1 Templates (Target WANotifier Scope: 8 Lead/Inbound + 3 Optional Legacy; 3 DL Templates Moving to Telegram)
 
-See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md) for the complete Phase 1 variable mapping, scheduling rules, and consent requirements. Exact template copy below reflects Meta definitions alongside [`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts). **No `REPLAY` or `JOIN` templates exist in Phase 1 (`JOIN` is deferred to a separate future phase).**
+See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md) for the complete revised variable mapping, Telegram DL architecture, scheduling rules, and consent requirements. **No `REPLAY` or `JOIN` templates exist in Phase 1 (`JOIN` is deferred to a separate future phase).**
 
-### Phase 1 Required Notification Endpoints (`11` Unique WANotifier Webhook URLs + `VAR_KEYS` + `PARAM_COUNT`)
-| # | Workflow | Webhook URL Env Var | Var Keys Env Var (`default` mode) | Param Count Env Var | Params (`{{1}}..{{N}}`) | Meta Category |
-| :---: | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | `funnel_link_reply` | `WANOTIFIER_FUNNEL_WEBHOOK_URL` | `WANOTIFIER_FUNNEL_VAR_KEYS` | `WANOTIFIER_FUNNEL_PARAM_COUNT` | `[recipientName, trackedUrl]` (2) | Utility |
-| 2 | `downline_lead_alert` | `WANOTIFIER_ALERT_WEBHOOK_URL` | `WANOTIFIER_ALERT_VAR_KEYS` | `WANOTIFIER_ALERT_PARAM_COUNT` | `[leadName, age, location]` (3) | Utility |
-| 3 | `crestline_nudge_01_gentle` | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `WANOTIFIER_NUDGE_01_VAR_KEYS` | `WANOTIFIER_NUDGE_01_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** |
-| 4 | `crestline_nudge_02_interest` | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `WANOTIFIER_NUDGE_02_VAR_KEYS` | `WANOTIFIER_NUDGE_02_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** |
-| 5 | `crestline_nudge_03_action` | `WANOTIFIER_NUDGE_03_WEBHOOK_URL` | `WANOTIFIER_NUDGE_03_VAR_KEYS` | `WANOTIFIER_NUDGE_03_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** |
-| 6 | `crestline_booking_confirmation_lead` | `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` | `WANOTIFIER_BOOKING_LEAD_VAR_KEYS` | `WANOTIFIER_BOOKING_LEAD_PARAM_COUNT` | `[leadName, eventDate, eventTime, venueOrMode, joinUrl]` (5) | Utility |
-| 7 | `crestline_booking_confirmation_dl` | `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` | `WANOTIFIER_BOOKING_DL_VAR_KEYS` | `WANOTIFIER_BOOKING_DL_PARAM_COUNT` | `[participantName, participantMobile, participantEmail, eventName, eventDateTime, bookingRef]` (6) | Utility |
-| 8 | `crestline_reminder_booking` | `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` | `WANOTIFIER_REMINDER_BOOKING_VAR_KEYS` | `WANOTIFIER_REMINDER_BOOKING_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility |
-| 9 | `crestline_reminder_event_day` | `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` | `WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS` | `WANOTIFIER_REMINDER_EVENT_DAY_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility |
-| 10 | `crestline_reminder_final_lead` | `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` | `WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS` | `WANOTIFIER_REMINDER_FINAL_LEAD_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility |
-| 11 | `crestline_reminder_final_dl` | `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` | `WANOTIFIER_REMINDER_FINAL_DL_VAR_KEYS` | `WANOTIFIER_REMINDER_FINAL_DL_PARAM_COUNT` | `[eventDate, eventTime, participantCount, joinUrl]` (4) | Utility |
+### Phase 1 Notification Endpoints (`8` Target Lead/Inbound WANotifier URLs; `3` DL URLs Marked for Future Removal)
+| # | Workflow | Webhook URL Env Var | Var Keys Env Var (`default` mode) | Param Count Env Var | Params (`{{1}}..{{N}}`) | Meta Category | Target WANotifier Scope |
+| :---: | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `funnel_link_reply` | `WANOTIFIER_FUNNEL_WEBHOOK_URL` | `WANOTIFIER_FUNNEL_VAR_KEYS` | `WANOTIFIER_FUNNEL_PARAM_COUNT` | `[recipientName, trackedUrl]` (2) | Utility | **KEEP (Lead / Inbound)** |
+| 2 | `downline_lead_alert` | `WANOTIFIER_ALERT_WEBHOOK_URL` | `WANOTIFIER_ALERT_VAR_KEYS` | `WANOTIFIER_ALERT_PARAM_COUNT` | `[leadName, age, location]` (3) | Utility | **REMOVE -> Telegram** |
+| 3 | `crestline_nudge_01_gentle` | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `WANOTIFIER_NUDGE_01_VAR_KEYS` | `WANOTIFIER_NUDGE_01_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** | **KEEP (Lead)** |
+| 4 | `crestline_nudge_02_interest` | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `WANOTIFIER_NUDGE_02_VAR_KEYS` | `WANOTIFIER_NUDGE_02_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** | **KEEP (Lead)** |
+| 5 | `crestline_nudge_03_action` | `WANOTIFIER_NUDGE_03_WEBHOOK_URL` | `WANOTIFIER_NUDGE_03_VAR_KEYS` | `WANOTIFIER_NUDGE_03_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** | **KEEP (Lead)** |
+| 6 | `crestline_booking_confirmation_lead` | `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL` | `WANOTIFIER_BOOKING_LEAD_VAR_KEYS` | `WANOTIFIER_BOOKING_LEAD_PARAM_COUNT` | `[leadName, eventDate, eventTime, venueOrMode, joinUrl]` (5) | Utility | **KEEP (Lead)** |
+| 7 | `crestline_booking_confirmation_dl` | `WANOTIFIER_BOOKING_DL_WEBHOOK_URL` | `WANOTIFIER_BOOKING_DL_VAR_KEYS` | `WANOTIFIER_BOOKING_DL_PARAM_COUNT` | `[participantName, participantMobile, participantEmail, eventName, eventDateTime, bookingRef]` (6) | Utility | **REMOVE -> Telegram** |
+| 8 | `crestline_reminder_booking` | `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL` | `WANOTIFIER_REMINDER_BOOKING_VAR_KEYS` | `WANOTIFIER_REMINDER_BOOKING_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility | **KEEP (Lead)** |
+| 9 | `crestline_reminder_event_day` | `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL` | `WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS` | `WANOTIFIER_REMINDER_EVENT_DAY_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility | **KEEP (Lead)** |
+| 10 | `crestline_reminder_final_lead` | `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL` | `WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS` | `WANOTIFIER_REMINDER_FINAL_LEAD_PARAM_COUNT` | `[leadName, eventDate, eventTime, joinUrl]` (4) | Utility | **KEEP (Lead)** |
+| 11 | `crestline_reminder_final_dl` | `WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL` | `WANOTIFIER_REMINDER_FINAL_DL_VAR_KEYS` | `WANOTIFIER_REMINDER_FINAL_DL_PARAM_COUNT` | `[eventDate, eventTime, participantCount, joinUrl]` (4) | Utility | **REMOVE -> Telegram** |
 
 ### Core Reference Copy & Discrepancy Resolution
 
@@ -62,7 +67,9 @@ See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specificat
 | **Transactional Notification Name** | `Crestline - Funnel Link Reply` |
 | **Generated Notification URL (Env Var)** | Store only in Render: `WANOTIFIER_FUNNEL_WEBHOOK_URL` *(never commit actual URL)* |
 
-### 2) Downline lead alert (`downline_lead_alert`)
+### 2) Downline lead alert (`downline_lead_alert`) — **SUPERSEDED: Moving to Telegram (Remove from WANotifier in Phase 5)**
+> [!NOTE]
+> Retain only as historical reference for existing `AISENSY_ALERT_CAMPAIGN` code until the Telegram bot is implemented and cut over. Do **not** recreate this template in WANotifier.
 | Field | Value / Owner Entry |
 | :--- | :--- |
 | **Existing AiSensy Campaign Env / Default** | `AISENSY_ALERT_CAMPAIGN` -> `downline_lead_alert` *(confirm against AiSensy export)* |
@@ -174,17 +181,15 @@ In each of the 5 WANotifier notifications, select **Webhook Request Data Format 
 Map `recipient.whatsapp_number` (or `recipient.phone`) to the WhatsApp recipient field and `templateParams.0`, `templateParams.1`, `templateParams.2` (or `variables.<key>`) to `{{1}}`, `{{2}}`, `{{3}}` inside the WANotifier UI, then **Save** the notification before sending test traffic.
 
 ### Alternative: `WANOTIFIER_PAYLOAD_MODE="default"`
-If you keep WANotifier's dynamically generated `Default` JSON (`{ recipients, data }`), copy the exact key names under `data` from WANotifier's UI for each of the 11 Phase 1 notifications and set the corresponding `WANOTIFIER_*_VAR_KEYS`:
+If you keep WANotifier's dynamically generated `Default` JSON (`{ recipients, data }`), copy the exact key names under `data` from WANotifier's UI for each of the **8 target Lead/inbound Phase 1 notifications** and set the corresponding `WANOTIFIER_*_VAR_KEYS`:
 - `WANOTIFIER_FUNNEL_VAR_KEYS` (2 keys)
-- `WANOTIFIER_ALERT_VAR_KEYS` (3 keys)
 - `WANOTIFIER_NUDGE_01_VAR_KEYS`, `WANOTIFIER_NUDGE_02_VAR_KEYS`, `WANOTIFIER_NUDGE_03_VAR_KEYS` (2 keys each)
 - `WANOTIFIER_BOOKING_LEAD_VAR_KEYS` (5 keys)
-- `WANOTIFIER_BOOKING_DL_VAR_KEYS` (6 keys)
 - `WANOTIFIER_REMINDER_BOOKING_VAR_KEYS` (4 keys)
 - `WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS` (4 keys)
 - `WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS` (4 keys)
-- `WANOTIFIER_REMINDER_FINAL_DL_VAR_KEYS` (4 keys)
-- Plus any optional configured legacy fallback (`WANOTIFIER_BOOKING_VAR_KEYS` (3), `WANOTIFIER_NUDGE_VAR_KEYS` (2), `WANOTIFIER_REMINDER_VAR_KEYS` (3)).
+- Plus any optional configured legacy Lead fallback (`WANOTIFIER_BOOKING_VAR_KEYS` (3), `WANOTIFIER_NUDGE_VAR_KEYS` (2), `WANOTIFIER_REMINDER_VAR_KEYS` (3)).
+- *(Marked for removal -> Telegram; do **not** configure in WANotifier: `WANOTIFIER_ALERT_VAR_KEYS`, `WANOTIFIER_BOOKING_DL_VAR_KEYS`, `WANOTIFIER_REMINDER_FINAL_DL_VAR_KEYS`.)*
 
 ---
 
@@ -196,8 +201,8 @@ After populating `.env` locally or verifying Render environment variables, run t
 npm run config:validate:wanotifier
 ```
 
-It checks that:
-1. All 11 required Phase 1 `WANOTIFIER_*_WEBHOOK_URL` variables are valid `https://` URLs and distinct across workflows (plus validates any configured optional legacy URLs).
+It checks *(current `1cc823a` code checks 11 workflows; after Phase 5 DL scope reduction it will check only the **8 Lead/inbound Phase 1 workflows** plus optional legacy Lead fallbacks)*:
+1. All required Phase 1 `WANOTIFIER_*_WEBHOOK_URL` variables are valid `https://` URLs and distinct across workflows (plus validates any configured optional legacy URLs).
 2. `WANOTIFIER_WEBHOOK_SECRET` is configured (with strong length check for HMAC-SHA256 verification).
 3. If `WANOTIFIER_PAYLOAD_MODE="default"`, every `WANOTIFIER_*_VAR_KEYS` matches the expected variable count.
 4. No secret URLs or tokens are printed to stdout/logs.

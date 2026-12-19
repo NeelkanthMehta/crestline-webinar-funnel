@@ -4,7 +4,11 @@
 **Branch:** `feature/wanotifier-migration`  
 **Target Plan:** WANotifier Advanced (₹4,999/month)  
 **Production Provider Status:** Still **`WHATSAPP_PROVIDER="aisensy"`** (NOT switched to WANotifier)  
-**Reference Contract:** [`docs/wanotifier-api-contract.md`](./wanotifier-api-contract.md)
+**Revision Date:** 2026-12-19 — **WANotifier Lead-Only + Telegram for DLs**  
+**Reference Spec & Contract:** [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md), [`docs/wanotifier-api-contract.md`](./wanotifier-api-contract.md)
+
+> [!IMPORTANT]
+> **Architecture Revision (2026-12-19):** All Downline Leader (DL) communications move exclusively to a dedicated **Crestline Telegram bot** (no WhatsApp fallback). Items below distinguish existing mocked WhatsApp scaffolding from **unimplemented** target work (consent isolation, channel-independent router, Telegram bot, WANotifier DL scope reduction).
 
 ---
 
@@ -34,14 +38,28 @@
 
 ## 2. Still Awaiting Account-Side Evidence & Owner Setup
 
-- [ ] **WABA & WhatsApp Number Retention Check:** Confirm whether existing AiSensy WABA & number migrate to WANotifier or use a new number; update `FUNNEL_WHATSAPP_NUMBER` if changed.
-- [ ] **Resolve `video_dropoff_nudge` Template Parameter Count:** Confirm whether the Meta-approved template in WANotifier uses 1 variable (`{{1}}`) or 2 variables (`{{1}}`, `{{2}}`), align code/template if 2, and set `WANOTIFIER_NUDGE_PARAM_COUNT` in Render.
-- [ ] **Create & Save All 5 Transactional Notifications in WANotifier:**
+- [ ] **Phase 1 — Consent Isolation & Security Hardening (Not Yet Implemented):**
+  - Remove cross-role cascades in `recordWhatsAppOptOut()`, `clearWhatsAppOptOut()`, `recordDownlineConsent()`, `checkWhatsAppConsentAndSuppression()`, and `suppressPendingJobsForPhone()`.
+  - Fix `checkOptOut` fail-closed behavior (`server/whatsapp.ts`), pass `downlineId: matchedSponsor.id` in `server/leadCapture.ts`, enforce `https://` in `server/wanotifier.ts` production runtime, and review non-prod webhook secret enforcement.
+- [ ] **Phase 2 — Channel-Independent Notification Layer (Not Yet Implemented):**
+  - Introduce `server/notifications.ts` routing `'lead'`/`'inbound_contact'` -> WhatsApp and `'downline'` -> Telegram.
+  - Extend `whatsapp_outbound_jobs` & `whatsapp_message_logs` additively (`channel`, `recipient_role`, `destination_ref`).
+- [ ] **Phase 3 — DL Telegram Bot Integration (Not Yet Implemented):**
+  - Add `dl_telegram_accounts`, `dl_telegram_verification_tokens`, `dl_telegram_audit_events`, and verification rate-limit tables.
+  - Implement `server/telegram.ts`, `server/telegramVerification.ts`, `server/telegramWebhook.ts` (`POST /api/webhooks/telegram`), and Admin UI activation link/status/rebind controls.
+  - Create dedicated BotFather bot, set `TELEGRAM_BOT_TOKEN` & `TELEGRAM_WEBHOOK_SECRET` as Render `sync: false` secrets, register webhook with `secret_token`.
+- [ ] **WABA & WhatsApp Number Retention Check (Leads Only):** Confirm whether existing AiSensy WABA & number migrate to WANotifier or use a new number; update `FUNNEL_WHATSAPP_NUMBER` if changed.
+- [ ] **Resolve `video_dropoff_nudge` Template Parameter Count:** Confirm whether the legacy Meta template uses 2 variables (`leadName`, `resumeUrl`) if retained for rollback.
+- [ ] **Create & Save Target 8 Lead/Inbound Transactional Notifications in WANotifier (DO NOT create the 3 DL templates in WANotifier):**
   - `funnel_link_reply` -> `WANOTIFIER_FUNNEL_WEBHOOK_URL`
-  - `downline_lead_alert` -> `WANOTIFIER_ALERT_WEBHOOK_URL`
-  - `booking_confirmed` -> `WANOTIFIER_BOOKING_WEBHOOK_URL`
-  - `video_dropoff_nudge` -> `WANOTIFIER_NUDGE_WEBHOOK_URL`
-  - `session_reminder` -> `WANOTIFIER_REMINDER_WEBHOOK_URL`
+  - `crestline_nudge_01_gentle` -> `WANOTIFIER_NUDGE_01_WEBHOOK_URL`
+  - `crestline_nudge_02_interest` -> `WANOTIFIER_NUDGE_02_WEBHOOK_URL`
+  - `crestline_nudge_03_action` -> `WANOTIFIER_NUDGE_03_WEBHOOK_URL`
+  - `crestline_booking_confirmation_lead` -> `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL`
+  - `crestline_reminder_booking` -> `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL`
+  - `crestline_reminder_event_day` -> `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL`
+  - `crestline_reminder_final_lead` -> `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL`
+  - *(Superseded — migrating to Telegram, remove from WANotifier in Phase 5: `downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`.)*
 - [ ] **Capture Account-Side Payload & Response Evidence:**
   - Screenshot/export `Default` JSON formats or `Custom` ("Listen to incoming request") field mappings for all 5 notifications.
   - Record real `200`/`201` and `4xx` response bodies from one saved notification webhook URL.
@@ -55,14 +73,17 @@
 
 ## 3. Live Staging Verification & Cutover (Not Yet Executed)
 
-- [ ] **Live WANotifier Account Smoke Test (Controlled Test Phones):**
+- [ ] **Live WANotifier Account Smoke Test — Leads Only (Controlled Test Phones):**
   - Inbound `[Ref:910000847301]` -> `whatsapp_referrals` row -> `funnel_link_reply` received on WhatsApp.
-  - Step 1 lead submission -> `downline_lead_alert` received by test downline.
-  - Cal ID & Webinar.gg booking -> `booking_confirmed` received.
-  - `/api/cron/run` -> `video_dropoff_nudge` + `session_reminder` received and flags flipped only on `accepted`.
-  - Inbound `STOP` -> opt-out persisted and subsequent cron/outbound send suppressed.
+  - Cal ID & Webinar.gg booking -> `crestline_booking_confirmation_lead` received.
+  - `/api/cron/run` -> `crestline_nudge_01..03` + `crestline_reminder_booking` / `event_day` / `final_lead` received and flags flipped only on `accepted`.
+  - Inbound `STOP` -> Lead opt-out persisted and subsequent Lead WA sends suppressed (without affecting any DL Telegram binding).
   - Check **WANotifier Dashboard -> Analytics & Reports -> Notifications** to reconcile Sent / Delivered / Read outcomes.
-- [ ] **Cutover & 48-Hour Monitoring:** Switch `WHATSAPP_PROVIDER="wanotifier"` in Render only after all Section 2 & live smoke checks pass; disable conflicting WANotifier auto-replies and AiSensy inbound webhook.
+- [ ] **Live Telegram Bot Smoke Test — DLs Only (Controlled Test DLs, After Phase 3):**
+  - Activation via one-time link (`/start <token>`), duplicate/expired/reused token rejection, `/status`, `/stop`, `/start` non-override, `/reactivate`, unsupported message response.
+  - Step 1 sponsor-locked lead -> `downline_lead_alert` received on Telegram; booking -> `crestline_booking_confirmation_dl`; T-60m -> `crestline_reminder_final_dl` (zero PII, token stripped).
+  - Confirm **no WhatsApp fallback** fires if DL Telegram is unverified or blocked.
+- [ ] **Cutover & 48-Hour Monitoring:** Cut over DL Telegram independently (Phase 4) and Lead `WHATSAPP_PROVIDER="wanotifier"` (Phase 5) only after owner sign-off; disable conflicting WANotifier auto-replies and secure/decommission legacy unauthenticated `/api/webhooks/aisensy`.
 
 ---
 

@@ -6,6 +6,12 @@ Execute rollback immediately if any of the following occur after cutover and can
 - Inbound webhook (`POST /api/webhooks/wanotifier`) fails delivery or drops attribution.
 - Scheduled `/api/cron/run` produces rising `dead_letter` or `uncertain_timeout` jobs.
 
+> [!NOTE]
+> **2026-12-19 Dual-Channel Rollback Scope (Target Architecture):**
+> - **Leads (WhatsApp):** Roll back between `WHATSAPP_PROVIDER="wanotifier"` and `WHATSAPP_PROVIDER="aisensy"` cleanly as documented below.
+> - **Downline Leaders (Telegram):** There is **NO WhatsApp fallback** for DLs after Telegram cutover. To halt faulty outbound DL Telegram notifications safely without affecting Leads, set `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"` (planned Phase 3 kill switch) while investigating — pending jobs remain preserved in the outbox and `dl_telegram_accounts` / `dl_telegram_audit_events` tables are **never** dropped.
+> - Note: Legacy `POST /api/webhooks/aisensy` is currently **unauthenticated** — secure or disable it once Lead WANotifier cutover stabilizes.
+
 ---
 
 ## Rollback Guarantees Verified in Automated Tests

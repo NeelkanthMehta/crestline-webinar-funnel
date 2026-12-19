@@ -83,3 +83,15 @@ This report strictly separates test and verification results into four distinct 
 
 **Recommendation: HOLD PRODUCTION CUTOVER (Code & Mocked Tests Verified; Live Account & DB Verification Required).**  
 Keep `WHATSAPP_PROVIDER="aisensy"` until real NeonDB migrations, DL consent capture, WANotifier environment variables (`npm run config:validate:wanotifier`), and controlled live delivery verification complete in staging ([`docs/wanotifier-production-checklist.md`](./wanotifier-production-checklist.md)).
+
+---
+
+## 4. Architecture Revision Addendum (2026-12-19 — WANotifier Lead-Only + Telegram for DLs)
+
+- **Fresh mocked test run executed on unmodified `feature/wanotifier-migration` (`1cc823a`):** `npm test` (`node --test server/__tests__/*.test.ts`) -> **79 passed, 0 failed, 0 skipped** across **24 suites** (`17921.5883ms`).
+- **Why passing tests do NOT imply readiness for the revised architecture:**
+  1. All 11 test files still verify the **superseded** DL-on-WhatsApp design (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`, `checkedWorkflows === 11`, `recordDownlineConsent()`).
+  2. **0** Telegram tests exist because Telegram bot integration is **not implemented yet**.
+  3. **0** live PostgreSQL, WANotifier account, or Telegram Bot API tests have been executed.
+  4. Code review on 2026-12-19 identified concrete gaps requiring fixes in Phase 1 implementation: shared `phone_key` cross-role consent/opt-out cascades (`server/db.ts`), cross-role `suppressPendingJobsForPhone()` (`server/whatsappScheduler.ts`), `checkOptOut` fail-open on DB errors (`server/whatsapp.ts`), missing `downlineId` on `downline_lead_alert` (`server/leadCapture.ts`), non-prod webhook signature skip (`server/wanotifierWebhook.ts`), runtime `http://` allowance (`server/wanotifier.ts`), and unauthenticated legacy `POST /api/webhooks/aisensy`.
+- See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md#10-testing-requirements) for the full list of existing test files to update and new test suites required.
