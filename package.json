@@ -25,7 +25,11 @@
     "db:telegram:staging:migrate": "tsx scripts/validate-telegram-staging.ts --mode=migrate",
     "db:telegram:staging:integrity": "tsx scripts/test-telegram-staging-integrity.ts",
     "db:reconcile:consent": "tsx scripts/reconcile-aisensy-consents.ts",
-    "config:validate:wanotifier": "tsx scripts/validate-wanotifier-config.ts"
+    "config:validate:wanotifier": "tsx scripts/validate-wanotifier-config.ts",
+    "telegram:bot:me": "tsx scripts/telegram-bot-ops.ts --action=me",
+    "telegram:webhook:info": "tsx scripts/telegram-bot-ops.ts --action=webhook-info",
+    "telegram:webhook:set": "tsx scripts/telegram-bot-ops.ts --action=set-webhook",
+    "telegram:webhook:delete": "tsx scripts/telegram-bot-ops.ts --action=delete-webhook"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

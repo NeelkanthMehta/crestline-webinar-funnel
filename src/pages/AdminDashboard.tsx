@@ -38,6 +38,10 @@ import {
   sanitizeDigitsOnly,
 } from '../lib/funnel';
 import PartnerGenerator from './PartnerGenerator';
+import DownlineTelegramDialog, {
+  type DerivedTelegramAccountState,
+  getTelegramStateMeta,
+} from '../components/DownlineTelegramDialog';
 
 interface AdminDashboardProps {
   token: string | null;
@@ -111,8 +115,10 @@ interface SlotEditRow {
   whatsapp_phone: string;
   city: string;
   is_active: boolean;
-  whatsapp_opt_in?: boolean | null;
-  whatsapp_opt_out?: boolean;
+  telegram_status?: DerivedTelegramAccountState;
+  telegram_username?: string | null;
+  telegram_notifications_enabled?: boolean;
+  telegram_opted_out?: boolean;
 }
 
 interface WhatsAppDeliveryStages {
@@ -276,9 +282,14 @@ export default function AdminDashboard({
     message: string;
   } | null>(null);
   const [whatsappJobs, setWhatsappJobs] = useState<WhatsAppJobRow[]>([]);
-  const [telegramIntegrationStatus, setTelegramIntegrationStatus] = useState<string>('pending_phase_3');
+  const [telegramIntegrationStatus, setTelegramIntegrationStatus] = useState<string>('unconfigured');
   const [whatsappReconcileFeedback, setWhatsappReconcileFeedback] = useState<string>('');
   const [reconcilingJobId, setReconcilingJobId] = useState<number | null>(null);
+  const [activeTelegramDownline, setActiveTelegramDownline] = useState<{
+    id: number;
+    sponsorCode: string;
+    memberName: string;
+  } | null>(null);
 
   const authHeaders = useCallback((): HeadersInit => {
     return token
@@ -358,8 +369,10 @@ export default function AdminDashboard({
             whatsapp_phone: string;
             city: string;
             is_active: boolean;
-            whatsapp_opt_in?: boolean | null;
-            whatsapp_opt_out?: boolean;
+            telegram_status?: DerivedTelegramAccountState;
+            telegram_username?: string | null;
+            telegram_notifications_enabled?: boolean;
+            telegram_opted_out?: boolean;
           }>;
           slots?: Array<{
             id: number;
@@ -370,8 +383,10 @@ export default function AdminDashboard({
             whatsapp_phone: string;
             city: string;
             is_active: boolean;
-            whatsapp_opt_in?: boolean | null;
-            whatsapp_opt_out?: boolean;
+            telegram_status?: DerivedTelegramAccountState;
+            telegram_username?: string | null;
+            telegram_notifications_enabled?: boolean;
+            telegram_opted_out?: boolean;
           }>;
         };
         if (slJson.assignment_mode) {
@@ -387,8 +402,10 @@ export default function AdminDashboard({
             whatsapp_phone: s.whatsapp_phone || '',
             city: s.city || '',
             is_active: s.is_active,
-            whatsapp_opt_in: s.whatsapp_opt_in ?? null,
-            whatsapp_opt_out: Boolean(s.whatsapp_opt_out),
+            telegram_status: s.telegram_status,
+            telegram_username: s.telegram_username ?? null,
+            telegram_notifications_enabled: Boolean(s.telegram_notifications_enabled),
+            telegram_opted_out: Boolean(s.telegram_opted_out),
           }))
         );
       }
@@ -2211,7 +2228,7 @@ export default function AdminDashboard({
                             );
                           }}
                           placeholder="12-digit ID (910000847301)"
-                          className="sm:col-span-3 min-h-[36px] px-2.5 py-1 rounded-none border border-[var(--color-border-input)] font-mono text-xs tabular-nums text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)]"
+                          className="sm:col-span-2 min-h-[36px] px-2.5 py-1 rounded-none border border-[var(--color-border-input)] font-mono text-xs tabular-nums text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)]"
                         />
 
                         <input
@@ -2253,7 +2270,7 @@ export default function AdminDashboard({
                           className="sm:col-span-2 min-h-[36px] px-2.5 py-1 rounded-none border border-[var(--color-border-input)] text-xs text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)]"
                         />
 
-                        <div className="sm:col-span-1 flex items-center justify-end gap-2">
+                        <div className="sm:col-span-2 flex items-center justify-end gap-1.5">
                           <label className="flex items-center gap-1 text-xs text-[var(--color-text-primary)] cursor-pointer select-none" title="Downline active in routing">
                             <input
                               type="checkbox"
@@ -2268,30 +2285,35 @@ export default function AdminDashboard({
                             />
                             <span>On</span>
                           </label>
-                          <label
-                            className="flex items-center gap-1 text-[11px] text-[var(--color-text-secondary)] cursor-pointer select-none"
-                            title={
-                              slot.whatsapp_opt_out
-                                ? 'DL opted out via WhatsApp STOP'
-                                : 'Explicit DL WhatsApp opt-in verified'
-                            }
-                          >
-                            <input
-                              type="checkbox"
-                              checked={slot.whatsapp_opt_in === true && !slot.whatsapp_opt_out}
-                              disabled={Boolean(slot.whatsapp_opt_out)}
-                              onChange={(e) => {
-                                const checked = e.target.checked;
-                                setSlotEdits((prev) =>
-                                  prev.map((row, i) =>
-                                    i === idx ? { ...row, whatsapp_opt_in: checked } : row
-                                  )
-                                );
-                              }}
-                              className="w-3.5 h-3.5 accent-[#111111]"
-                            />
-                            <span>{slot.whatsapp_opt_out ? 'STOP' : 'WA'}</span>
-                          </label>
+                          {slot.id !== undefined ? (
+                            (() => {
+                              const tgMeta = getTelegramStateMeta(slot.telegram_status);
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveTelegramDownline({
+                                      id: slot.id!,
+                                      sponsorCode: slot.sponsor_code,
+                                      memberName: slot.member_name,
+                                    })
+                                  }
+                                  title={`Manage Telegram account (${tgMeta.label})`}
+                                  aria-label={`Manage Telegram account for ${slot.sponsor_code}: ${tgMeta.label}`}
+                                  className={`min-h-[28px] px-1.5 py-0.5 rounded-none border text-[10px] font-bold uppercase tracking-[0.04em] whitespace-nowrap cursor-pointer transition-opacity hover:opacity-85 ${tgMeta.compactClass}`}
+                                >
+                                  {tgMeta.compactLabel}
+                                </button>
+                              );
+                            })()
+                          ) : (
+                            <span
+                              className="text-[10px] text-[var(--color-text-muted)] uppercase px-1"
+                              title="Save downline first to manage Telegram"
+                            >
+                              Save
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleDeleteDownlineRow(slot)}
@@ -2939,8 +2961,8 @@ export default function AdminDashboard({
                       <span className="font-mono">contact.created</span>,{' '}
                       <span className="font-mono">contact.updated</span> webhooks only; HTTP 2xx reflects
                       provider acceptance, never sent/delivered/read confirmation). Private DL Telegram
-                      notifications are blocked safely in <span className="font-mono">blocked_provider_unavailable</span>{' '}
-                      until Phase 3 Telegram integration ships (never sent via WhatsApp or marked delivered).
+                      notifications remain safely blocked in <span className="font-mono">blocked_provider_unavailable</span>{' '}
+                      whenever bot config or the global kill switch is disabled (never sent via WhatsApp or marked delivered).
                     </p>
                   </div>
                   <button
@@ -3079,15 +3101,15 @@ export default function AdminDashboard({
                                     type="button"
                                     disabled={
                                       reconcilingJobId === job.id ||
-                                      telegramIntegrationStatus === 'pending_phase_3'
+                                      telegramIntegrationStatus !== 'operational'
                                     }
                                     onClick={() =>
                                       void handleReconcileWhatsappJob(job.id, 'requeue_retry')
                                     }
                                     className="px-2 py-1 border border-[var(--color-border-hairline)] hover:border-[var(--color-brand-black)] disabled:opacity-50 disabled:cursor-not-allowed text-[11px] font-semibold cursor-pointer"
                                     title={
-                                      telegramIntegrationStatus === 'pending_phase_3'
-                                        ? 'Requeue unlocks once Phase 3 Telegram Bot API is operational'
+                                      telegramIntegrationStatus !== 'operational'
+                                        ? 'Requeue unlocks only when Telegram config is valid and TELEGRAM_DL_NOTIFICATIONS_ENABLED=true'
                                         : 'Requeue for Telegram delivery'
                                     }
                                   >
@@ -3120,6 +3142,19 @@ export default function AdminDashboard({
           )}
         </div>
       </div>
+
+      {activeTelegramDownline && token && (
+        <DownlineTelegramDialog
+          downlineId={activeTelegramDownline.id}
+          sponsorCode={activeTelegramDownline.sponsorCode}
+          memberName={activeTelegramDownline.memberName}
+          token={token}
+          onClose={() => setActiveTelegramDownline(null)}
+          onChanged={() => {
+            void loadAllData();
+          }}
+        />
+      )}
     </div>
   );
 }

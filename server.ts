@@ -16,7 +16,6 @@ import {
   normalizeRefId,
   parseBrowserEnv,
   query,
-  recordDownlineConsent,
   resolveLeadBookingRouting,
   sanitizeUtm,
   saveFunnelSettings,
@@ -26,6 +25,7 @@ import {
 import { runWhatsAppCronCycle } from './server/cronJobs.ts';
 import {
   deriveWhatsAppDeliveryStages,
+  inspectBlockedTelegramJobs,
   reconcileOutboundWhatsAppJob,
 } from './server/notificationJobs.ts';
 import {
@@ -51,7 +51,11 @@ import {
   getTelegramConfigSummary,
   logTelegramConfigStatus,
 } from './server/telegramConfig.ts';
+import { getTelegramProviderAvailability } from './server/telegram.ts';
+import { createTelegramWebhookHandler } from './server/telegramWebhook.ts';
 import {
+  deriveTelegramAccountState,
+  isTelegramAccountEligibleForReactivation,
   issueVerificationToken,
   reactivateTelegramAccount,
   unlinkTelegramAccount,
@@ -265,7 +269,7 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
-  // Mount Webinar.gg & WANotifier webhooks BEFORE global express.json() so raw body HMAC-SHA256 verification works
+  // Mount Webinar.gg, WANotifier, and Telegram webhooks BEFORE global express.json()
   app.post(
     '/api/webinar-webhook',
     express.raw({ type: 'application/json', limit: '1mb' }),
@@ -275,6 +279,11 @@ async function startServer() {
     '/api/webhooks/wanotifier',
     express.raw({ type: '*/*', limit: '1mb' }),
     asyncHandler(createWaNotifierWebhookHandler())
+  );
+  app.post(
+    '/api/webhooks/telegram',
+    express.raw({ type: '*/*', limit: '1mb' }),
+    asyncHandler(createTelegramWebhookHandler())
   );
 
   app.use(
@@ -1738,6 +1747,13 @@ async function startServer() {
         }),
       }));
 
+      const tgAvailability = getTelegramProviderAvailability();
+      const telegramIntegrationStatus = tgAvailability.deliveryAvailable
+        ? 'operational'
+        : tgAvailability.valid
+          ? 'configured_disabled'
+          : 'unconfigured';
+
       res.json({
         jobs,
         logs,
@@ -1746,7 +1762,11 @@ async function startServer() {
         reconciliationPolicy: {
           wanotifierDeliveryWebhooksSupported: false,
           reconciliationSource: 'WANotifier Dashboard -> Analytics & Reports -> Notifications',
-          telegramIntegrationStatus: 'pending_phase_3',
+          telegramIntegrationStatus,
+          telegramWebhookRouteImplemented: tgAvailability.webhookRouteImplemented,
+          telegramWebhookRegistered: tgAvailability.webhookRegistered,
+          telegramGlobalNotificationsEnabled: tgAvailability.globalNotificationsEnabled,
+          telegramLiveVerified: tgAvailability.liveVerified,
         },
       });
     })
@@ -1769,6 +1789,7 @@ async function startServer() {
 
       const result = await reconcileOutboundWhatsAppJob(jobId, body.action, {
         providerMessageId: body.providerMessageId,
+        telegramOperational: getTelegramProviderAvailability().deliveryAvailable,
       });
       if (!result.found) {
         res.status(404).json({ error: 'WhatsApp outbox job not found.' });
@@ -1908,16 +1929,83 @@ async function startServer() {
     asyncHandler(async (_req, res) => {
       const [slotsRes, assignmentMode] = await Promise.all([
         query(
-          `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count,
-                  whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
-                  COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out, whatsapp_opt_out_at,
-                  updated_at
-           FROM downlines
-           ORDER BY slot_number ASC`
+          `SELECT d.id, d.slot_number, d.sponsor_code, d.member_id, d.member_name, d.whatsapp_phone, d.city, d.is_active, d.leads_assigned_count,
+                  d.whatsapp_opt_in, d.whatsapp_opt_in_at, d.whatsapp_consent_source, d.whatsapp_consent_version,
+                  COALESCE(d.whatsapp_opt_out, FALSE) AS whatsapp_opt_out, d.whatsapp_opt_out_at,
+                  d.updated_at,
+                  ta.status AS tg_account_status,
+                  ta.telegram_username AS tg_username,
+                  COALESCE(ta.notifications_enabled, FALSE) AS tg_notifications_enabled,
+                  COALESCE(ta.opted_out, FALSE) AS tg_opted_out,
+                  ta.verified_at AS tg_verified_at,
+                  pt.expires_at AS tg_pending_expires_at,
+                  pt.code_hint AS tg_pending_code_hint,
+                  EXISTS (
+                    SELECT 1 FROM dl_telegram_accounts old_ta
+                    WHERE old_ta.downline_id = d.id AND old_ta.status = 'unbound'
+                  ) AS tg_has_historical_unbound
+           FROM downlines d
+           LEFT JOIN LATERAL (
+             SELECT status, telegram_username, notifications_enabled, opted_out, verified_at
+             FROM dl_telegram_accounts
+             WHERE downline_id = d.id AND status <> 'unbound'
+             ORDER BY id DESC
+             LIMIT 1
+           ) ta ON TRUE
+           LEFT JOIN LATERAL (
+             SELECT expires_at, code_hint
+             FROM dl_telegram_verification_tokens
+             WHERE downline_id = d.id
+               AND used_at IS NULL
+               AND revoked_at IS NULL
+               AND expires_at > NOW()
+             ORDER BY id DESC
+             LIMIT 1
+           ) pt ON TRUE
+           ORDER BY d.slot_number ASC`
         ),
         getAssignmentMode(),
       ]);
-      res.json({ downlines: slotsRes.rows, slots: slotsRes.rows, assignment_mode: assignmentMode });
+      const now = new Date();
+      const rows = slotsRes.rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        const acctStatus =
+          r.tg_account_status === 'active' || r.tg_account_status === 'blocked'
+            ? (r.tg_account_status as 'active' | 'blocked')
+            : null;
+        const derivedState = deriveTelegramAccountState({
+          downlineIsActive: Boolean(r.is_active),
+          account: acctStatus
+            ? {
+                status: acctStatus,
+                notifications_enabled: Boolean(r.tg_notifications_enabled),
+                opted_out: Boolean(r.tg_opted_out),
+              }
+            : null,
+          hasHistoricalUnbound: Boolean(r.tg_has_historical_unbound),
+          pendingToken: r.tg_pending_expires_at
+            ? {
+                used_at: null,
+                revoked_at: null,
+                expires_at: r.tg_pending_expires_at as string | Date,
+              }
+            : null,
+          now,
+        });
+        return {
+          ...r,
+          telegram_status: derivedState,
+          telegram_account_status: acctStatus,
+          telegram_username: r.tg_username ?? null,
+          telegram_notifications_enabled: Boolean(r.tg_notifications_enabled),
+          telegram_opted_out: Boolean(r.tg_opted_out),
+          telegram_verified_at: r.tg_verified_at ?? null,
+          telegram_pending_expires_at: r.tg_pending_expires_at ?? null,
+          telegram_pending_code_hint: r.tg_pending_code_hint ?? null,
+        };
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ downlines: rows, slots: rows, assignment_mode: assignmentMode });
     })
   );
 
@@ -1987,25 +2075,6 @@ async function startServer() {
           ]
         );
         const insertedRow = insertRes.rows[0];
-        if (typeof body.whatsapp_opt_in === 'boolean' && insertedRow) {
-          await recordDownlineConsent({
-            downlineId: insertedRow.id,
-            rawPhone: String(body.whatsapp_phone || ''),
-            optInRequested: body.whatsapp_opt_in,
-            consentSource: body.whatsapp_consent_source,
-            now,
-          });
-          const refreshed = await query(
-            `SELECT id, slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count,
-                    whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
-                    COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out, whatsapp_opt_out_at, updated_at
-             FROM downlines WHERE id = $1 LIMIT 1`,
-            [insertedRow.id]
-          );
-          const finalRow = refreshed.rows[0] ?? insertedRow;
-          res.status(201).json({ ok: true, downline: finalRow, slot: finalRow });
-          return;
-        }
         res.status(201).json({ ok: true, downline: insertedRow, slot: insertedRow });
       } catch (err) {
         const pgErr = err as { code?: string };
@@ -2105,7 +2174,7 @@ async function startServer() {
             const code = String(s.sponsor_code || `DL${String(s.slot_number).padStart(2, '0')}`)
               .trim()
               .toUpperCase();
-            const upserted = await client.query<{ id: number }>(
+            await client.query(
               `INSERT INTO downlines (
                 slot_number, sponsor_code, member_id, member_name, whatsapp_phone, city, is_active, leads_assigned_count, updated_at
               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
@@ -2116,8 +2185,7 @@ async function startServer() {
                 whatsapp_phone = EXCLUDED.whatsapp_phone,
                 city = EXCLUDED.city,
                 is_active = EXCLUDED.is_active,
-                updated_at = EXCLUDED.updated_at
-              RETURNING id`,
+                updated_at = EXCLUDED.updated_at`,
               [
                 s.slot_number,
                 code,
@@ -2129,17 +2197,6 @@ async function startServer() {
                 now,
               ]
             );
-            if (typeof s.whatsapp_opt_in === 'boolean' && upserted.rows[0]?.id) {
-              await recordDownlineConsent(
-                {
-                  downlineId: upserted.rows[0].id,
-                  rawPhone: String(s.whatsapp_phone || ''),
-                  optInRequested: s.whatsapp_opt_in,
-                  now,
-                },
-                client
-              );
-            }
           }
         });
       } catch (err) {
@@ -2219,24 +2276,6 @@ async function startServer() {
         res.status(404).json({ error: 'Downline not found.' });
         return;
       }
-      if (typeof body.whatsapp_opt_in === 'boolean') {
-        await recordDownlineConsent({
-          downlineId: id,
-          rawPhone: updated.rows[0].whatsapp_phone,
-          optInRequested: body.whatsapp_opt_in,
-          consentSource: body.whatsapp_consent_source,
-        });
-        const refreshed = await query(
-          `SELECT id, slot_number, sponsor_code, member_id, member_name,
-                  whatsapp_phone, city, is_active, leads_assigned_count,
-                  whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
-                  COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out, whatsapp_opt_out_at, updated_at
-           FROM downlines WHERE id = $1 LIMIT 1`,
-          [id]
-        );
-        res.json({ ok: true, downline: refreshed.rows[0] ?? updated.rows[0] });
-        return;
-      }
       res.json({ ok: true, downline: updated.rows[0] });
     } catch (err) {
       const pgErr = err as { code?: string };
@@ -2314,16 +2353,46 @@ async function startServer() {
     return cleaned.length >= 2 ? cleaned : fallback;
   };
 
+  const setSensitiveTelegramHeaders = (res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+  };
+
   app.get(
     '/api/admin/telegram/status',
     requireAdminAuth,
     asyncHandler(async (_req, res) => {
-      res.setHeader('Cache-Control', 'no-store');
+      setSensitiveTelegramHeaders(res);
+      const availability = getTelegramProviderAvailability();
       res.json({
-        stage: 'phase_3_stage_1',
-        webhookRegistered: false,
-        outboundDeliveryActivated: false,
+        stage: 'phase_3_stage_3',
+        configValid: availability.valid,
+        webhookRouteImplemented: availability.webhookRouteImplemented,
+        webhookRegistered: availability.webhookRegistered,
+        webhookVerificationStatus: availability.webhookVerificationStatus,
+        outboundSenderImplemented: availability.outboundSenderImplemented,
+        globalNotificationsEnabled: availability.globalNotificationsEnabled,
+        outboundDeliveryActivated: availability.deliveryAvailable,
+        deliveryAvailable: availability.deliveryAvailable,
+        liveVerified: availability.liveVerified,
         ...getTelegramConfigSummary(),
+      });
+    })
+  );
+
+  // Read-only classification of blocked Telegram outbox jobs (never auto-requeues).
+  app.get(
+    '/api/admin/telegram/blocked-jobs',
+    requireAdminAuth,
+    asyncHandler(async (_req, res) => {
+      setSensitiveTelegramHeaders(res);
+      const report = await inspectBlockedTelegramJobs();
+      const availability = getTelegramProviderAvailability();
+      res.json({
+        ...report,
+        telegramDeliveryAvailable: availability.deliveryAvailable,
+        autoRequeueEnabled: false,
       });
     })
   );
@@ -2332,20 +2401,65 @@ async function startServer() {
     '/api/admin/downlines/:id/telegram',
     requireAdminAuth,
     asyncHandler(async (req, res) => {
+      setSensitiveTelegramHeaders(res);
       const id = parseStrictPositiveId(req.params.id);
       if (id === null) {
         res.status(400).json({ error: 'Invalid downline ID.' });
         return;
       }
 
-      const [accountRes, auditRes] = await Promise.all([
-        query(
+      const [dlRes, accountRes, pendingTokenRes, unboundRes, auditRes] = await Promise.all([
+        query<{ id: number; sponsor_code: string | null; member_name: string; is_active: boolean }>(
+          'SELECT id, sponsor_code, member_name, is_active FROM downlines WHERE id = $1 LIMIT 1',
+          [id]
+        ),
+        query<{
+          id: number;
+          downline_id: number;
+          telegram_user_id: string | number;
+          telegram_chat_id: string | number;
+          telegram_username: string | null;
+          status: 'active' | 'blocked' | 'unbound';
+          notifications_enabled: boolean;
+          opted_out: boolean;
+          opted_out_at: string | Date | null;
+          opt_out_reason: string | null;
+          verified_at: string | Date;
+          reactivated_at: string | Date | null;
+          unbound_at: string | Date | null;
+          created_at: string | Date;
+          updated_at: string | Date;
+        }>(
           `SELECT id, downline_id, telegram_user_id, telegram_chat_id, telegram_username,
                   status, notifications_enabled, opted_out, opted_out_at, opt_out_reason,
                   verified_at, reactivated_at, unbound_at, created_at, updated_at
            FROM dl_telegram_accounts
            WHERE downline_id = $1 AND status <> 'unbound'
            LIMIT 1`,
+          [id]
+        ),
+        query<{
+          id: number;
+          code_hint: string | null;
+          delivery_channel: string | null;
+          expires_at: string | Date;
+          created_at: string | Date;
+          created_by: string;
+        }>(
+          `SELECT id, code_hint, delivery_channel, expires_at, created_at, created_by
+           FROM dl_telegram_verification_tokens
+           WHERE downline_id = $1
+             AND used_at IS NULL
+             AND revoked_at IS NULL
+             AND expires_at > NOW()
+           ORDER BY id DESC
+           LIMIT 1`,
+          [id]
+        ),
+        query<{ last_unbound_at: string | Date | null; cnt: string }>(
+          `SELECT MAX(unbound_at) AS last_unbound_at, COUNT(*)::text AS cnt
+           FROM dl_telegram_accounts
+           WHERE downline_id = $1 AND status = 'unbound'`,
           [id]
         ),
         query(
@@ -2360,10 +2474,65 @@ async function startServer() {
         ),
       ]);
 
-      res.setHeader('Cache-Control', 'no-store');
+      const dl = dlRes.rows[0];
+      if (!dl) {
+        res.status(404).json({ error: 'Downline not found.' });
+        return;
+      }
+
+      const account = accountRes.rows[0] ?? null;
+      const pendingToken = pendingTokenRes.rows[0] ?? null;
+      const hasHistoricalUnbound = Number.parseInt(unboundRes.rows[0]?.cnt || '0', 10) > 0;
+      const lastUnboundAt = unboundRes.rows[0]?.last_unbound_at ?? null;
+      const derivedState = deriveTelegramAccountState({
+        downlineIsActive: Boolean(dl.is_active),
+        account,
+        hasHistoricalUnbound,
+        pendingToken: pendingToken
+          ? {
+              used_at: null,
+              revoked_at: null,
+              expires_at: pendingToken.expires_at,
+            }
+          : null,
+      });
+
+      const tgAvailability = getTelegramProviderAvailability();
       res.json({
         downlineId: id,
-        account: accountRes.rows[0] ?? null,
+        downline: {
+          id: dl.id,
+          sponsorCode: dl.sponsor_code,
+          memberName: dl.member_name,
+          isActive: Boolean(dl.is_active),
+        },
+        derivedState,
+        canGenerateLink: Boolean(dl.is_active && !account),
+        canUnlink: Boolean(account),
+        canReactivate: isTelegramAccountEligibleForReactivation({
+          downlineIsActive: Boolean(dl.is_active),
+          account,
+        }),
+        account,
+        pendingToken,
+        hasHistoricalUnbound,
+        lastUnboundAt,
+        telegramConfig: {
+          configured: tgAvailability.configured,
+          valid: tgAvailability.valid,
+          botUsername: tgAvailability.botUsername,
+          missingKeys: tgAvailability.missingKeys,
+          errors: tgAvailability.errors,
+          warnings: tgAvailability.warnings,
+          verificationTtlMinutes: tgAvailability.verificationTtlMinutes,
+          notificationsEnabled: tgAvailability.globalNotificationsEnabled,
+          globalNotificationsEnabled: tgAvailability.globalNotificationsEnabled,
+          webhookRouteImplemented: tgAvailability.webhookRouteImplemented,
+          webhookRegistered: tgAvailability.webhookRegistered,
+          outboundSenderImplemented: tgAvailability.outboundSenderImplemented,
+          outboundDeliveryActivated: tgAvailability.deliveryAvailable,
+          liveVerified: tgAvailability.liveVerified,
+        },
         auditEvents: auditRes.rows,
       });
     })
@@ -2373,9 +2542,21 @@ async function startServer() {
     '/api/admin/downlines/:id/telegram/verification-token',
     requireAdminAuth,
     asyncHandler(async (req, res) => {
+      setSensitiveTelegramHeaders(res);
       const id = parseStrictPositiveId(req.params.id);
       if (id === null) {
         res.status(400).json({ error: 'Invalid downline ID.' });
+        return;
+      }
+
+      const tgConfig = getTelegramConfigSummary();
+      if (!tgConfig.botUsername) {
+        res.status(503).json({
+          error:
+            'Telegram bot username is not configured on the server. Set a valid TELEGRAM_BOT_USERNAME before generating verification links.',
+          code: 'TELEGRAM_NOT_CONFIGURED',
+          missingKeys: tgConfig.missingKeys,
+        });
         return;
       }
 
@@ -2396,7 +2577,6 @@ async function startServer() {
         metadata: { adminSessionRef },
       });
 
-      res.setHeader('Cache-Control', 'no-store');
       if (!result.ok) {
         const status =
           result.code === 'DOWNLINE_NOT_FOUND'
@@ -2407,6 +2587,14 @@ async function startServer() {
                 ? 403
                 : 400;
         res.status(status).json({ error: result.error, code: result.code });
+        return;
+      }
+
+      if (!result.deepLink) {
+        res.status(503).json({
+          error: 'Could not construct Telegram verification deep link with the configured bot username.',
+          code: 'TELEGRAM_NOT_CONFIGURED',
+        });
         return;
       }
 
@@ -2427,6 +2615,7 @@ async function startServer() {
     '/api/admin/downlines/:id/telegram/unlink',
     requireAdminAuth,
     asyncHandler(async (req, res) => {
+      setSensitiveTelegramHeaders(res);
       const id = parseStrictPositiveId(req.params.id);
       if (id === null) {
         res.status(400).json({ error: 'Invalid downline ID.' });
@@ -2459,9 +2648,41 @@ async function startServer() {
     '/api/admin/downlines/:id/telegram/reactivate',
     requireAdminAuth,
     asyncHandler(async (req, res) => {
+      setSensitiveTelegramHeaders(res);
       const id = parseStrictPositiveId(req.params.id);
       if (id === null) {
         res.status(400).json({ error: 'Invalid downline ID.' });
+        return;
+      }
+
+      const [dlCheck, acctCheck] = await Promise.all([
+        query<{ is_active: boolean }>('SELECT is_active FROM downlines WHERE id = $1 LIMIT 1', [id]),
+        query<{ status: 'active' | 'blocked'; opted_out: boolean }>(
+          `SELECT status, opted_out FROM dl_telegram_accounts
+           WHERE downline_id = $1 AND status <> 'unbound'
+           LIMIT 1`,
+          [id]
+        ),
+      ]);
+      const dlRow = dlCheck.rows[0];
+      if (!dlRow) {
+        res.status(404).json({ error: 'Downline not found.', code: 'DOWNLINE_NOT_FOUND' });
+        return;
+      }
+      if (!dlRow.is_active) {
+        res.status(409).json({
+          error: 'Cannot reactivate Telegram for an inactive downline. Re-enable the downline first.',
+          code: 'DOWNLINE_INACTIVE',
+        });
+        return;
+      }
+      const currentAcct = acctCheck.rows[0];
+      if (currentAcct && currentAcct.status === 'active' && currentAcct.opted_out) {
+        res.status(409).json({
+          error:
+            'This Telegram account is already active and opted out by the leader. An administrator cannot override a leader opt-out.',
+          code: 'OPT_OUT_PROTECTED',
+        });
         return;
       }
 

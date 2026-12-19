@@ -82,6 +82,7 @@ export interface WhatsAppSendResult {
   errorCode: string | null;
   errorMessage: string | null;
   attempts: number;
+  retryAfterSeconds?: number | null;
 }
 
 export interface WhatsAppAdapterInput {

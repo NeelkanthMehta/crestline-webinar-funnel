@@ -10,6 +10,10 @@ import {
   type LeadWhatsAppWorkflowVariablesMap,
   REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
 } from './leadWhatsAppWorkflows.ts';
+import {
+  createTelegramNotificationService,
+  sendDownlineTelegramNotification,
+} from './telegram.ts';
 import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
 
 export type NotificationChannel = 'whatsapp' | 'telegram';
@@ -578,7 +582,14 @@ export async function finalizeOutboundJobFromResult(
     nextStatus = 'uncertain_timeout';
   } else if (result.retryable && job.attempts < job.max_attempts) {
     nextStatus = 'failed_retryable';
-    const backoffSec = computeRetryDelaySeconds(job.attempts);
+    const baseBackoffSec = computeRetryDelaySeconds(job.attempts);
+    const providerRetrySec =
+      typeof result.retryAfterSeconds === 'number' &&
+      Number.isFinite(result.retryAfterSeconds) &&
+      result.retryAfterSeconds > 0
+        ? Math.min(86_400, Math.ceil(result.retryAfterSeconds))
+        : 0;
+    const backoffSec = Math.max(baseBackoffSec, providerRetrySec);
     nextAttemptAtIso = new Date(nowMs + backoffSec * 1000).toISOString();
   } else {
     nextStatus = 'dead_letter';
@@ -627,42 +638,20 @@ export async function executeClaimedOutboundJob(
 
   let result: WhatsAppSendResult;
   if (channel === 'telegram' || isDownlineTelegramWorkflowId(job.workflow)) {
-    if (deps.sendTelegramNotification) {
-      result = await deps.sendTelegramNotification({
-        workflow: job.workflow,
-        downlineId: job.downline_id ?? null,
-        destinationRef: job.destination_ref ?? null,
-        recipientName: job.recipient_name,
-        variables: payload.variables,
-        leadId: job.lead_id,
-        webinarRegistrationId: job.webinar_registration_id,
-        jobId: job.id,
-        jobKey: job.job_key,
-      });
-    } else {
-      // Telegram is the exclusive DL channel; NEVER fall back to WhatsApp/WANotifier.
-      // Use 'provider_unavailable' so the job stays visible in blocked state instead of
-      // being falsely marked delivered, suppressed, or dead-lettered.
-      result = {
-        ok: false,
-        accepted: false,
-        deliveryConfirmed: false,
-        reconciliationRequired: false,
-        state: 'provider_unavailable',
-        retryable: false,
-        provider: 'telegram',
-        workflow: job.workflow,
-        recipientPhone: null,
-        httpStatus: null,
-        providerMessageId: null,
-        providerResponse: null,
-        errorCategory: 'configuration_error',
-        errorCode: 'TELEGRAM_NOT_IMPLEMENTED',
-        errorMessage:
-          'Telegram bot integration is pending Phase 3 implementation; DL notifications never fall back to WhatsApp.',
-        attempts: 0,
-      };
-    }
+    const dispatchTelegram =
+      deps.sendTelegramNotification ??
+      (deps.runner ? createTelegramNotificationService({ runner: deps.runner }) : sendDownlineTelegramNotification);
+    result = await dispatchTelegram({
+      workflow: job.workflow,
+      downlineId: job.downline_id ?? null,
+      destinationRef: job.destination_ref ?? null,
+      recipientName: job.recipient_name,
+      variables: payload.variables,
+      leadId: job.lead_id,
+      webinarRegistrationId: job.webinar_registration_id,
+      jobId: job.id,
+      jobKey: job.job_key,
+    });
   } else {
     const leadWorkflow = job.workflow as LeadWhatsAppWorkflowId;
     result = await notify({
@@ -871,7 +860,7 @@ export async function reconcileOutboundWhatsAppJob(
         blocked: true,
         status: job.status,
         error:
-          'Telegram Bot API integration is not yet operational (Phase 3 pending); blocked job cannot be requeued for delivery yet.',
+          'Telegram outbound delivery is not currently operational (check configuration and TELEGRAM_DL_NOTIFICATIONS_ENABLED); blocked job cannot be requeued yet.',
       };
     }
     await runner.query(
@@ -970,21 +959,26 @@ export function deriveWhatsAppDeliveryStages(input: {
   let honestSummary = 'Pending attempt';
   if (isBlockedUnavailable) {
     honestSummary =
-      'Blocked: Telegram bot is not yet implemented/configured — retained in outbox (no WhatsApp fallback, not delivered)';
+      'Blocked: Telegram delivery is unavailable (unconfigured or global kill switch disabled) — retained in outbox (no WhatsApp fallback, not delivered)';
   } else if (isCancelled) {
     honestSummary = 'Cancelled before send (booking confirmed, rescheduled, cancelled, or expired)';
   } else if (isSuppressed) {
-    honestSummary = 'Suppressed before provider request (PostgreSQL opt-out/consent guard)';
+    honestSummary =
+      provider === 'telegram'
+        ? 'Suppressed before send (DL Telegram unlinked, disabled, blocked, or opted out)'
+        : 'Suppressed before provider request (PostgreSQL opt-out/consent guard)';
   } else if (isUncertain) {
     honestSummary =
-      'Request attempted; outcome uncertain after timeout — verify in provider dashboard logs before retrying';
+      provider === 'telegram'
+        ? 'Request attempted; Telegram sendMessage timed out — outcome uncertain (no provider idempotency key; do not blind-retry)'
+        : 'Request attempted; outcome uncertain after timeout — verify in provider dashboard logs before retrying';
   } else if (messageSent === 'confirmed_manual') {
     honestSummary =
       'Provider accepted; operator confirmed sent via dashboard logs (delivered/read unverified)';
   } else if (isAccepted) {
     honestSummary =
       provider === 'telegram'
-        ? 'Telegram Bot API accepted request; read status unverified'
+        ? 'Telegram Bot API accepted request (message_id recorded); read status unverified'
         : 'Provider accepted HTTP request; WhatsApp sent/delivered/read status requires WANotifier dashboard check';
   } else if (isFailed) {
     honestSummary = 'Request failed at provider or validation';
@@ -1002,4 +996,169 @@ export function deriveWhatsAppDeliveryStages(input: {
     reconciliationSource,
     honestSummary,
   };
+}
+
+export type BlockedTelegramJobClassification =
+  | 'expired_or_stale'
+  | 'cancelled_or_superseded'
+  | 'inactive_downline'
+  | 'unlinked_account'
+  | 'account_blocked'
+  | 'opted_out'
+  | 'eligible_for_requeue';
+
+export interface ClassifiedBlockedTelegramJob {
+  id: number;
+  jobKey: string;
+  workflow: string;
+  downlineId: number | null;
+  leadId: number | null;
+  webinarRegistrationId: number | null;
+  createdAt: string | Date;
+  expiresAt: string | Date | null;
+  lastErrorCode: string | null;
+  classification: BlockedTelegramJobClassification;
+  reason: string;
+}
+
+/**
+ * Read-only classifier for `blocked_provider_unavailable` Telegram jobs.
+ * Never mutates or requeues jobs; prepares operators for controlled post-validation reconciliation.
+ */
+export async function inspectBlockedTelegramJobs(
+  options: { runner?: QueryRunner; limit?: number; nowMs?: number } = {}
+): Promise<{
+  total: number;
+  counts: Record<BlockedTelegramJobClassification, number>;
+  jobs: ClassifiedBlockedTelegramJob[];
+}> {
+  const runner = options.runner ?? getPool();
+  const limit = Math.max(1, Math.min(500, Math.trunc(options.limit ?? 200)));
+  const nowMs = options.nowMs ?? Date.now();
+
+  const counts: Record<BlockedTelegramJobClassification, number> = {
+    expired_or_stale: 0,
+    cancelled_or_superseded: 0,
+    inactive_downline: 0,
+    unlinked_account: 0,
+    account_blocked: 0,
+    opted_out: 0,
+    eligible_for_requeue: 0,
+  };
+
+  const res = await runner.query<
+    WhatsAppOutboundJobRow & {
+      dl_is_active: boolean | null;
+      tg_status: string | null;
+      tg_notifications_enabled: boolean | null;
+      tg_opted_out: boolean | null;
+      lead_booking_status: string | null;
+      lead_booking_cancelled_at: string | Date | null;
+      lead_appointment_start_at: string | Date | null;
+      wr_status: string | null;
+      wr_cancelled_at: string | Date | null;
+      wr_start_utc: string | Date | null;
+    }
+  >(
+    `SELECT j.*,
+            d.is_active AS dl_is_active,
+            ta.status AS tg_status,
+            ta.notifications_enabled AS tg_notifications_enabled,
+            ta.opted_out AS tg_opted_out,
+            l.booking_status AS lead_booking_status,
+            l.booking_cancelled_at AS lead_booking_cancelled_at,
+            l.appointment_start_at AS lead_appointment_start_at,
+            wr.status AS wr_status,
+            wr.cancelled_at AS wr_cancelled_at,
+            wr.webinar_start_utc AS wr_start_utc
+     FROM whatsapp_outbound_jobs j
+     LEFT JOIN downlines d ON d.id = j.downline_id
+     LEFT JOIN LATERAL (
+       SELECT status, notifications_enabled, opted_out
+       FROM dl_telegram_accounts
+       WHERE downline_id = j.downline_id AND status <> 'unbound'
+       ORDER BY id DESC
+       LIMIT 1
+     ) ta ON TRUE
+     LEFT JOIN leads l ON l.id = j.lead_id
+     LEFT JOIN webinar_registrations wr ON wr.id = j.webinar_registration_id
+     WHERE j.channel = 'telegram'
+       AND j.status = 'blocked_provider_unavailable'
+     ORDER BY j.id ASC
+     LIMIT $1`,
+    [limit]
+  );
+
+  const jobs: ClassifiedBlockedTelegramJob[] = res.rows.map((row) => {
+    const payload = parseJobPayload(row.payload);
+    const meta = payload.metadata || {};
+    let classification: BlockedTelegramJobClassification = 'eligible_for_requeue';
+    let reason = 'All booking, downline, and Telegram recipient checks pass for controlled requeue.';
+
+    const expiresMs = row.expires_at ? new Date(row.expires_at).getTime() : NaN;
+    const eventStartMetaMs =
+      typeof meta.eventStartUtc === 'string' ? Date.parse(meta.eventStartUtc) : NaN;
+    const wrStartMs = row.wr_start_utc ? new Date(row.wr_start_utc).getTime() : NaN;
+    const apptStartMs = row.lead_appointment_start_at
+      ? new Date(row.lead_appointment_start_at).getTime()
+      : NaN;
+
+    if (
+      (Number.isFinite(expiresMs) && expiresMs <= nowMs) ||
+      (Number.isFinite(eventStartMetaMs) && eventStartMetaMs <= nowMs) ||
+      (Number.isFinite(wrStartMs) && wrStartMs <= nowMs) ||
+      (row.workflow === 'crestline_reminder_final_dl' &&
+        Number.isFinite(apptStartMs) &&
+        apptStartMs <= nowMs)
+    ) {
+      classification = 'expired_or_stale';
+      reason = 'Job expiration or event start time has already passed.';
+    } else if (
+      row.webinar_registration_id &&
+      (!row.wr_status || row.wr_status === 'cancelled' || row.wr_cancelled_at)
+    ) {
+      classification = 'cancelled_or_superseded';
+      reason = 'Associated webinar registration is missing or cancelled.';
+    } else if (
+      row.workflow !== 'downline_lead_alert' &&
+      !row.webinar_registration_id &&
+      row.lead_id &&
+      (row.lead_booking_cancelled_at || row.lead_booking_status === 'lead')
+    ) {
+      classification = 'cancelled_or_superseded';
+      reason = 'Associated booking was cancelled or reverted to lead status.';
+    } else if (!row.downline_id || row.dl_is_active !== true) {
+      classification = 'inactive_downline';
+      reason = 'Downline leader is missing or inactive.';
+    } else if (!row.tg_status) {
+      classification = 'unlinked_account';
+      reason = 'Downline leader has not linked a verified private Telegram account.';
+    } else if (row.tg_status === 'blocked') {
+      classification = 'account_blocked';
+      reason = 'Downline leader Telegram account is blocked.';
+    } else if (row.tg_opted_out === true || row.tg_notifications_enabled !== true) {
+      classification = 'opted_out';
+      reason =
+        row.tg_opted_out === true
+          ? 'Downline leader has opted out of Telegram notifications.'
+          : 'Downline leader has not enabled Telegram notifications.';
+    }
+
+    counts[classification] += 1;
+    return {
+      id: row.id,
+      jobKey: row.job_key,
+      workflow: row.workflow,
+      downlineId: row.downline_id ?? null,
+      leadId: row.lead_id,
+      webinarRegistrationId: row.webinar_registration_id,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at ?? null,
+      lastErrorCode: row.last_error_code,
+      classification,
+      reason,
+    };
+  });
+
+  return { total: jobs.length, counts, jobs };
 }

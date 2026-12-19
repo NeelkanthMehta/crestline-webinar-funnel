@@ -176,10 +176,66 @@ export type ConsumeTokenResult =
     };
 
 export type AccountLifecycleResult =
-  | { ok: true; accountId: number; downlineId: number; status: TelegramAccountStatus }
+  | {
+      ok: true;
+      accountId: number;
+      downlineId: number;
+      status: TelegramAccountStatus;
+      notificationsEnabled?: boolean;
+      optedOut?: boolean;
+      preservedOptOut?: boolean;
+    }
   | {
       ok: false;
       code: 'UNAUTHORIZED' | 'INVALID_DOWNLINE_ID' | 'ACCOUNT_NOT_FOUND' | 'INVALID_STATE';
+      error: string;
+    };
+
+/**
+ * Authoritative UI/API account state derived purely from persisted rows
+ * (`downlines`, `dl_telegram_accounts`, `dl_telegram_verification_tokens`).
+ * Never stored as a redundant database column.
+ */
+export type DerivedTelegramAccountState =
+  | 'not_linked'
+  | 'verification_pending'
+  | 'linked_notifications_disabled'
+  | 'linked_notifications_enabled'
+  | 'unlinked_or_inactive';
+
+export type DlPreferenceFailureCode =
+  | 'UNTRUSTED_CONTEXT'
+  | 'NON_PRIVATE_CHAT'
+  | 'BOT_ACCOUNT_REJECTED'
+  | 'INVALID_IDENTITY'
+  | 'ACCOUNT_NOT_FOUND'
+  | 'ACCOUNT_MISMATCH'
+  | 'ACCOUNT_BLOCKED'
+  | 'INVALID_STATE';
+
+export type DlPreferenceResult =
+  | {
+      ok: true;
+      changed: boolean;
+      account: {
+        id: number;
+        downlineId: number;
+        telegramUserId: string;
+        telegramChatId: string;
+        telegramUsername: string | null;
+        status: TelegramAccountStatus;
+        notificationsEnabled: boolean;
+        optedOut: boolean;
+        optedOutAt: string | null;
+        optOutReason: string | null;
+        verifiedAt: string;
+        reactivatedAt: string | null;
+        unboundAt: string | null;
+      };
+    }
+  | {
+      ok: false;
+      code: DlPreferenceFailureCode;
       error: string;
     };
 
@@ -1105,9 +1161,15 @@ export async function unlinkTelegramAccount(
 }
 
 /**
- * Reactivates a previously blocked/opted-out linked Telegram account.
- * Unbound accounts cannot be reactivated — they require fresh one-time token verification.
- * Keeps `notifications_enabled = FALSE` during Stage 1.
+ * Reactivates a previously blocked linked Telegram account WITHOUT overriding the DL's
+ * notification opt-out or enabling notifications.
+ *
+ * Security invariants:
+ * - Unbound accounts cannot be reactivated — they require fresh one-time token verification.
+ * - `notifications_enabled` always remains `FALSE` until the DL explicitly activates notifications
+ *   through a verified private Telegram conversation.
+ * - Existing `opted_out`, `opted_out_at`, and `opt_out_reason` values are strictly preserved so
+ *   administrative reactivation can never silently override a DL opt-out.
  *
  * NOTE: `authorized: true` is an in-process caller-intent guard only, not authentication.
  */
@@ -1161,10 +1223,10 @@ export async function reactivateTelegramAccount(
       };
     }
 
+    const preservedOptOut = Boolean(existing.opted_out);
     const updRes = await client.query<DlTelegramAccountRecord>(
       `UPDATE dl_telegram_accounts
        SET status = 'active',
-           opted_out = FALSE,
            notifications_enabled = FALSE,
            reactivated_at = $2::timestamptz,
            updated_at = $2::timestamptz
@@ -1182,10 +1244,14 @@ export async function reactivateTelegramAccount(
         telegramChatId: updated.telegram_chat_id,
         eventType: 'account_reactivated',
         actor,
-        reasonCode: input.reasonCode || 'EXPLICIT_REACTIVATION',
+        reasonCode:
+          input.reasonCode ||
+          (preservedOptOut ? 'ADMIN_REACTIVATED_OPT_OUT_PRESERVED' : 'EXPLICIT_REACTIVATION'),
         details: {
           ...sanitizeAuditDetails(input.details, env),
           notificationsEnabled: false,
+          preservedOptOut,
+          previousStatus: existing.status,
         },
       },
       client,
@@ -1197,8 +1263,554 @@ export async function reactivateTelegramAccount(
       accountId: updated.id,
       downlineId: updated.downline_id,
       status: updated.status,
+      notificationsEnabled: updated.notifications_enabled,
+      optedOut: updated.opted_out,
+      preservedOptOut,
     };
   });
+}
+
+/**
+ * Derives the authoritative DL Telegram onboarding/notification state from persisted rows
+ * without introducing redundant database status columns.
+ */
+export function deriveTelegramAccountState(input: {
+  downlineIsActive: boolean;
+  account?: Pick<DlTelegramAccountRecord, 'status' | 'notifications_enabled' | 'opted_out'> | null;
+  hasHistoricalUnbound?: boolean;
+  pendingToken?: Pick<DlTelegramTokenRecord, 'used_at' | 'revoked_at' | 'expires_at'> | null;
+  now?: Date;
+}): DerivedTelegramAccountState {
+  const now = input.now ?? new Date();
+  const account = input.account ?? null;
+
+  if (account && account.status !== 'unbound') {
+    if (!input.downlineIsActive || account.status === 'blocked') {
+      return 'unlinked_or_inactive';
+    }
+    if (account.notifications_enabled && !account.opted_out) {
+      return 'linked_notifications_enabled';
+    }
+    return 'linked_notifications_disabled';
+  }
+
+  if (!input.downlineIsActive) {
+    return 'unlinked_or_inactive';
+  }
+
+  const token = input.pendingToken ?? null;
+  if (token && token.used_at == null && token.revoked_at == null) {
+    const expiresAtMs = new Date(token.expires_at).getTime();
+    if (Number.isFinite(expiresAtMs) && expiresAtMs > now.getTime()) {
+      return 'verification_pending';
+    }
+  }
+
+  if (input.hasHistoricalUnbound || account?.status === 'unbound') {
+    return 'unlinked_or_inactive';
+  }
+
+  return 'not_linked';
+}
+
+/**
+ * Returns true strictly when an administrator can reactivate a linked Telegram account.
+ * - Unbound accounts require fresh one-time token verification.
+ * - Active accounts with DL opt-out cannot be reactivated by admin to override opt-out.
+ * - Inactive downlines cannot be reactivated until the downline itself is active.
+ */
+export function isTelegramAccountEligibleForReactivation(input: {
+  downlineIsActive: boolean;
+  account: Pick<DlTelegramAccountRecord, 'status' | 'opted_out'> | null;
+}): boolean {
+  return Boolean(input.downlineIsActive && input.account && input.account.status === 'blocked');
+}
+
+function serializeDlAccount(acct: DlTelegramAccountRecord) {
+  return {
+    id: acct.id,
+    downlineId: acct.downline_id,
+    telegramUserId: String(acct.telegram_user_id),
+    telegramChatId: String(acct.telegram_chat_id),
+    telegramUsername: acct.telegram_username,
+    status: acct.status,
+    notificationsEnabled: acct.notifications_enabled,
+    optedOut: acct.opted_out,
+    optedOutAt: acct.opted_out_at ? toIsoString(acct.opted_out_at) : null,
+    optOutReason: acct.opt_out_reason ?? null,
+    verifiedAt: toIsoString(acct.verified_at),
+    reactivatedAt: acct.reactivated_at ? toIsoString(acct.reactivated_at) : null,
+    unboundAt: acct.unbound_at ? toIsoString(acct.unbound_at) : null,
+  };
+}
+
+function sanitizeReasonCode(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  const cleaned = raw
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+  return cleaned.length >= 2 ? cleaned : fallback;
+}
+
+/**
+ * Shared Stage 3-ready guard for DL-initiated account & preference mutations.
+ * Always validates `TrustedTelegramIdentityContext`, rejects bots/groups/channels/mismatched
+ * chat IDs, and locks the bound account strictly by immutable numeric `telegram_user_id`.
+ */
+async function withVerifiedDlAccount(
+  input: {
+    telegramContext: TrustedTelegramIdentityContext | null | undefined;
+    expectedAccountId?: number;
+    expectedDownlineId?: number;
+    auditActionLabel: string;
+  },
+  deps: TelegramVerificationDeps,
+  handler: (params: {
+    client: QueryRunner;
+    account: DlTelegramAccountRecord;
+    telegramUserId: string;
+    telegramChatId: string;
+    telegramUpdateId: string | null;
+    nowIso: string;
+    env: Record<string, string | undefined>;
+  }) => Promise<DlPreferenceResult>
+): Promise<DlPreferenceResult> {
+  const env = deps.env ?? process.env;
+  const nowIso = (deps.getNow ? deps.getNow() : new Date()).toISOString();
+  const runner = getEffectiveRunner(deps);
+  const txRunner = getEffectiveTxRunner(deps);
+
+  const ctxCheck = validateTrustedTelegramContext(input.telegramContext);
+  if (!ctxCheck.ok) {
+    await recordDlTelegramAuditEvent(
+      {
+        telegramUserId: ctxCheck.auditUserId,
+        telegramChatId: ctxCheck.auditChatId,
+        eventType: 'verification_failed',
+        actor: 'dl',
+        reasonCode: ctxCheck.reasonCode,
+        telegramUpdateId: ctxCheck.auditUpdateId,
+        details: {
+          action: input.auditActionLabel,
+          chatType:
+            typeof input.telegramContext?.chatType === 'string'
+              ? input.telegramContext.chatType.slice(0, 32)
+              : null,
+        },
+      },
+      runner,
+      env
+    );
+    return { ok: false, code: ctxCheck.code, error: ctxCheck.publicError };
+  }
+
+  const { telegramUserId, telegramChatId, telegramUpdateId } = ctxCheck;
+
+  return txRunner(async (client): Promise<DlPreferenceResult> => {
+    const res = await client.query<DlTelegramAccountRecord>(
+      `SELECT * FROM dl_telegram_accounts
+       WHERE telegram_user_id = $1 AND status <> 'unbound'
+       FOR UPDATE`,
+      [telegramUserId]
+    );
+    const existing = res.rows[0];
+    if (!existing) {
+      await recordDlTelegramAuditEvent(
+        {
+          telegramUserId,
+          telegramChatId,
+          eventType: 'verification_failed',
+          actor: 'dl',
+          reasonCode: 'ACCOUNT_NOT_FOUND',
+          telegramUpdateId,
+          details: { action: input.auditActionLabel },
+        },
+        client,
+        env
+      );
+      return {
+        ok: false,
+        code: 'ACCOUNT_NOT_FOUND',
+        error: 'No linked Telegram account found for this Telegram user.',
+      };
+    }
+
+    if (String(existing.telegram_chat_id) !== telegramChatId) {
+      await recordDlTelegramAuditEvent(
+        {
+          downlineId: existing.downline_id,
+          telegramAccountId: existing.id,
+          telegramUserId,
+          telegramChatId,
+          eventType: 'verification_failed',
+          actor: 'dl',
+          reasonCode: 'ACCOUNT_CHAT_MISMATCH',
+          telegramUpdateId,
+          details: { action: input.auditActionLabel },
+        },
+        client,
+        env
+      );
+      return {
+        ok: false,
+        code: 'ACCOUNT_MISMATCH',
+        error: 'Telegram conversation does not match the bound private chat.',
+      };
+    }
+
+    if (
+      input.expectedDownlineId !== undefined &&
+      existing.downline_id !== input.expectedDownlineId
+    ) {
+      await recordDlTelegramAuditEvent(
+        {
+          downlineId: existing.downline_id,
+          telegramAccountId: existing.id,
+          telegramUserId,
+          telegramChatId,
+          eventType: 'verification_failed',
+          actor: 'dl',
+          reasonCode: 'ACCOUNT_DOWNLINE_MISMATCH',
+          telegramUpdateId,
+          details: { action: input.auditActionLabel },
+        },
+        client,
+        env
+      );
+      return {
+        ok: false,
+        code: 'ACCOUNT_MISMATCH',
+        error: 'Telegram identity does not match the requested downline account.',
+      };
+    }
+
+    if (input.expectedAccountId !== undefined && existing.id !== input.expectedAccountId) {
+      await recordDlTelegramAuditEvent(
+        {
+          downlineId: existing.downline_id,
+          telegramAccountId: existing.id,
+          telegramUserId,
+          telegramChatId,
+          eventType: 'verification_failed',
+          actor: 'dl',
+          reasonCode: 'ACCOUNT_ID_MISMATCH',
+          telegramUpdateId,
+          details: { action: input.auditActionLabel },
+        },
+        client,
+        env
+      );
+      return {
+        ok: false,
+        code: 'ACCOUNT_MISMATCH',
+        error: 'Telegram identity does not match the requested account record.',
+      };
+    }
+
+    return handler({
+      client,
+      account: existing,
+      telegramUserId,
+      telegramChatId,
+      telegramUpdateId,
+      nowIso,
+      env,
+    });
+  });
+}
+
+/**
+ * Stage 3-ready service for DL-controlled Telegram notification opt-in and opt-out.
+ *
+ * Security & consent invariants:
+ * - Never accepts arbitrary client-supplied Telegram user/chat IDs; requires a verified
+ *   `TrustedTelegramIdentityContext` from a private 1:1 bot update.
+ * - Supports explicit initial activation, opt-out, and explicit re-opt-in after opt-out.
+ * - Refuses enabling notifications on a `blocked` account until reactivated.
+ * - Keeps Lead WhatsApp consent strictly separate from DL Telegram preferences.
+ * - Uses existing Stage 1 `dl_telegram_audit_events` event types (`opt_out_stop` for opt-out,
+ *   `account_reactivated` with `actor='dl'` for activation/opt-in) so no schema change is needed.
+ */
+export async function setDlTelegramNotificationPreference(
+  input: {
+    telegramContext: TrustedTelegramIdentityContext | null | undefined;
+    enabled: boolean;
+    reasonCode?: string;
+    details?: Record<string, unknown>;
+    expectedAccountId?: number;
+    expectedDownlineId?: number;
+  },
+  deps: TelegramVerificationDeps = {}
+): Promise<DlPreferenceResult> {
+  return withVerifiedDlAccount(
+    {
+      telegramContext: input.telegramContext,
+      expectedAccountId: input.expectedAccountId,
+      expectedDownlineId: input.expectedDownlineId,
+      auditActionLabel: input.enabled ? 'dl_notifications_enable' : 'dl_notifications_opt_out',
+    },
+    deps,
+    async ({ client, account, telegramUserId, telegramChatId, telegramUpdateId, nowIso, env }) => {
+      if (input.enabled) {
+        if (account.status === 'blocked') {
+          return {
+            ok: false,
+            code: 'ACCOUNT_BLOCKED',
+            error: 'Account is currently blocked. Reactivate the account before enabling notifications.',
+          };
+        }
+        if (account.notifications_enabled && !account.opted_out) {
+          return { ok: true, changed: false, account: serializeDlAccount(account) };
+        }
+
+        const wasOptedOut = Boolean(account.opted_out);
+        const updRes = await client.query<DlTelegramAccountRecord>(
+          `UPDATE dl_telegram_accounts
+           SET notifications_enabled = TRUE,
+               opted_out = FALSE,
+               opted_out_at = NULL,
+               opt_out_reason = NULL,
+               updated_at = $2::timestamptz
+           WHERE id = $1
+           RETURNING *`,
+          [account.id, nowIso]
+        );
+        const updated = updRes.rows[0];
+        const reasonCode = sanitizeReasonCode(
+          input.reasonCode,
+          wasOptedOut ? 'DL_OPT_IN_AFTER_OPT_OUT' : 'DL_NOTIFICATIONS_ACTIVATED'
+        );
+
+        await recordDlTelegramAuditEvent(
+          {
+            downlineId: updated.downline_id,
+            telegramAccountId: updated.id,
+            telegramUserId,
+            telegramChatId,
+            eventType: 'account_reactivated',
+            actor: 'dl',
+            reasonCode,
+            telegramUpdateId,
+            details: {
+              ...sanitizeAuditDetails(input.details, env),
+              notificationsEnabled: true,
+              previousNotificationsEnabled: account.notifications_enabled,
+              previousOptedOut: wasOptedOut,
+            },
+          },
+          client,
+          env
+        );
+
+        return { ok: true, changed: true, account: serializeDlAccount(updated) };
+      }
+
+      // Opt-out path (`enabled === false`)
+      if (!account.notifications_enabled && account.opted_out) {
+        return { ok: true, changed: false, account: serializeDlAccount(account) };
+      }
+
+      const reasonCode = sanitizeReasonCode(input.reasonCode, 'DL_OPT_OUT');
+      const updRes = await client.query<DlTelegramAccountRecord>(
+        `UPDATE dl_telegram_accounts
+         SET notifications_enabled = FALSE,
+             opted_out = TRUE,
+             opted_out_at = $2::timestamptz,
+             opt_out_reason = $3,
+             updated_at = $2::timestamptz
+         WHERE id = $1
+         RETURNING *`,
+        [account.id, nowIso, reasonCode]
+      );
+      const updated = updRes.rows[0];
+
+      await recordDlTelegramAuditEvent(
+        {
+          downlineId: updated.downline_id,
+          telegramAccountId: updated.id,
+          telegramUserId,
+          telegramChatId,
+          eventType: 'opt_out_stop',
+          actor: 'dl',
+          reasonCode,
+          telegramUpdateId,
+          details: {
+            ...sanitizeAuditDetails(input.details, env),
+            notificationsEnabled: false,
+            optedOut: true,
+            previousNotificationsEnabled: account.notifications_enabled,
+          },
+        },
+        client,
+        env
+      );
+
+      return { ok: true, changed: true, account: serializeDlAccount(updated) };
+    }
+  );
+}
+
+/**
+ * Convenience wrapper for Stage 3 Telegram command handlers (e.g. `/notifications on`, `/resume`).
+ */
+export async function activateDlTelegramNotifications(
+  input: {
+    telegramContext: TrustedTelegramIdentityContext | null | undefined;
+    reasonCode?: string;
+    details?: Record<string, unknown>;
+    expectedAccountId?: number;
+    expectedDownlineId?: number;
+  },
+  deps: TelegramVerificationDeps = {}
+): Promise<DlPreferenceResult> {
+  return setDlTelegramNotificationPreference({ ...input, enabled: true }, deps);
+}
+
+/**
+ * Convenience wrapper for Stage 3 Telegram command handlers (e.g. `/stop`, `/notifications off`).
+ */
+export async function optOutDlTelegramNotifications(
+  input: {
+    telegramContext: TrustedTelegramIdentityContext | null | undefined;
+    reasonCode?: string;
+    details?: Record<string, unknown>;
+    expectedAccountId?: number;
+    expectedDownlineId?: number;
+  },
+  deps: TelegramVerificationDeps = {}
+): Promise<DlPreferenceResult> {
+  return setDlTelegramNotificationPreference({ ...input, enabled: false }, deps);
+}
+
+/**
+ * Stage 3-ready service allowing a verified DL to unlink their own Telegram account
+ * from inside their private bot conversation.
+ */
+export async function unlinkDlTelegramAccountByIdentity(
+  input: {
+    telegramContext: TrustedTelegramIdentityContext | null | undefined;
+    reasonCode?: string;
+    details?: Record<string, unknown>;
+    expectedAccountId?: number;
+    expectedDownlineId?: number;
+  },
+  deps: TelegramVerificationDeps = {}
+): Promise<DlPreferenceResult> {
+  return withVerifiedDlAccount(
+    {
+      telegramContext: input.telegramContext,
+      expectedAccountId: input.expectedAccountId,
+      expectedDownlineId: input.expectedDownlineId,
+      auditActionLabel: 'dl_account_unlink',
+    },
+    deps,
+    async ({ client, account, telegramUserId, telegramChatId, telegramUpdateId, nowIso, env }) => {
+      const reasonCode = sanitizeReasonCode(input.reasonCode, 'DL_UNLINKED');
+      const updRes = await client.query<DlTelegramAccountRecord>(
+        `UPDATE dl_telegram_accounts
+         SET status = 'unbound',
+             notifications_enabled = FALSE,
+             unbound_at = $2::timestamptz,
+             updated_at = $2::timestamptz
+         WHERE id = $1
+         RETURNING *`,
+        [account.id, nowIso]
+      );
+      const updated = updRes.rows[0];
+
+      await recordDlTelegramAuditEvent(
+        {
+          downlineId: updated.downline_id,
+          telegramAccountId: updated.id,
+          telegramUserId,
+          telegramChatId,
+          eventType: 'account_unlinked',
+          actor: 'dl',
+          reasonCode,
+          telegramUpdateId,
+          details: sanitizeAuditDetails(input.details, env),
+        },
+        client,
+        env
+      );
+
+      return { ok: true, changed: true, account: serializeDlAccount(updated) };
+    }
+  );
+}
+
+/**
+ * Stage 3-ready service allowing a verified DL to reactivate their own `blocked` Telegram
+ * account from inside a private bot conversation.
+ * Notifications remain disabled (`notifications_enabled = FALSE`) and any prior opt-out
+ * flag is preserved until the DL explicitly calls `activateDlTelegramNotifications`.
+ */
+export async function reactivateDlTelegramAccountByIdentity(
+  input: {
+    telegramContext: TrustedTelegramIdentityContext | null | undefined;
+    reasonCode?: string;
+    details?: Record<string, unknown>;
+    expectedAccountId?: number;
+    expectedDownlineId?: number;
+  },
+  deps: TelegramVerificationDeps = {}
+): Promise<DlPreferenceResult> {
+  return withVerifiedDlAccount(
+    {
+      telegramContext: input.telegramContext,
+      expectedAccountId: input.expectedAccountId,
+      expectedDownlineId: input.expectedDownlineId,
+      auditActionLabel: 'dl_account_reactivate',
+    },
+    deps,
+    async ({ client, account, telegramUserId, telegramChatId, telegramUpdateId, nowIso, env }) => {
+      if (account.status !== 'blocked') {
+        return {
+          ok: false,
+          code: 'INVALID_STATE',
+          error: 'Only blocked Telegram accounts can be reactivated.',
+        };
+      }
+
+      const reasonCode = sanitizeReasonCode(input.reasonCode, 'DL_ACCOUNT_REACTIVATED');
+      const updRes = await client.query<DlTelegramAccountRecord>(
+        `UPDATE dl_telegram_accounts
+         SET status = 'active',
+             notifications_enabled = FALSE,
+             reactivated_at = $2::timestamptz,
+             updated_at = $2::timestamptz
+         WHERE id = $1
+         RETURNING *`,
+        [account.id, nowIso]
+      );
+      const updated = updRes.rows[0];
+
+      await recordDlTelegramAuditEvent(
+        {
+          downlineId: updated.downline_id,
+          telegramAccountId: updated.id,
+          telegramUserId,
+          telegramChatId,
+          eventType: 'account_reactivated',
+          actor: 'dl',
+          reasonCode,
+          telegramUpdateId,
+          details: {
+            ...sanitizeAuditDetails(input.details, env),
+            notificationsEnabled: false,
+            preservedOptOut: Boolean(account.opted_out),
+          },
+        },
+        client,
+        env
+      );
+
+      return { ok: true, changed: true, account: serializeDlAccount(updated) };
+    }
+  );
 }
 
 /**

@@ -1142,8 +1142,8 @@ describe('Telegram Phase 3 Stage 1: Verification Service & Security Rules', () =
       assert.ok(sharedMigTs.includes(identifier), `server/telegramMigration.ts missing ${identifier}`);
     }
 
-    // Ensure no live Telegram webhook route is registered in Stage 1
-    assert.equal(serverTs.includes('/api/webhooks/telegram'), false);
+    // Stage 3 mounts /api/webhooks/telegram with express.raw() before global express.json()
+    assert.match(serverTs, /app\.post\(\s*'\/api\/webhooks\/telegram'/);
     // Ensure all 5 admin Telegram endpoints are strictly protected by requireAdminAuth
     for (const routePattern of [
       /\/api\/admin\/telegram\/status',\s*requireAdminAuth/,

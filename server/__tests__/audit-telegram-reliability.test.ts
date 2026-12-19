@@ -192,7 +192,7 @@ describe('Audit: unavailable Telegram notification reliability & blocked-state v
     assert.equal(outcome.result.accepted, false);
     assert.equal(outcome.result.deliveryConfirmed, false);
     assert.equal(outcome.result.state, 'provider_unavailable');
-    assert.equal(outcome.result.errorCode, 'TELEGRAM_NOT_IMPLEMENTED');
+    assert.equal(outcome.result.errorCode, 'TELEGRAM_NOT_CONFIGURED');
     assert.equal(jobs[0].status, 'blocked_provider_unavailable');
     assert.equal(jobs[0].attempts, 0);
     assert.equal(jobs[0].provider, 'telegram');

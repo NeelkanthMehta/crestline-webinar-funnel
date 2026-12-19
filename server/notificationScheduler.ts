@@ -5,6 +5,7 @@ import {
   normalizePhoneKey,
   type QueryRunner,
 } from './db.ts';
+import { isDownlineTelegramAccountEligible } from './telegram.ts';
 import { normalizeWhatsAppRecipient, sendWhatsAppNotification } from './whatsapp.ts';
 import {
   cancelOutboundJobById,
@@ -535,33 +536,28 @@ export async function loadActiveDownlineForNotification(
 }
 
 /**
- * Evaluates DL Telegram notification eligibility.
+ * Evaluates DL Telegram notification eligibility at planning or dispatch time.
  * Telegram is the EXCLUSIVE DL channel (no WhatsApp fallback, and Lead WhatsApp consent
  * NEVER substitutes for DL Telegram verification/activation).
  *
- * Until Phase 3 implements `dl_telegram_accounts` & bot verification, this returns
- * `TELEGRAM_NOT_CONFIGURED` conservatively unless a test/caller injects a checker.
+ * Delegates to `isDownlineTelegramAccountEligible()` which checks active DL,
+ * valid Telegram config, global `TELEGRAM_DL_NOTIFICATIONS_ENABLED` kill switch,
+ * active securely bound private Telegram account, enabled preference, and no opt-out.
  */
 export async function isDownlineTelegramEligible(
   dl: DownlineRecord | null | undefined,
-  _runner: QueryRunner = getPool()
+  runner: QueryRunner = getPool(),
+  env: Record<string, string | undefined> = process.env
 ): Promise<{
   allowed: boolean;
   reasonCode: string | null;
   reasonMessage: string | null;
 }> {
-  if (!dl || !dl.is_active) {
-    return {
-      allowed: false,
-      reasonCode: 'MISSING_DOWNLINE',
-      reasonMessage: 'Responsible downline is missing or inactive.',
-    };
-  }
+  const result = await isDownlineTelegramAccountEligible(dl, runner, env);
   return {
-    allowed: false,
-    reasonCode: 'TELEGRAM_NOT_CONFIGURED',
-    reasonMessage:
-      'Telegram bot activation/verification is pending Phase 3 implementation; DL notifications never fall back to WhatsApp.',
+    allowed: result.allowed,
+    reasonCode: result.reasonCode,
+    reasonMessage: result.reasonMessage,
   };
 }
 
