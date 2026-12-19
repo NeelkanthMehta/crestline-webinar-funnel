@@ -1,71 +1,64 @@
-# Emergency Rollback Procedure: WANotifier to AiSensy
+# Incident Recovery & Rollback Procedure: WANotifier (Leads) & Telegram (DLs)
+
+> [!CAUTION]
+> **AiSensy Permanently Retired (2026-12-19):**
+> AiSensy has been **permanently removed** from the active application on `feature/wanotifier-migration`. There is **no** `WHATSAPP_PROVIDER` selector, **no** AiSensy adapter, **no** `/api/webhooks/aisensy` route, and **no** AiSensy rollback path.
+> - **Leads (WhatsApp):** Exclusively **WANotifier**.
+> - **Downline Leaders (DLs):** Exclusively **Crestline Telegram bot** (no WhatsApp fallback).
+> - *Production precaution:* If an older live Render deployment is still running a pre-retirement commit, do **not** deploy this branch until the 8 Lead WANotifier workflows, `WANOTIFIER_WEBHOOK_SECRET`, and (when ready) Telegram DL bot are verified.
 
 **Trigger Conditions:**  
-Execute rollback immediately if any of the following occur after cutover and cannot be resolved within 10–15 minutes:
-- WANotifier outbound requests return sustained `401`/`403` authentication failures or Meta `132000`/`131047` template errors blocking user journeys.
-- Inbound webhook (`POST /api/webhooks/wanotifier`) fails delivery or drops attribution.
+Execute incident containment immediately if any of the following occur and cannot be resolved within 10–15 minutes:
+- WANotifier outbound requests return sustained `401`/`403` authentication failures or Meta `132000`/`131047` template errors blocking Lead journeys.
+- Inbound webhook (`POST /api/webhooks/wanotifier`) fails signature verification, returns `503` (missing `WANOTIFIER_WEBHOOK_SECRET`), or drops attribution.
 - Scheduled `/api/cron/run` produces rising `dead_letter` or `uncertain_timeout` jobs.
-
-> [!NOTE]
-> **2026-12-19 Dual-Channel Rollback Scope (Target Architecture):**
-> - **Leads (WhatsApp):** Roll back between `WHATSAPP_PROVIDER="wanotifier"` and `WHATSAPP_PROVIDER="aisensy"` cleanly as documented below.
-> - **Downline Leaders (Telegram):** There is **NO WhatsApp fallback** for DLs after Telegram cutover. To halt faulty outbound DL Telegram notifications safely without affecting Leads, set `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"` (planned Phase 3 kill switch) while investigating — pending jobs remain preserved in the outbox and `dl_telegram_accounts` / `dl_telegram_audit_events` tables are **never** dropped.
-> - Note: Legacy `POST /api/webhooks/aisensy` is currently **unauthenticated** — secure or disable it once Lead WANotifier cutover stabilizes.
+- *(Post-Phase 3)* Telegram Bot API calls for DLs fail or emit rising `dead_letter` / `uncertain_timeout` jobs.
 
 ---
 
-## Rollback Guarantees Verified in Automated Tests
+## Recovery Guarantees
 
-- **Zero Duplicate Messages on Accepted Jobs:** Every message accepted by WANotifier before rollback is recorded in `whatsapp_outbound_jobs` (`UNIQUE(job_key)`, `status = 'accepted'`) alongside synced legacy flags (`dropoff_nudge_sent`, `reminder_24h_sent`, `reminder_1h_sent`). AiSensy will **never** resend a job already accepted by WANotifier.
-- **Automatic Recovery of Queued Transient Failures:** Any job marked `failed_retryable` during a WANotifier outage retains its template variables in PostgreSQL and is retried seamlessly under `aisensy` on the next `/api/cron/run`.
-- **Consent & Opt-Out Preservation:** Opt-outs and unsubscribes recorded via WANotifier `STOP` or `contact.updated` remain enforced in `whatsapp_opt_outs`, `whatsapp_consents`, and `leads` under AiSensy.
+- **Zero Duplicate Messages on Accepted Jobs:** Every accepted send is recorded in `whatsapp_outbound_jobs` (`UNIQUE(job_key)`, `status = 'accepted'`) alongside synced legacy flags (`dropoff_nudge_sent`, `reminder_24h_sent`, `reminder_1h_sent`). Already-accepted jobs are **never** resent on retry or redeployment.
+- **Automatic Recovery of Queued Transient Failures:** Any job marked `failed_retryable` during a temporary WANotifier or network outage retains its payload in PostgreSQL and is retried automatically once service recovers.
+- **Fail-Closed Consent & Role Isolation:** Lead WhatsApp opt-outs/suppressions remain enforced in `whatsapp_opt_outs`, `whatsapp_consents`, and `leads` (DB errors fail closed on `checkOptOut`), strictly isolated from DL Telegram preferences.
 
 ---
 
-## Step-by-Step Rollback Procedure
+## Step-by-Step Incident Containment & Recovery Procedure
 
-### Step 1 — Pause External Cron
-1. Pause the external scheduler calling `GET /api/cron/run` so no new jobs fire mid-switch.
+### Step 1 — Pause External Cron (Lead / DL Outbound Pause)
+1. Pause the external scheduler calling `GET /api/cron/run` so no new scheduled jobs fire while diagnosing.
 2. Wait 30–60 seconds for any active advisory lock in `/api/cron/run` to release.
+3. *(Post-Phase 3, DL-only pause)* To halt faulty outbound DL Telegram notifications without affecting Leads, set `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"` in Render. **Never** fall back to WhatsApp for DLs.
 
-### Step 2 — Restore AiSensy Provider Selection in Render
-1. Open Render -> `crestline-webinar-funnel` -> **Environment**.
-2. Confirm retained AiSensy variables are still populated:
-   - `AISENSY_API_KEY`
-   - All `AISENSY_*_CAMPAIGN` variables (both Phase 1 `AISENSY_NUDGE_01_CAMPAIGN`..`AISENSY_REMINDER_FINAL_DL_CAMPAIGN` and legacy rollback campaigns `AISENSY_FUNNEL_CAMPAIGN`, `AISENSY_ALERT_CAMPAIGN`, `AISENSY_BOOKING_CAMPAIGN`, `AISENSY_NUDGE_CAMPAIGN`, `AISENSY_REMINDER_CAMPAIGN`)
-3. Change:
-   ```env
-   WHATSAPP_PROVIDER="aisensy"
-   ```
-4. Save to trigger Render restart and confirm `GET /api/health` returns `200 {"ok":true}`.
+### Step 2 — Verify WANotifier Configuration & Secrets
+1. Run `npm run config:validate:wanotifier` against the service environment to verify all **8 required Lead/inbound** `WANOTIFIER_*_WEBHOOK_URL` values, `WANOTIFIER_PAYLOAD_MODE`, and `WANOTIFIER_WEBHOOK_SECRET`.
+2. Confirm no deprecated DL `WANOTIFIER_*` env vars remain set and all URLs use `https://`.
+3. If an application-level regression was introduced by a recent deploy, roll back to the previous **WANotifier-based** Render release (do **not** retain AiSensy as a rollback provider).
 
-### Step 3 — Restore Inbound Webhook Routing (If WABA Remained / Supported on AiSensy)
-1. If inbound WhatsApp traffic is still routed through AiSensy or switching back on WABA, point AiSensy's inbound webhook to:
-   `https://<APP_URL_HOST>/api/webhooks/aisensy` *(route remains mounted and active in `server.ts`)*.
-2. Do **not** delete `POST /api/webhooks/wanotifier` or `webhook_events` records so audit history stays intact.
-
-### Step 4 — Inspect & Reconcile Any `uncertain_timeout` Jobs Before Resuming Cron
+### Step 3 — Inspect & Reconcile Any `uncertain_timeout` Jobs Before Resuming Cron
 1. Query protected admin endpoint with Admin Bearer token:
-   ```bash
+   ```text
    GET /api/admin/whatsapp-jobs?status=uncertain_timeout
    ```
-2. Check WANotifier **Analytics & Reports > Notifications** for each listed recipient (`masked_phone`, `workflow`, `created_at`):
-   - **If WANotifier already sent/delivered it:** Mark confirmed to prevent AiSensy resend:
-     ```bash
+2. Check **WANotifier Dashboard -> Analytics & Reports -> Notifications** for each Lead WhatsApp job (`channel = 'whatsapp'`, `masked_phone`, `workflow`, `created_at`):
+   - **If WANotifier already sent/delivered it:** Mark confirmed to prevent resend:
+     ```json
      POST /api/admin/whatsapp-jobs/<id>/reconcile
      {"action":"confirm_sent","providerMessageId":"<optional-wamid>"}
      ```
-   - **If WANotifier has zero record of sending it:** Safely requeue so AiSensy delivers it cleanly on resume:
-     ```bash
+   - **If WANotifier has zero record of sending it:** Safely requeue so WANotifier retries cleanly on resume:
+     ```json
      POST /api/admin/whatsapp-jobs/<id>/reconcile
      {"action":"requeue_retry"}
      ```
-3. Check `status=dead_letter` entries from WANotifier config/template failures; if those prospects still need delivery under AiSensy, update after fixing root cause or requeue explicitly.
+3. Check `status=dead_letter` entries from config/template failures; fix the underlying template or URL mapping before requeuing.
 
-### Step 5 — Resume Cron Safely & Verify Logs
+### Step 4 — Verify Inbound Webhook Delivery
+1. Confirm `POST /api/webhooks/wanotifier` responds `200`/`202` with valid `X-Notifier-Signature` (`503` indicates `WANOTIFIER_WEBHOOK_SECRET` is unset — restore secret immediately).
+2. In WANotifier, manually retry any failed webhook deliveries once healthy; `webhook_events` (`UNIQUE(provider, delivery_id)`) deduplicates safely.
+
+### Step 5 — Resume Cron Safely & Preserve Audit History
 1. Re-enable the external cron scheduler calling `GET /api/cron/run`.
-2. Confirm HTTP `200` response and inspect `cronSummary` (`retriesRecovered`, `nudges`, `reminders`).
-3. Verify new `whatsapp_message_logs` rows show `provider = 'aisensy'` and `accepted = true`, while prior `provider = 'wanotifier'` `accepted` rows remain untouched.
-
-### Step 6 — Preserve History
-- Do **not** truncate or drop `whatsapp_outbound_jobs`, `whatsapp_message_logs`, `webhook_events`, `whatsapp_consents`, or `whatsapp_opt_outs`. All delivery, timeout, and consent records remain queryable across providers.
+2. Confirm HTTP `200` and monitor `retriesRecovered`, `deadLettered`, `uncertainTimeouts`, and `acceptedFlagsSynced`.
+3. **Never** truncate or drop `whatsapp_outbound_jobs`, `whatsapp_message_logs`, `webhook_events`, `whatsapp_consents`, `whatsapp_opt_outs`, or historical `provider = 'aisensy'` audit rows.

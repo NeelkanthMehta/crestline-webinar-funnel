@@ -1,4 +1,5 @@
 import { getPool, normalizePhoneKey, type QueryRunner } from './db.ts';
+import { isDownlineTelegramWorkflowId } from './dlTelegramWorkflows.ts';
 import { normalizeWhatsAppRecipient, sendWhatsAppNotification } from './whatsapp.ts';
 import {
   cancelOutboundJobById,
@@ -6,14 +7,18 @@ import {
   enqueueAndDispatchWhatsAppJob,
   executeClaimedOutboundJob,
   findDueRetryableOutboundJobs,
+  isTelegramUnavailableReason,
+  markOutboundJobBlockedUnavailable,
   type OutboundJobStatus,
   parseJobPayload,
   reconcileAcceptedJobFlags,
   recoverStaleProcessingJobs,
+  type TelegramSendRequest,
   type WhatsAppOutboundJobRow,
-} from './whatsappJobs.ts';
+} from './notificationJobs.ts';
 import {
   addDaysToIstDate,
+  type BookingNotificationDeps,
   buildLeadResumeUrl,
   cancelPendingLeadNudges,
   computeBookingReminderPlan,
@@ -24,13 +29,13 @@ import {
   formatIstEventTime,
   getIstDateParts,
   hasMorningReminderSentOnIstDate,
-  isDownlineConsentEligible,
+  isDownlineTelegramEligible,
   isMorningReminderWorkflow,
   isNudgeWorkflow,
   loadActiveDownlineForNotification,
   NUDGE_WORKFLOWS,
   sanitizeDlWebinarJoinUrl,
-} from './whatsappScheduler.ts';
+} from './notificationScheduler.ts';
 
 export interface CronCycleSummary {
   nudges: number;
@@ -51,6 +56,7 @@ export interface CronCycleSummary {
   deadLettered: number;
   uncertainTimeouts: number;
   suppressed: number;
+  blockedUnavailable: number;
   staleRecoveredToUncertain: number;
   acceptedFlagsSynced: number;
 }
@@ -58,6 +64,8 @@ export interface CronCycleSummary {
 export interface WhatsAppCronDeps {
   runner?: QueryRunner;
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
+  sendTelegramNotification?: (req: TelegramSendRequest) => Promise<import('./whatsapp.ts').WhatsAppSendResult>;
+  checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
   getNowMs?: () => number;
   getAppUrl?: () => string | undefined;
   getCalIdUrl?: () => string;
@@ -105,6 +113,8 @@ function tallyOutcome(
     summary.uncertainTimeouts += 1;
   } else if (finalStatus === 'suppressed') {
     summary.suppressed += 1;
+  } else if (finalStatus === 'blocked_provider_unavailable') {
+    summary.blockedUnavailable += 1;
   }
 }
 
@@ -118,10 +128,12 @@ async function checkCandidateBeforeDispatch(
   nowMs: number,
   runner: QueryRunner,
   sentMorningPhonesToday: Set<string>,
-  dispatchedNudgeLeadIds: Set<number>
+  dispatchedNudgeLeadIds: Set<number>,
+  checkDlTelegram: NonNullable<BookingNotificationDeps['checkDownlineTelegramEligible']> = isDownlineTelegramEligible
 ): Promise<
   | { action: 'dispatch' }
   | { action: 'cancel'; reason: string; status: 'cancelled' | 'suppressed' }
+  | { action: 'block_unavailable'; reason: string; message: string }
   | { action: 'defer' }
 > {
   if (candidate.expires_at) {
@@ -133,6 +145,37 @@ async function checkCandidateBeforeDispatch(
 
   const payload = parseJobPayload(candidate.payload);
   const metadata = payload.metadata || {};
+
+  // Guard ALL DL Telegram workflows (lead alert, booking confirmation, T-60m reminder) before claiming.
+  if (
+    (candidate.channel === 'telegram' || isDownlineTelegramWorkflowId(candidate.workflow)) &&
+    candidate.workflow !== 'crestline_reminder_final_dl'
+  ) {
+    if (!candidate.downline_id) {
+      return { action: 'cancel', reason: 'missing_downline_id', status: 'cancelled' };
+    }
+    const dl = await loadActiveDownlineForNotification(candidate.downline_id, runner);
+    if (!dl) {
+      return { action: 'cancel', reason: 'downline_inactive_or_missing', status: 'cancelled' };
+    }
+    const dlEligibility = await checkDlTelegram(dl, runner);
+    if (!dlEligibility.allowed) {
+      if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+        return {
+          action: 'block_unavailable',
+          reason: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+          message:
+            dlEligibility.reasonMessage ||
+            'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+        };
+      }
+      return {
+        action: 'cancel',
+        reason: dlEligibility.reasonCode || 'downline_telegram_not_eligible',
+        status: 'suppressed',
+      };
+    }
+  }
 
   if (isNudgeWorkflow(candidate.workflow)) {
     if (!candidate.lead_id) {
@@ -216,7 +259,7 @@ async function checkCandidateBeforeDispatch(
     candidate.workflow === 'crestline_reminder_event_day' ||
     candidate.workflow === 'crestline_reminder_final_lead' ||
     candidate.workflow === 'crestline_reminder_final_dl' ||
-    candidate.workflow === 'session_reminder'
+    (candidate.workflow as string) === 'session_reminder'
   ) {
     const eventStartIso =
       typeof metadata.eventStartUtc === 'string' ? metadata.eventStartUtc : null;
@@ -283,11 +326,20 @@ async function checkCandidateBeforeDispatch(
       if (!dl) {
         return { action: 'cancel', reason: 'downline_inactive_or_missing', status: 'cancelled' };
       }
-      const dlConsent = await isDownlineConsentEligible(dl, runner);
-      if (!dlConsent.allowed) {
+      const dlEligibility = await checkDlTelegram(dl, runner);
+      if (!dlEligibility.allowed) {
+        if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+          return {
+            action: 'block_unavailable',
+            reason: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+            message:
+              dlEligibility.reasonMessage ||
+              'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+          };
+        }
         return {
           action: 'cancel',
-          reason: dlConsent.reasonCode === 'RECIPIENT_OPTED_OUT' ? 'downline_opted_out' : 'downline_missing_consent',
+          reason: dlEligibility.reasonCode || 'downline_telegram_not_eligible',
           status: 'suppressed',
         };
       }
@@ -377,6 +429,7 @@ export async function runWhatsAppCronCycle(
     deadLettered: 0,
     uncertainTimeouts: 0,
     suppressed: 0,
+    blockedUnavailable: 0,
     staleRecoveredToUncertain: 0,
     acceptedFlagsSynced: 0,
   };
@@ -391,6 +444,7 @@ export async function runWhatsAppCronCycle(
   summary.acceptedFlagsSynced = await reconcileAcceptedJobFlags(runner);
 
   // 3. Process due scheduled/pending/retryable outbox jobs with live eligibility & staleness guards
+  const checkDlTelegram = deps.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
   const dueJobs = await findDueRetryableOutboundJobs(200, runner);
   for (const candidate of dueJobs) {
     const decision = await checkCandidateBeforeDispatch(
@@ -398,7 +452,8 @@ export async function runWhatsAppCronCycle(
       nowMs,
       runner,
       sentMorningPhonesToday,
-      dispatchedNudgeLeadIds
+      dispatchedNudgeLeadIds,
+      checkDlTelegram
     );
     if (decision.action === 'cancel') {
       const changed = await cancelOutboundJobById(
@@ -413,6 +468,18 @@ export async function runWhatsAppCronCycle(
       }
       continue;
     }
+    if (decision.action === 'block_unavailable') {
+      const changed = await markOutboundJobBlockedUnavailable(
+        candidate.id,
+        decision.reason,
+        decision.message,
+        runner
+      );
+      if (changed) {
+        summary.blockedUnavailable += 1;
+      }
+      continue;
+    }
     if (decision.action === 'defer') {
       continue;
     }
@@ -423,6 +490,7 @@ export async function runWhatsAppCronCycle(
     const outcome = await executeClaimedOutboundJob(claimed, {
       runner,
       sendWhatsAppNotification: deps.sendWhatsAppNotification,
+      sendTelegramNotification: deps.sendTelegramNotification,
       getNowMs: deps.getNowMs,
     });
     tallyOutcome(summary, outcome.finalStatus, claimed.workflow, claimed.attempts > 1);
@@ -738,12 +806,14 @@ export async function runWhatsAppCronCycle(
 
       if (booking.assigned_downline_id) {
         const dl = await loadActiveDownlineForNotification(booking.assigned_downline_id, runner);
-        if (dl && (await isDownlineConsentEligible(dl, runner)).allowed) {
+        if (dl && (await checkDlTelegram(dl, runner)).allowed) {
           const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
             {
               jobKey: `crestline_reminder_final_dl:dl:${dl.id}:lead:${booking.id}:cal:${startEpochSec}`,
+              channel: 'telegram',
+              recipientRole: 'downline',
               workflow: 'crestline_reminder_final_dl',
-              destinationPhone: dl.whatsapp_phone,
+              destinationPhone: '',
               recipientName: dl.member_name || dl.sponsor_code || 'Partner',
               leadId: booking.id,
               downlineId: dl.id,
@@ -763,7 +833,7 @@ export async function runWhatsAppCronCycle(
             },
             {
               runner,
-              sendWhatsAppNotification: deps.sendWhatsAppNotification,
+              sendTelegramNotification: deps.sendTelegramNotification,
               getNowMs: deps.getNowMs,
             }
           );
@@ -966,7 +1036,7 @@ export async function runWhatsAppCronCycle(
 
       if (booking.assigned_downline_id) {
         const dl = await loadActiveDownlineForNotification(booking.assigned_downline_id, runner);
-        if (dl && (await isDownlineConsentEligible(dl, runner)).allowed) {
+        if (dl && (await checkDlTelegram(dl, runner)).allowed) {
           let count = await countConfirmedWebinarParticipantsForDownline(
             dl.id,
             webinarKeyId,
@@ -977,8 +1047,10 @@ export async function runWhatsAppCronCycle(
           const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
             {
               jobKey: `crestline_reminder_final_dl:dl:${dl.id}:webinar:${webinarKeyId}:${startEpochSec}`,
+              channel: 'telegram',
+              recipientRole: 'downline',
               workflow: 'crestline_reminder_final_dl',
-              destinationPhone: dl.whatsapp_phone,
+              destinationPhone: '',
               recipientName: dl.member_name || dl.sponsor_code || 'Partner',
               webinarRegistrationId: booking.id,
               downlineId: dl.id,
@@ -999,7 +1071,7 @@ export async function runWhatsAppCronCycle(
             },
             {
               runner,
-              sendWhatsAppNotification: deps.sendWhatsAppNotification,
+              sendTelegramNotification: deps.sendTelegramNotification,
               getNowMs: deps.getNowMs,
             }
           );

@@ -28,12 +28,21 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 ## Project Structure
 
 ```text
-├── server.ts                   # Express API, AiSensy/Cal ID webhooks, cron, Vite dev middleware & prod static serving
+├── server.ts                       # Express API, WANotifier/Cal ID webhooks, cron, Vite dev middleware & prod static serving
 ├── server/
-│   ├── db.ts                   # pg.Pool connection, async initDb() migrations, classifiers, downline routing
-│   ├── aisensy.ts              # AiSensy WhatsApp template delivery client
-│   ├── auth.ts                 # Admin passcode setup/login (scrypt) & HMAC-SHA256 Bearer token middleware
-│   └── analytics.ts            # Campaign KPI aggregation, retention curve, ASL demographics, downline outcomes
+│   ├── db.ts                       # pg.Pool connection, async initDb() migrations, classifiers, downline routing
+│   ├── leadWhatsAppWorkflows.ts    # Lead WhatsApp workflow registry (8 WANotifier workflows)
+│   ├── dlTelegramWorkflows.ts      # Private DL Telegram workflow registry (3 workflows)
+│   ├── whatsapp.ts                 # Exclusive WANotifier Lead WhatsApp service (fail-closed opt-out)
+│   ├── wanotifier.ts               # WANotifier HTTPS webhook client for Lead workflows
+│   ├── wanotifierWebhook.ts        # HMAC-verified WANotifier inbound webhook handler
+│   ├── webhookUtils.ts             # Shared webhook parsing, URL & opt-out keyword utilities
+│   ├── notificationJobs.ts         # Channel-aware durable outbound job queue (whatsapp | telegram)
+│   ├── notificationScheduler.ts    # IST reminder scheduling, nudge sequence & DL Telegram routing
+│   ├── cronJobs.ts                 # Scheduled nudge, reminder & retry processor
+│   ├── wanotifierConfigValidator.ts# Lead-only WANotifier env validator
+│   ├── auth.ts                     # Admin passcode setup/login (scrypt) & HMAC-SHA256 Bearer token middleware
+│   └── analytics.ts                # Campaign KPI aggregation, retention curve, ASL demographics, downline outcomes
 ├── scripts/
 │   ├── init-pg-schema.ts       # Initialize PostgreSQL schema (`npm run db:init`)
 │   └── migrate-sqlite-to-pg.ts # Copy existing rows from data/funnel.db into NeonDB (`npm run db:migrate`)
@@ -80,10 +89,8 @@ cp .env.example .env
 | `NODE_ENV` | Set to `production` to serve `dist/` | Development uses Vite middleware |
 | `ADMIN_PASSCODE` | Passcode for `/admin` and `/api/admin/*` | If unset, `/admin` offers a one-time first-run passcode setup stored in `admin_auth` |
 | `SESSION_SECRET` | HMAC secret for admin Bearer tokens | Ephemeral random key if unset (tokens reset on restart) |
-| `WHATSAPP_PROVIDER` | Outbound WhatsApp provider (`"aisensy"` or `"wanotifier"`) | Defaults to `"aisensy"` (preserved until WANotifier verification) |
-| `AISENSY_API_KEY` | AiSensy API key for WhatsApp template campaigns | Server-only secret |
-| `AISENSY_*_CAMPAIGN` | Campaign names for `funnel_link_reply`, `downline_lead_alert`, Phase 1 `crestline_*` workflows & legacy fallbacks | See `.env.example` & `docs/whatsapp-messaging-specification.md` |
-| `WANOTIFIER_*` | WANotifier notification webhook URLs, `WANOTIFIER_PAYLOAD_MODE`, `WANOTIFIER_WEBHOOK_SECRET`, param counts | Required only when `WHATSAPP_PROVIDER="wanotifier"` |
+| `WANOTIFIER_*` | Exclusive Lead WhatsApp webhook URLs (8 workflows), `WANOTIFIER_PAYLOAD_MODE`, `WANOTIFIER_WEBHOOK_SECRET`, param counts | Server-only; AiSensy is permanently retired on this branch |
+| `TELEGRAM_*` | Reserved DL Telegram bot credentials (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED`) | Exclusive DL channel (Telegram bot implementation pending Phase 3) |
 | `CRON_SECRET` | Required shared secret for `GET /api/cron/run` | Send in `x-cron-secret` or `?secret=` |
 | `CAL_ID_WEBHOOK_SECRET` | Optional shared secret checked on `/api/webhooks/cal-id` | `x-cal-id-secret` or `x-webhook-secret` header |
 | `FUNNEL_VIDEO_URL` | Default Step 2 YouTube video URL | Overridden by `/admin` Settings |
@@ -92,7 +99,7 @@ cp .env.example .env
 | `FUNNEL_PREFILLED_MESSAGE` | Default template for Partner Links | Overridden by `/admin` Settings |
 | `FUNNEL_UNLOCK_AT_PERCENT` | Watch percentage (`1`–`100`) to unlock Step 3 | `75` (overridden by `/admin` Settings) |
 | `GEMINI_API_KEY` | Reserved for Gemini API integrations | Not currently wired into runtime routes |
-| `APP_URL` | Public website URL used when building AiSensy funnel links | `https://crestline-webinar-funnel.onrender.com` |
+| `APP_URL` | Public website URL used when building tracked funnel links | `https://crestline-webinar-funnel.onrender.com` |
 | `DISABLE_HMR` | Set `true` to disable Vite HMR & file watching | Used in automated environments |
 
 ### 3. Initialize NeonDB & run in development
@@ -120,7 +127,7 @@ NODE_ENV=production npm start
 
 The root `render.yaml` defines a free Node web service that builds the frontend and runs the Express server, so the site and `/api/*` routes share one origin. In Render, create a **Blueprint** from this repository and provide `DATABASE_URL` (your Neon connection string) and `ADMIN_PASSCODE` when prompted. Render generates `SESSION_SECRET` and sets `FUNNEL_UNLOCK_AT_PERCENT` to `75`.
 
-After the first deploy, verify `https://<your-service>.onrender.com/api/health` returns JSON. Configure the AiSensy campaign variables, `AISENSY_API_KEY`, and `CRON_SECRET` in the service environment. Set an external scheduler to request `/api/cron/run` at least every five minutes with `x-cron-secret: <CRON_SECRET>`. The free web service spins down after inactivity, so its first request after a quiet period can take about a minute. A threshold saved in `/admin` overrides the environment default; set **Funnel & Scheduler** to `75` if the deployed config still reports `90`.
+After the first deploy, verify `https://<your-service>.onrender.com/api/health` returns JSON. Configure the 8 Lead `WANOTIFIER_*` workflow webhook URLs, `WANOTIFIER_WEBHOOK_SECRET`, and `CRON_SECRET` in the service environment (AiSensy is permanently retired on this branch; note that any currently live deployment on an older commit may still depend on AiSensy until cutover). Configure `TELEGRAM_*` secrets once the Phase 3 DL Telegram bot is implemented. Set an external scheduler to request `/api/cron/run` at least every five minutes with `x-cron-secret: <CRON_SECRET>`. The free web service spins down after inactivity, so its first request after a quiet period can take about a minute. A threshold saved in `/admin` overrides the environment default; set **Funnel & Scheduler** to `75` if the deployed config still reports `90`.
 
 ## API & Webhook Reference
 
@@ -128,8 +135,8 @@ After the first deploy, verify `https://<your-service>.onrender.com/api/health` 
 
 - `GET /api/config` — Returns effective public funnel settings (SQLite `app_meta` overrides env defaults).
 - `POST /api/telemetry` — Records `funnel_sessions` and idempotent `telemetry_events` (`lpv`, `form_submit`, `video_start`, `milestone_10`–`milestone_100`, `cta_unlock`, `booking_click`). Computes `is_scrubber`.
-- `POST /api/lead` (alias `POST /api/leads`) — Validates and saves the lead, resolves Priority 1 sponsor lock, and asynchronously alerts its matched active downline through AiSensy.
-- `POST /api/webhooks/aisensy` — Converts an inbound WhatsApp sender and optional `[Ref:...]` tag into a tracked funnel link and sends it through AiSensy.
+- `POST /api/lead` (alias `POST /api/leads`) — Validates and saves the lead, resolves Priority 1 sponsor lock, and queues a DL alert exclusively on the Telegram channel (pending Phase 3 bot implementation; never routed over WhatsApp).
+- `POST /api/webhooks/wanotifier` — Signed (`WANOTIFIER_WEBHOOK_SECRET`, fails closed `503` when unset) inbound WhatsApp handler that parses `[Ref:...]` / `STOP` / `START` and replies with a tracked funnel link through WANotifier. (Legacy `POST /api/webhooks/aisensy` is permanently removed.)
 - `POST /api/webhooks/cal-id` — Matches a Cal ID booking to a lead, stores any supplied appointment start/join URL, and sends a booking template. Configure `CAL_ID_WEBHOOK_SECRET` when Cal ID can send a shared-secret header.
 - `GET /api/cron/run` — Secured by `CRON_SECRET`; sends one-time drop-off nudges and scheduled 24h/1h reminders. Invoke it from an external cron service every five minutes. Webinar reminders require a known scheduled start time.
 - `GET /api/downlines/validate-member/:memberId` — Checks whether a 12-digit member ID belongs to an active downline without returning roster details.

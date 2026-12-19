@@ -1,5 +1,5 @@
 import type { WhatsAppErrorCategory, WhatsAppSendResult } from './whatsapp.ts';
-import type { WhatsAppWorkflowId } from './whatsappTemplates.ts';
+import type { LeadWhatsAppWorkflowId } from './leadWhatsAppWorkflows.ts';
 
 const TEMPLATE_META_ERROR_CODES = new Set(['131047', '132000', '132001']);
 const OTHER_PERMANENT_META_ERROR_CODES = new Set(['131026', '131050']);
@@ -172,7 +172,7 @@ export function classifyProviderError(
 
 export async function postProviderJson(input: {
   provider: string;
-  workflow: WhatsAppWorkflowId;
+  workflow: LeadWhatsAppWorkflowId;
   recipientPhone: string;
   url: string;
   headers?: Record<string, string>;

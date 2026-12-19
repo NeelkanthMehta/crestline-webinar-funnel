@@ -1,4 +1,3 @@
-import { sendViaAiSensy } from './aisensy.ts';
 import {
   checkWhatsAppConsentAndSuppression,
   isWhatsAppPhoneOptedOut,
@@ -6,19 +5,20 @@ import {
   normalizePhoneKey,
   type WhatsAppMessageLogEntry,
 } from './db.ts';
-import { sendViaWaNotifier } from './wanotifier.ts';
 import {
-  getWorkflowTemplateConfig,
-  isValidWhatsAppWorkflowId,
-  type ResolvedWorkflowTemplate,
-  resolveWorkflowTemplate,
+  type DownlineTelegramWorkflowId,
+  isDownlineTelegramWorkflowId,
+} from './dlTelegramWorkflows.ts';
+import {
+  getLeadWorkflowConfig,
+  isLeadWhatsAppWorkflowId,
+  type LeadWhatsAppWorkflowId,
+  type LeadWhatsAppWorkflowVariablesMap,
+  type ResolvedLeadWorkflowTemplate,
+  resolveLeadWorkflowTemplate,
   validateWorkflowVariables,
-  type WhatsAppRecipientRole,
-  type WhatsAppWorkflowId,
-  type WhatsAppWorkflowVariablesMap,
-} from './whatsappTemplates.ts';
-
-export type WhatsAppProviderName = 'aisensy' | 'wanotifier';
+} from './leadWhatsAppWorkflows.ts';
+import { sendViaWaNotifier } from './wanotifier.ts';
 
 export type WhatsAppDeliveryState =
   | 'accepted'
@@ -27,7 +27,8 @@ export type WhatsAppDeliveryState =
   | 'failed_transient'
   | 'uncertain_timeout'
   | 'suppressed_opt_out'
-  | 'suppressed_no_consent';
+  | 'suppressed_no_consent'
+  | 'provider_unavailable';
 
 export type WhatsAppErrorCategory =
   | 'authentication_error'
@@ -41,11 +42,6 @@ export type WhatsAppErrorCategory =
   | 'missing_consent_suppressed'
   | 'network_error';
 
-// Consent requirement is defined per workflow in WORKFLOW_TEMPLATE_REGISTRY:
-// - Marketing nudges, Lead confirmations/reminders, and Downline Leader (DL) alerts/confirmations/reminders ALL require explicit consent for their own role + opt-out/suppression checks.
-// - Lead and DL consent are evaluated independently by `recipientRole` (Lead consent never substitutes for DL consent).
-// - Inbound `funnel_link_reply` replies enforce opt-out/suppression checks cleanly without requiring web form opt-in.
-
 export interface NormalizedWhatsAppRecipient {
   phoneKey: string;
   digits: string;
@@ -56,19 +52,17 @@ export type RecipientNormalizationResult =
   | { ok: true; recipient: NormalizedWhatsAppRecipient }
   | { ok: false; errorCode: 'INVALID_RECIPIENT_PHONE'; errorMessage: string };
 
-export interface WhatsAppSendRequest<W extends WhatsAppWorkflowId = WhatsAppWorkflowId> {
+export interface WhatsAppSendRequest<W extends LeadWhatsAppWorkflowId = LeadWhatsAppWorkflowId> {
   workflow: W;
   destinationPhone: string;
   recipientName?: string;
-  variables: WhatsAppWorkflowVariablesMap[W];
+  variables: LeadWhatsAppWorkflowVariablesMap[W];
   leadId?: number | null;
   webinarRegistrationId?: number | null;
-  downlineId?: number | null;
   sentIstDate?: string | null;
   jobId?: number | null;
   jobKey?: string | null;
   skipOptOutCheck?: boolean;
-  campaignNameOverride?: string;
 }
 
 export interface WhatsAppSendResult {
@@ -79,7 +73,7 @@ export interface WhatsAppSendResult {
   state: WhatsAppDeliveryState;
   retryable: boolean;
   provider: string;
-  workflow: WhatsAppWorkflowId;
+  workflow: LeadWhatsAppWorkflowId | DownlineTelegramWorkflowId;
   recipientPhone: string | null;
   httpStatus: number | null;
   providerMessageId: string | null;
@@ -91,24 +85,14 @@ export interface WhatsAppSendResult {
 }
 
 export interface WhatsAppAdapterInput {
-  workflow: WhatsAppWorkflowId;
+  workflow: LeadWhatsAppWorkflowId;
   recipient: NormalizedWhatsAppRecipient;
   recipientName: string;
-  template: ResolvedWorkflowTemplate;
-  campaignNameOverride?: string;
+  template: ResolvedLeadWorkflowTemplate;
   timeoutMs: number;
   fetchImpl: typeof fetch;
   env: Record<string, string | undefined>;
 }
-
-export interface WhatsAppProviderAdapter {
-  readonly name: WhatsAppProviderName;
-  send: (input: WhatsAppAdapterInput) => Promise<Omit<WhatsAppSendResult, 'attempts'>>;
-}
-
-export type ProviderResolutionResult =
-  | { ok: true; provider: WhatsAppProviderName }
-  | { ok: false; rawProvider: string; errorCode: 'UNSUPPORTED_PROVIDER'; errorMessage: string };
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_ATTEMPTS = 2;
@@ -134,22 +118,6 @@ export function normalizeWhatsAppRecipient(rawPhone: unknown): RecipientNormaliz
   };
 }
 
-export function resolveWhatsAppProvider(rawProvider?: string): ProviderResolutionResult {
-  const normalized = (rawProvider ?? '').trim().toLowerCase();
-  if (!normalized) {
-    return { ok: true, provider: 'aisensy' };
-  }
-  if (normalized === 'aisensy' || normalized === 'wanotifier') {
-    return { ok: true, provider: normalized };
-  }
-  return {
-    ok: false,
-    rawProvider: normalized,
-    errorCode: 'UNSUPPORTED_PROVIDER',
-    errorMessage: `Unsupported WHATSAPP_PROVIDER "${normalized}". Expected "aisensy" or "wanotifier".`,
-  };
-}
-
 export interface WhatsAppServiceDeps {
   getEnv?: () => Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
@@ -160,27 +128,15 @@ export interface WhatsAppServiceDeps {
   checkOptOut?: (phoneKey: string) => Promise<boolean>;
   checkConsent?: (
     phoneKey: string,
-    requireExplicitConsent: boolean,
-    recipientRole?: WhatsAppRecipientRole
+    requireExplicitConsent: boolean
   ) => Promise<{
     allowed: boolean;
     reasonCode: 'RECIPIENT_OPTED_OUT' | 'RECIPIENT_SUPPRESSED' | 'MISSING_WHATSAPP_CONSENT' | null;
     reasonMessage: string | null;
   }>;
   logAttempt?: (entry: WhatsAppMessageLogEntry) => Promise<number | null>;
-  adapters?: Partial<Record<WhatsAppProviderName, WhatsAppProviderAdapter>>;
+  sendAdapter?: (input: WhatsAppAdapterInput) => Promise<Omit<WhatsAppSendResult, 'attempts'>>;
 }
-
-const DEFAULT_ADAPTERS: Record<WhatsAppProviderName, WhatsAppProviderAdapter> = {
-  aisensy: {
-    name: 'aisensy',
-    send: sendViaAiSensy,
-  },
-  wanotifier: {
-    name: 'wanotifier',
-    send: sendViaWaNotifier,
-  },
-};
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -191,6 +147,10 @@ function maskPhone(phone: string | null): string {
   return `***${phone.slice(-4)}`;
 }
 
+/**
+ * Lead WhatsApp notification service — backed exclusively by WANotifier.
+ * Rejects Downline Leader (DL) workflows structurally; DLs use Telegram exclusively.
+ */
 export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
   const getEnv = deps.getEnv ?? (() => process.env);
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
@@ -198,34 +158,32 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
   const maxAttempts = Math.max(1, Math.trunc(deps.maxAttempts ?? DEFAULT_MAX_ATTEMPTS));
   const retryDelayMs = Math.max(0, deps.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
   const sleep = deps.sleep ?? defaultSleep;
+  const sendAdapter = deps.sendAdapter ?? sendViaWaNotifier;
+
+  // Fail closed on DB errors so opted-out Leads are never messaged during transient DB issues.
   const checkOptOut =
     deps.checkOptOut ??
     (async (phoneKey: string) => {
       if (!(process.env.DATABASE_URL || '').trim()) return false;
       try {
         return await isWhatsAppPhoneOptedOut(phoneKey);
-      } catch {
-        return false;
+      } catch (err) {
+        console.error(
+          `[WhatsApp:wanotifier] Opt-out check failed (${(err as Error).message}); blocking send conservatively.`
+        );
+        return true;
       }
     });
+
   const hasExplicitConsentChecker = Boolean(deps.checkConsent);
   const checkConsent =
     deps.checkConsent ??
-    (async (
-      phoneKey: string,
-      requireExplicitConsent: boolean,
-      recipientRole: WhatsAppRecipientRole = 'lead'
-    ) => {
+    (async (phoneKey: string, requireExplicitConsent: boolean) => {
       if (!(process.env.DATABASE_URL || '').trim()) {
         return { allowed: true, reasonCode: null, reasonMessage: null };
       }
       try {
-        return await checkWhatsAppConsentAndSuppression(
-          phoneKey,
-          requireExplicitConsent,
-          undefined,
-          recipientRole
-        );
+        return await checkWhatsAppConsentAndSuppression(phoneKey, requireExplicitConsent);
       } catch (err) {
         return {
           allowed: false,
@@ -234,6 +192,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
         };
       }
     });
+
   const logAttempt =
     deps.logAttempt ??
     (async (entry: WhatsAppMessageLogEntry) => {
@@ -244,18 +203,15 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
         return null;
       }
     });
-  const adapters: Record<WhatsAppProviderName, WhatsAppProviderAdapter> = {
-    aisensy: deps.adapters?.aisensy ?? DEFAULT_ADAPTERS.aisensy,
-    wanotifier: deps.adapters?.wanotifier ?? DEFAULT_ADAPTERS.wanotifier,
-  };
 
-  async function sendNotification<W extends WhatsAppWorkflowId>(
+  async function sendNotification<W extends LeadWhatsAppWorkflowId>(
     request: WhatsAppSendRequest<W>
   ): Promise<WhatsAppSendResult> {
     const env = getEnv();
-    const providerResolution = resolveWhatsAppProvider(env.WHATSAPP_PROVIDER);
-    if (!providerResolution.ok) {
-      console.error(`[WhatsApp] ${providerResolution.errorMessage}`);
+
+    if (isDownlineTelegramWorkflowId(request.workflow)) {
+      const errorMessage = `Downline workflow "${request.workflow}" cannot be sent over WhatsApp; Telegram is the exclusive DL channel.`;
+      console.error(`[WhatsApp:wanotifier] ${errorMessage}`);
       return {
         ok: false,
         accepted: false,
@@ -263,23 +219,22 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
         reconciliationRequired: false,
         state: 'rejected_permanent',
         retryable: false,
-        provider: providerResolution.rawProvider,
+        provider: 'wanotifier',
         workflow: request.workflow,
         recipientPhone: null,
         httpStatus: null,
         providerMessageId: null,
         providerResponse: null,
-        errorCategory: 'configuration_error',
-        errorCode: providerResolution.errorCode,
-        errorMessage: providerResolution.errorMessage,
+        errorCategory: 'invalid_request_error',
+        errorCode: 'CHANNEL_MISMATCH',
+        errorMessage,
         attempts: 0,
       };
     }
 
-    const providerName = providerResolution.provider;
-    if (!isValidWhatsAppWorkflowId(request.workflow)) {
-      const errorMessage = `Unknown WhatsApp workflow "${String(request.workflow)}".`;
-      console.error(`[WhatsApp:${providerName}] ${errorMessage}`);
+    if (!isLeadWhatsAppWorkflowId(request.workflow)) {
+      const errorMessage = `Unknown Lead WhatsApp workflow "${String(request.workflow)}".`;
+      console.error(`[WhatsApp:wanotifier] ${errorMessage}`);
       return {
         ok: false,
         accepted: false,
@@ -287,7 +242,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
         reconciliationRequired: false,
         state: 'rejected_permanent',
         retryable: false,
-        provider: providerName,
+        provider: 'wanotifier',
         workflow: request.workflow,
         recipientPhone: null,
         httpStatus: null,
@@ -303,7 +258,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
     const recipientResult = normalizeWhatsAppRecipient(request.destinationPhone);
     if (!recipientResult.ok) {
       console.warn(
-        `[WhatsApp:${providerName}] Rejected workflow="${request.workflow}": ${recipientResult.errorMessage}`
+        `[WhatsApp:wanotifier] Rejected workflow="${request.workflow}": ${recipientResult.errorMessage}`
       );
       return {
         ok: false,
@@ -312,7 +267,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
         reconciliationRequired: false,
         state: 'rejected_permanent',
         retryable: false,
-        provider: providerName,
+        provider: 'wanotifier',
         workflow: request.workflow,
         recipientPhone: null,
         httpStatus: null,
@@ -325,11 +280,14 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
       };
     }
 
-    const varValidation = validateWorkflowVariables(request.workflow, request.variables);
+    const varValidation = validateWorkflowVariables(
+      request.workflow,
+      request.variables as LeadWhatsAppWorkflowVariablesMap[W]
+    );
     if (!varValidation.ok) {
       const errorMessage = `Missing required template variable(s) for "${request.workflow}": ${varValidation.missingFields.join(', ')}.`;
       console.warn(
-        `[WhatsApp:${providerName}] Rejected workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)}: ${errorMessage}`
+        `[WhatsApp:wanotifier] Rejected workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)}: ${errorMessage}`
       );
       return {
         ok: false,
@@ -338,7 +296,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
         reconciliationRequired: false,
         state: 'rejected_permanent',
         retryable: false,
-        provider: providerName,
+        provider: 'wanotifier',
         workflow: request.workflow,
         recipientPhone: recipientResult.recipient.digits,
         httpStatus: null,
@@ -351,8 +309,9 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
       };
     }
 
-    const workflowCfg = getWorkflowTemplateConfig(request.workflow);
+    const workflowCfg = getLeadWorkflowConfig(request.workflow);
     const requiresExplicitConsent = workflowCfg.requiresExplicitConsent;
+
     if (!request.skipOptOutCheck) {
       if (await checkOptOut(recipientResult.recipient.phoneKey)) {
         const suppressedResult: WhatsAppSendResult = {
@@ -362,7 +321,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
           reconciliationRequired: false,
           state: 'suppressed_opt_out',
           retryable: false,
-          provider: providerName,
+          provider: 'wanotifier',
           workflow: request.workflow,
           recipientPhone: recipientResult.recipient.digits,
           httpStatus: null,
@@ -370,21 +329,23 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
           providerResponse: null,
           errorCategory: 'opt_out_suppressed',
           errorCode: 'RECIPIENT_OPTED_OUT',
-          errorMessage: 'Recipient has opted out of WhatsApp notifications.',
+          errorMessage: 'Recipient has opted out of WhatsApp notifications (or opt-out check failed closed).',
           attempts: 0,
         };
         console.info(
-          `[WhatsApp:${providerName}] Suppressed workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)} (opted out)`
+          `[WhatsApp:wanotifier] Suppressed workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)} (opted out)`
         );
         await logAttempt({
           jobId: request.jobId ?? null,
           jobKey: request.jobKey ?? null,
+          channel: 'whatsapp',
+          recipientRole: workflowCfg.recipientRole,
           workflow: request.workflow,
-          provider: providerName,
+          provider: 'wanotifier',
           phoneKey: recipientResult.recipient.phoneKey,
           leadId: request.leadId ?? null,
           webinarRegistrationId: request.webinarRegistrationId ?? null,
-          downlineId: request.downlineId ?? null,
+          downlineId: null,
           sentIstDate: request.sentIstDate ?? null,
           status: suppressedResult.state,
           accepted: false,
@@ -400,8 +361,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
       if (hasExplicitConsentChecker || (process.env.DATABASE_URL || '').trim()) {
         const consentCheck = await checkConsent(
           recipientResult.recipient.phoneKey,
-          requiresExplicitConsent,
-          workflowCfg.recipientRole
+          requiresExplicitConsent
         );
         if (!consentCheck.allowed) {
           const isMissingConsent = consentCheck.reasonCode === 'MISSING_WHATSAPP_CONSENT';
@@ -412,7 +372,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
             reconciliationRequired: false,
             state: isMissingConsent ? 'suppressed_no_consent' : 'suppressed_opt_out',
             retryable: false,
-            provider: providerName,
+            provider: 'wanotifier',
             workflow: request.workflow,
             recipientPhone: recipientResult.recipient.digits,
             httpStatus: null,
@@ -425,17 +385,19 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
             attempts: 0,
           };
           console.info(
-            `[WhatsApp:${providerName}] Suppressed workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)} (${blockedResult.errorCode})`
+            `[WhatsApp:wanotifier] Suppressed workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)} (${blockedResult.errorCode})`
           );
           await logAttempt({
             jobId: request.jobId ?? null,
             jobKey: request.jobKey ?? null,
+            channel: 'whatsapp',
+            recipientRole: workflowCfg.recipientRole,
             workflow: request.workflow,
-            provider: providerName,
+            provider: 'wanotifier',
             phoneKey: recipientResult.recipient.phoneKey,
             leadId: request.leadId ?? null,
             webinarRegistrationId: request.webinarRegistrationId ?? null,
-            downlineId: request.downlineId ?? null,
+            downlineId: null,
             sentIstDate: request.sentIstDate ?? null,
             status: blockedResult.state,
             accepted: false,
@@ -450,21 +412,19 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
       }
     }
 
-    const template = resolveWorkflowTemplate(request.workflow, request.variables, env);
+    const template = resolveLeadWorkflowTemplate(request.workflow, request.variables, env);
     const recipientName = (request.recipientName || '').trim() || template.defaultRecipientName;
-    const adapter = adapters[providerName];
 
     let lastResult: Omit<WhatsAppSendResult, 'attempts'> | null = null;
     let totalAttempts = 0;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       totalAttempts = attempt;
-      const current = await adapter.send({
+      const current = await sendAdapter({
         workflow: request.workflow,
         recipient: recipientResult.recipient,
         recipientName,
         template,
-        campaignNameOverride: request.campaignNameOverride,
         timeoutMs,
         fetchImpl,
         env,
@@ -493,19 +453,21 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
             ? `Transient failure after ${totalAttempts} attempt(s)`
             : 'Permanent failure';
       console.warn(
-        `[WhatsApp:${providerName}] ${label} workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)} status=${finalResult.httpStatus ?? 'none'} code=${finalResult.errorCode ?? 'none'}: ${finalResult.errorMessage ?? 'Unknown error'}`
+        `[WhatsApp:wanotifier] ${label} workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)} status=${finalResult.httpStatus ?? 'none'} code=${finalResult.errorCode ?? 'none'}: ${finalResult.errorMessage ?? 'Unknown error'}`
       );
     }
 
     await logAttempt({
       jobId: request.jobId ?? null,
       jobKey: request.jobKey ?? null,
+      channel: 'whatsapp',
+      recipientRole: workflowCfg.recipientRole,
       workflow: request.workflow,
-      provider: providerName,
+      provider: 'wanotifier',
       phoneKey: recipientResult.recipient.phoneKey,
       leadId: request.leadId ?? null,
       webinarRegistrationId: request.webinarRegistrationId ?? null,
-      downlineId: request.downlineId ?? null,
+      downlineId: null,
       sentIstDate: request.sentIstDate ?? null,
       status: finalResult.state,
       accepted: finalResult.accepted,
@@ -528,7 +490,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
 
 const defaultWhatsAppService = createWhatsAppService();
 
-export async function sendWhatsAppNotification<W extends WhatsAppWorkflowId>(
+export async function sendWhatsAppNotification<W extends LeadWhatsAppWorkflowId>(
   request: WhatsAppSendRequest<W>
 ): Promise<WhatsAppSendResult> {
   return defaultWhatsAppService.sendNotification(request);

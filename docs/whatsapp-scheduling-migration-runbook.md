@@ -1,7 +1,8 @@
 # PostgreSQL WhatsApp Scheduling Migration & Rollback Runbook
 
-**Architecture:** PostgreSQL + `GET /api/cron/run` own all reminder and follow-up schedules (`whatsapp_outbound_jobs`, `whatsapp_message_logs`, `leads`, `webinar_registrations`). Zero scheduled jobs live inside WANotifier, AiSensy, or Telegram. All calendar-day logic evaluates in `Asia/Kolkata` (IST) and stores UTC `TIMESTAMPTZ`.  
-**Revision Date:** 2026-12-19 — Target design extends the shared durable outbox with `channel` (`'whatsapp' | 'telegram'`), `recipient_role`, and `destination_ref` so Lead WhatsApp jobs (WANotifier) and DL Telegram jobs share retry, backoff, expiry, `uncertain_timeout`, and cancellation infrastructure **without** cross-role phone-keyed suppression. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).  
+**Architecture:** PostgreSQL + `GET /api/cron/run` own all reminder and follow-up schedules (`whatsapp_outbound_jobs`, `whatsapp_message_logs`, `leads`, `webinar_registrations`). Zero scheduled jobs live inside WANotifier or Telegram. All calendar-day logic evaluates in `Asia/Kolkata` (IST) and stores UTC `TIMESTAMPTZ`.  
+**AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER` selector, no AiSensy rollback).  
+**Revision Date:** 2026-12-19 — The shared durable outbox includes additive `channel` (`'whatsapp' | 'telegram'`), `recipient_role`, and `destination_ref` columns so Lead WhatsApp jobs (WANotifier) and DL Telegram jobs share retry, backoff, expiry, `uncertain_timeout`, and cancellation infrastructure **without** cross-role phone-keyed suppression. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).  
 **Related Migration Scripts:**
 - [`scripts/migrate-whatsapp-jobs.ts`](../scripts/migrate-whatsapp-jobs.ts) (`npm run db:migrate:jobs`)
 - [`scripts/migrate-whatsapp-phase1.ts`](../scripts/migrate-whatsapp-phase1.ts) (`npm run db:migrate:phase1`)
@@ -34,9 +35,9 @@
 
 ---
 
-## 2. Pre-Cutover Migration Procedure (AiSensy -> WANotifier)
+## 2. Pre-Cutover Migration Procedure (WANotifier Leads + Pending Telegram DLs)
 
-Run these steps in order with **no production provider cutover yet** (`WHATSAPP_PROVIDER` stays `"aisensy"`):
+Run these steps in order before deploying `feature/wanotifier-migration` (AiSensy is permanently retired on this branch):
 
 1. **Back Up PostgreSQL Snapshot** before running schema migrations.
 2. **Apply Additive PostgreSQL Migrations in Order (Backward-Compatible & Idempotent):**
@@ -47,33 +48,32 @@ Run these steps in order with **no production provider cutover yet** (`WHATSAPP_
    npm run db:migrate:jobs
    npm run db:migrate:phase1
    ```
-   All Phase 1 migrations use `ADD COLUMN IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`, preserve existing AiSensy history and consent data, and are safe to re-run.
-3. **Verify Compliance & Consent Backfill:**
-   - Run AiSensy verified opt-in / opt-out reconciliation if applicable (`npm run db:reconcile:consent -- --file=... --dry-run` first).
+   All additive columns (`channel`, `recipient_role`, `destination_ref`, Phase 1 columns) use `ADD COLUMN IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`, preserve historical `provider = 'aisensy'` audit records and consent data, and are safe to re-run.
+3. **Verify Compliance & Consent Backfill (One-Time Historical Import):**
+   - Run historical AiSensy verified opt-in / opt-out reconciliation if applicable (`npm run db:reconcile:consent -- --file=... --dry-run` first).
    - Confirm no legacy `NULL` consent leads were marked opted in.
-4. **Configure Environment Variables in Render (Keep `WHATSAPP_PROVIDER="aisensy"` during setup):**
-   - Set `AISENSY_NUDGE_01_CAMPAIGN`..`AISENSY_REMINDER_FINAL_DL_CAMPAIGN` if Phase 1 templates are active on AiSensy.
-   - Set `WANOTIFIER_PAYLOAD_MODE` (`custom` recommended), `WANOTIFIER_WEBHOOK_SECRET`, and the **8 target Lead/inbound** Phase 1 `WANOTIFIER_*_WEBHOOK_URL` variables (+ `PARAM_COUNT` guards). *(Current `1cc823a` validator still checks 11 until Phase 5 removes the 3 DL workflows; do **not** create DL templates in WANotifier.)*
-   - For future Telegram DL notifications (Phases 3–4), set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` (`sync: false`), `TELEGRAM_BOT_USERNAME`, and `TELEGRAM_DL_NOTIFICATIONS_ENABLED`.
+4. **Configure Environment Variables in Render:**
+   - Remove deprecated `WHATSAPP_PROVIDER`, `AISENSY_*`, and DL `WANOTIFIER_*` env vars.
+   - Set `WANOTIFIER_PAYLOAD_MODE` (`custom` recommended), `WANOTIFIER_WEBHOOK_SECRET`, and the **8 required Lead/inbound** `WANOTIFIER_*_WEBHOOK_URL` variables (+ `PARAM_COUNT` guards). Do **not** create DL templates in WANotifier.
+   - For future Telegram DL notifications (Phase 3), reserve `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` (`sync: false`), `TELEGRAM_BOT_USERNAME`, and `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"`.
    - Run config validation cleanly:
      ```bash
      npm run config:validate:wanotifier
      ```
 5. **Configure WANotifier Inbound Webhook:**
    - Point WANotifier webhook URL to `https://<your-domain>/api/webhooks/wanotifier` with `WANOTIFIER_WEBHOOK_SECRET` and events `message.received`, `contact.created`, `contact.updated`.
-6. **Cut Over Outbound Provider (Only After Live Verification):**
-   - Wait for `/api/cron/run` advisory lock to finish if active, then update `WHATSAPP_PROVIDER="wanotifier"` in Render environment variables and restart/redeploy.
-   - Keep `POST /api/webhooks/aisensy` and AiSensy credentials intact until inbound & outbound traffic stabilization is confirmed.
+6. **Deploy & Resume Cron:**
+   - Wait for any active `/api/cron/run` advisory lock to finish, deploy `feature/wanotifier-migration`, verify `GET /api/health` and live Lead webhook/outbound smoke tests, then resume cron.
 
 ---
 
-## 3. Rollback Considerations (Schema & Provider)
+## 3. Incident Recovery & Schema Safety
 
-1. **Immediate Provider Rollback (`WANOTIFIER` -> `AISENSY`):**
-   - Change `WHATSAPP_PROVIDER="aisensy"` in Render and redeploy/restart.
-   - **Zero Duplicate Guarantees:** Any message already marked `status = 'accepted'` under `provider = 'wanotifier'` inside `whatsapp_outbound_jobs` retains its `UNIQUE(job_key)` lock and legacy sent flag (`dropoff_nudge_sent` / `nudge_stage_sent` / `last_morning_reminder_date` / `reminder_24h_sent` / `reminder_1h_sent`). AiSensy **will not** resend already-accepted messages.
-2. **Database Schema Rollback Considerations:**
-   - Phase 1 columns are strictly additive (`NULL`/default-populated) and do not remove or alter existing columns; prior application code ignores them safely, so no destructive `DROP COLUMN` is required during an emergency rollback.
-   - Never drop `whatsapp_consents`, `whatsapp_opt_outs`, `webhook_events`, `whatsapp_outbound_jobs`, or `whatsapp_message_logs` during rollback.
+1. **No AiSensy Rollback / No DL WhatsApp Fallback:**
+   - Pause `/api/cron/run` during WANotifier incidents; set `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"` to pause DL Telegram notifications without affecting Leads. See [`docs/wanotifier-rollback.md`](./wanotifier-rollback.md).
+   - **Zero Duplicate Guarantees:** Any message already marked `status = 'accepted'` inside `whatsapp_outbound_jobs` retains its `UNIQUE(job_key)` lock and legacy sent flag.
+2. **Database Schema Safety:**
+   - All new columns are strictly additive (`NULL`/default-populated) and do not remove or alter historical columns.
+   - Never drop `whatsapp_consents`, `whatsapp_opt_outs`, `webhook_events`, `whatsapp_outbound_jobs`, or `whatsapp_message_logs`.
 3. **Inspect & Reconcile Uncertain Timeouts:**
    - Query `GET /api/admin/whatsapp-jobs?status=uncertain_timeout` (with Admin Bearer token) and reconcile via `POST /api/admin/whatsapp-jobs/:id/reconcile` (`confirm_sent` or `requeue_retry`).

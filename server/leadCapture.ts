@@ -1,8 +1,9 @@
 import crypto from 'crypto';
 import type { Request, Response } from 'express';
-import type { sendAiSensyTemplate } from './aisensy.ts';
-import { sendWhatsAppNotification } from './whatsapp.ts';
-import { enqueueAndDispatchWhatsAppJob } from './whatsappJobs.ts';
+import {
+  enqueueAndDispatchWhatsAppJob,
+  type TelegramSendRequest,
+} from './notificationJobs.ts';
 import {
   classifyAgeBracket,
   classifyCityTier,
@@ -21,7 +22,7 @@ import {
   WHATSAPP_CONSENT_VERSION,
   withTransaction,
 } from './db.ts';
-import { scheduleLeadNudgeSequence } from './whatsappScheduler.ts';
+import { scheduleLeadNudgeSequence } from './notificationScheduler.ts';
 
 export interface LeadCaptureDeps {
   findWhatsAppReferralByPhone?: (rawPhone: string) => Promise<string | null>;
@@ -31,12 +32,10 @@ export interface LeadCaptureDeps {
   ) => Promise<DownlineRecord | null>;
   recordConsent?: typeof recordLeadConsentAtCapture;
   withTransaction?: <T>(fn: (client: QueryRunner) => Promise<T>) => Promise<T>;
-  sendWhatsAppNotification?: typeof sendWhatsAppNotification;
   dispatchJob?: typeof enqueueAndDispatchWhatsAppJob;
+  sendTelegramNotification?: (req: TelegramSendRequest) => Promise<import('./whatsapp.ts').WhatsAppSendResult>;
   scheduleNudges?: typeof scheduleLeadNudgeSequence;
   lookupExistingNudgeAnchor?: (phoneKey: string) => Promise<string | Date | null>;
-  sendAiSensyTemplate?: typeof sendAiSensyTemplate;
-  getAlertCampaignName?: () => string;
 }
 
 /**
@@ -51,13 +50,9 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
   const findSponsorDownline = deps.findMatchingSponsorDownline ?? findMatchingSponsorDownline;
   const recordConsent = deps.recordConsent ?? recordLeadConsentAtCapture;
   const runInTx = deps.withTransaction ?? withTransaction;
-  const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
   const dispatchJob = deps.dispatchJob;
   const scheduleNudges = deps.scheduleNudges;
-  const hasExplicitNotifyMock = Boolean(deps.sendWhatsAppNotification);
   const hasExplicitTxMock = Boolean(deps.withTransaction);
-  const legacySendTemplate = deps.sendAiSensyTemplate;
-  const getAlertCampaign = deps.getAlertCampaignName;
 
   return async (req: Request, res: Response): Promise<void> => {
     const body = (req.body || {}) as Record<string, unknown>;
@@ -310,46 +305,34 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
       });
     }
 
-    if (matchedSponsor?.is_active && matchedSponsor.whatsapp_phone) {
-      if (legacySendTemplate) {
-        void legacySendTemplate({
-          campaignName: getAlertCampaign ? getAlertCampaign() : process.env.AISENSY_ALERT_CAMPAIGN || '',
-          destinationPhone: matchedSponsor.whatsapp_phone,
-          userName: matchedSponsor.member_name,
-          templateParams: [name, String(age), location],
-        });
-      } else if (dispatchJob || (!hasExplicitNotifyMock && (process.env.DATABASE_URL || '').trim())) {
+    // DL lead alerts belong exclusively to Telegram (never gated on whatsapp_phone; never sent via WhatsApp).
+    if (matchedSponsor?.is_active) {
+      if (dispatchJob || deps.sendTelegramNotification || (!hasExplicitTxMock && (process.env.DATABASE_URL || '').trim())) {
         const jobRunner = dispatchJob ?? enqueueAndDispatchWhatsAppJob;
-        void jobRunner({
-          jobKey: `downline_lead_alert:lead:${leadId}`,
-          workflow: 'downline_lead_alert',
-          destinationPhone: matchedSponsor.whatsapp_phone,
-          recipientName: matchedSponsor.member_name,
-          leadId,
-          variables: {
-            leadName: name,
-            age,
-            location,
+        void jobRunner(
+          {
+            jobKey: `downline_lead_alert:lead:${leadId}`,
+            channel: 'telegram',
+            recipientRole: 'downline',
+            workflow: 'downline_lead_alert',
+            destinationPhone: '',
+            recipientName: matchedSponsor.member_name,
+            leadId,
+            downlineId: matchedSponsor.id,
+            variables: {
+              leadName: name,
+              age,
+              location,
+            },
           },
-          campaignNameOverride: getAlertCampaign ? getAlertCampaign() : undefined,
-        }).catch((err) => {
+          {
+            sendTelegramNotification: deps.sendTelegramNotification,
+          }
+        ).catch((err) => {
           console.warn(
-            '[LeadCapture] Durable downline alert enqueue/dispatch failed:',
+            '[LeadCapture] Durable downline Telegram alert enqueue/dispatch failed:',
             (err as Error).message
           );
-        });
-      } else {
-        void notifyWhatsApp({
-          workflow: 'downline_lead_alert',
-          destinationPhone: matchedSponsor.whatsapp_phone,
-          recipientName: matchedSponsor.member_name,
-          leadId,
-          variables: {
-            leadName: name,
-            age,
-            location,
-          },
-          campaignNameOverride: getAlertCampaign ? getAlertCampaign() : undefined,
         });
       }
     }

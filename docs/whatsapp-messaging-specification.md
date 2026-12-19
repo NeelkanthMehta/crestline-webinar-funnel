@@ -1,22 +1,21 @@
 # Crestline Messaging Architecture Specification — Revised (WANotifier for Leads, Telegram for DLs)
 
 **Repository:** `NeelkanthMehta/crestline-webinar-funnel`  
-**Branch:** `feature/wanotifier-migration` (HEAD inspected: `1cc823a`)  
+**Branch:** `feature/wanotifier-migration` (post-`669ec45` refactor)  
 **Revision Date:** 2026-12-19  
 **Timezone Standard:** `Asia/Kolkata` (IST, UTC+05:30 fixed offset) for calendar-day calculations & display; UTC stored persistently in PostgreSQL (`TIMESTAMPTZ`).  
-**Current Production Provider (UNCHANGED):** `WHATSAPP_PROVIDER="aisensy"`  
-**Status Classification:** **ARCHITECTURE REVISION ONLY** — Telegram integration, channel-independent refactoring, consent-isolation fixes, and WANotifier DL scope reduction are **proposed future implementation** and have **NOT** been implemented in code or deployed.
+**AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER` selector, no AiSensy adapter/webhook/rollback).  
+**Status Classification:** **AiSensy retirement, consent isolation, security fixes, and channel-aware outbox refactoring are IMPLEMENTED on this branch.** Only **Phase 3 (Telegram Bot API adapter, verification tokens, webhook, and Admin UI controls)** and live account/PostgreSQL verification remain pending.
 
 > [!IMPORTANT]
 > **Status Legend Used Throughout This Specification**
-> - **Existing Functionality (As-Is):** Currently implemented in `server/` / `src/` / `schema.sql` on `feature/wanotifier-migration` (`1cc823a`).
-> - **Proposed Architecture (Target):** Definitive target design approved for the next implementation phases.
-> - **Required Future Implementation:** Code, schema, config, test, and deployment work not yet built.
-> - **Completed Work:** Phase 1 WhatsApp/WANotifier scaffolding previously built on this branch, plus this architecture & documentation revision.
+> - **Implemented on Branch (`feature/wanotifier-migration`):** WANotifier-only Lead WhatsApp (8 workflows in `server/leadWhatsAppWorkflows.ts`), separate DL Telegram workflow registry (`server/dlTelegramWorkflows.ts`, 3 workflows), `blocked_provider_unavailable` safe state for unconfigured Telegram jobs (never delivered or silently discarded, refused on `confirm_sent`), AiSensy retirement, consent isolation, fail-closed security fixes, regenerated `docs/wanotifier-template-migration.xlsx`, additive outbox columns (`channel`, `recipient_role`, `destination_ref`), and module renames (`leadWhatsAppWorkflows.ts`, `dlTelegramWorkflows.ts`, `notificationJobs.ts`, `notificationScheduler.ts`, `webhookUtils.ts`).
+> - **Pending Future Implementation (Phase 3):** Dedicated Crestline Telegram Bot API client, verification token flow, `POST /api/webhooks/telegram`, `dl_telegram_*` tables, and Admin UI Telegram activation controls.
+> - **Production Precaution:** Any currently live Render deployment running a pre-retirement commit may still depend on AiSensy until separate cutover verification completes.
 
 > [!WARNING]
 > **Explicit Scope Exclusions**
-> - **No Telegram bot for Leads.** Leads stay exclusively on WhatsApp via WANotifier (AiSensy retained for current production & rollback).
+> - **No Telegram bot for Leads.** Leads stay exclusively on WhatsApp via **WANotifier** (AiSensy is permanently retired — no rollback provider).
 > - **No WhatsApp fallback for Downline Leaders (DLs).** Telegram is the **exclusive** DL communication channel (both outbound and inbound). Assume every DL will install Telegram and activate the Crestline bot.
 > - **No shared DL groups or broadcast groups.** Every DL communicates with Crestline exclusively in a **private 1-to-1 bot conversation**.
 > - **No `REPLAY` or `JOIN` workflows** exist in Phase 1 (`JOIN` remains deferred to a separate future phase).
@@ -27,8 +26,8 @@
 
 | Audience | Definitive Channel | Provider / Integration | Direction | Fallback Channel | Current Production State |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Leads / Prospects** (`lead`, `inbound_contact`) | **WhatsApp** | **WANotifier Advanced** (target) | Outbound templates + inbound `[Ref:...]` / `STOP` / `START` webhook | **AiSensy** (retained until cutover accepted) | Live on **AiSensy** (`WHATSAPP_PROVIDER="aisensy"`) |
-| **Downline Leaders (DLs)** (`downline`) | **Telegram** | **Dedicated Crestline Telegram Bot** (Bot API, HTTPS webhook) | Outbound operational alerts + inbound commands/messages/replies + automated responses | **None** (no WhatsApp fallback) | Currently wired to **WhatsApp** in code (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`) — **pending migration** |
+| **Leads / Prospects** (`lead`, `inbound_contact`) | **WhatsApp** | **WANotifier Advanced** (exclusive) | Outbound templates + inbound `[Ref:...]` / `STOP` / `START` webhook | **None** (AiSensy permanently retired) | Refactored on `feature/wanotifier-migration` (live deployment not yet cut over) |
+| **Downline Leaders (DLs)** (`downline`) | **Telegram** | **Dedicated Crestline Telegram Bot** (Bot API, HTTPS webhook) | Outbound operational alerts + inbound commands/messages/replies + automated responses | **None** (no WhatsApp fallback) | Routed to `channel = 'telegram'` in outbox; Bot API pending Phase 3 (`TELEGRAM_NOT_IMPLEMENTED`) |
 
 ---
 

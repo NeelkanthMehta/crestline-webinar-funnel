@@ -1,6 +1,5 @@
-import { buildTrackedFunnelUrl } from './aisensyWebhook.ts';
+import { buildTrackedFunnelUrl } from './webhookUtils.ts';
 import {
-  checkWhatsAppConsentAndSuppression,
   type DownlineRecord,
   getPool,
   normalizePhoneKey,
@@ -10,9 +9,12 @@ import { normalizeWhatsAppRecipient, sendWhatsAppNotification } from './whatsapp
 import {
   cancelOutboundJobById,
   enqueueAndDispatchWhatsAppJob,
+  isTelegramUnavailableReason,
+  type NotificationWorkflowId,
+  recordBlockedOutboundJob,
   schedulePendingOutboundJob,
-} from './whatsappJobs.ts';
-import type { WhatsAppWorkflowId } from './whatsappTemplates.ts';
+  type TelegramSendRequest,
+} from './notificationJobs.ts';
 
 export const BUSINESS_TIMEZONE = 'Asia/Kolkata';
 const IST_OFFSET_MS = 330 * 60 * 1000;
@@ -479,6 +481,7 @@ export async function suppressPendingJobsForPhone(
   const phoneKey = normalizePhoneKey(rawPhone);
   if (!phoneKey) return 0;
 
+  // Strictly suppress Lead/inbound WhatsApp jobs only; NEVER suppress DL Telegram jobs sharing a phone.
   const res = await runner.query<{ id: number }>(
     `UPDATE whatsapp_outbound_jobs
      SET status = 'suppressed',
@@ -487,6 +490,8 @@ export async function suppressPendingJobsForPhone(
          locked_at = NULL,
          updated_at = NOW()
      WHERE phone_key = $1
+       AND channel = 'whatsapp'
+       AND recipient_role IN ('lead', 'inbound_contact')
        AND status IN ('pending', 'failed_retryable')
      RETURNING id`,
     [phoneKey, reason.slice(0, 200)]
@@ -507,6 +512,11 @@ export interface BookingNotificationLead {
 export interface BookingNotificationDeps {
   runner?: QueryRunner;
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
+  sendTelegramNotification?: (req: TelegramSendRequest) => Promise<import('./whatsapp.ts').WhatsAppSendResult>;
+  checkDownlineTelegramEligible?: (
+    dl: DownlineRecord,
+    runner: QueryRunner
+  ) => Promise<{ allowed: boolean; reasonCode: string | null; reasonMessage: string | null }>;
   getNowMs?: () => number;
 }
 
@@ -525,13 +535,16 @@ export async function loadActiveDownlineForNotification(
 }
 
 /**
- * Evaluates independent DL WhatsApp consent:
- * - Being active in `downlines` (`is_active = TRUE`) NEVER implies WhatsApp consent.
- * - Lead consent NEVER substitutes for DL consent (`recipientRole = 'downline'`).
+ * Evaluates DL Telegram notification eligibility.
+ * Telegram is the EXCLUSIVE DL channel (no WhatsApp fallback, and Lead WhatsApp consent
+ * NEVER substitutes for DL Telegram verification/activation).
+ *
+ * Until Phase 3 implements `dl_telegram_accounts` & bot verification, this returns
+ * `TELEGRAM_NOT_CONFIGURED` conservatively unless a test/caller injects a checker.
  */
-export async function isDownlineConsentEligible(
+export async function isDownlineTelegramEligible(
   dl: DownlineRecord | null | undefined,
-  runner: QueryRunner = getPool()
+  _runner: QueryRunner = getPool()
 ): Promise<{
   allowed: boolean;
   reasonCode: string | null;
@@ -544,29 +557,12 @@ export async function isDownlineConsentEligible(
       reasonMessage: 'Responsible downline is missing or inactive.',
     };
   }
-  const dlPhoneCheck = normalizeWhatsAppRecipient(dl.whatsapp_phone);
-  if (!dlPhoneCheck.ok) {
-    return {
-      allowed: false,
-      reasonCode: 'INVALID_RECIPIENT_PHONE',
-      reasonMessage: dlPhoneCheck.errorMessage,
-    };
-  }
-  if (dl.whatsapp_opt_out) {
-    return {
-      allowed: false,
-      reasonCode: 'RECIPIENT_OPTED_OUT',
-      reasonMessage: 'Downline leader has opted out of WhatsApp notifications.',
-    };
-  }
-  if (dl.whatsapp_opt_in === false) {
-    return {
-      allowed: false,
-      reasonCode: 'MISSING_WHATSAPP_CONSENT',
-      reasonMessage: 'Downline leader declined WhatsApp notifications.',
-    };
-  }
-  return checkWhatsAppConsentAndSuppression(dl.whatsapp_phone, true, runner, 'downline');
+  return {
+    allowed: false,
+    reasonCode: 'TELEGRAM_NOT_CONFIGURED',
+    reasonMessage:
+      'Telegram bot activation/verification is pending Phase 3 implementation; DL notifications never fall back to WhatsApp.',
+  };
 }
 
 export async function handlePostBookingNotifications(
@@ -664,33 +660,27 @@ export async function handlePostBookingNotifications(
     leadConfirmed = leadConfirmOutcome.finalStatus === 'accepted';
   }
 
-  // 3. Responsible DL booking confirmation (resolved strictly from actual downline assignment; checked independently)
+  // 3. Responsible DL booking confirmation (EXCLUSIVE Telegram channel; NEVER WhatsApp/WANotifier)
   const dl = await loadActiveDownlineForNotification(input.downlineId, runner);
+  const checkDlTelegram = deps.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
   if (!dl) {
     console.warn(
       `[BookingConfirmation] No active responsible DL resolved for lead=${input.lead.id} (downlineId=${input.downlineId ?? 'none'}, ${input.bookingKeySuffix}); skipping DL confirmation safely.`
     );
   } else {
-    const dlPhoneCheck = normalizeWhatsAppRecipient(dl.whatsapp_phone);
-    if (!dlPhoneCheck.ok) {
-      console.warn(
-        `[BookingConfirmation] Responsible DL id=${dl.id} (${dl.sponsor_code}) has invalid WhatsApp number; skipping DL confirmation safely.`
-      );
-    } else {
-      const dlConsent = await isDownlineConsentEligible(dl, runner);
-      if (!dlConsent.allowed) {
-        console.info(
-          `[BookingConfirmation] Responsible DL id=${dl.id} (${dl.sponsor_code}) suppressed (${dlConsent.reasonCode || 'MISSING_WHATSAPP_CONSENT'}); skipping DL confirmation safely.`
-        );
-      } else {
-        const cleanEmail = (input.lead.email || '').trim();
-        const participantEmail =
-          cleanEmail && !cleanEmail.endsWith('@crestline-lead.local') ? cleanEmail : 'Not provided';
-        const dlConfirmOutcome = await enqueueAndDispatchWhatsAppJob(
+    const dlEligibility = await checkDlTelegram(dl, runner);
+    const cleanEmail = (input.lead.email || '').trim();
+    const participantEmail =
+      cleanEmail && !cleanEmail.endsWith('@crestline-lead.local') ? cleanEmail : 'Not provided';
+    if (!dlEligibility.allowed) {
+      if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+        await recordBlockedOutboundJob(
           {
             jobKey: `crestline_booking_confirmation_dl:dl:${dl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
+            channel: 'telegram',
+            recipientRole: 'downline',
             workflow: 'crestline_booking_confirmation_dl',
-            destinationPhone: dl.whatsapp_phone,
+            destinationPhone: '',
             recipientName: dl.member_name || dl.sponsor_code || 'Partner',
             leadId: input.lead.id,
             webinarRegistrationId: input.webinarRegistrationId ?? null,
@@ -708,15 +698,55 @@ export async function handlePostBookingNotifications(
               bookingRef: input.bookingRef,
               downlineId: dl.id,
             },
+            reasonCode: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+            reasonMessage:
+              dlEligibility.reasonMessage ||
+              'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
           },
-          {
-            runner,
-            sendWhatsAppNotification: deps.sendWhatsAppNotification,
-            getNowMs: deps.getNowMs,
-          }
-        );
-        dlConfirmed = dlConfirmOutcome.finalStatus === 'accepted';
+          runner
+        ).catch((err) => {
+          console.warn(
+            `[BookingConfirmation] Failed to record blocked Telegram job for DL id=${dl.id}:`,
+            (err as Error).message
+          );
+        });
       }
+      console.info(
+        `[BookingConfirmation] Responsible DL id=${dl.id} (${dl.sponsor_code}) skipped (${dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED'}); no WhatsApp fallback.`
+      );
+    } else {
+      const dlConfirmOutcome = await enqueueAndDispatchWhatsAppJob(
+        {
+          jobKey: `crestline_booking_confirmation_dl:dl:${dl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
+          channel: 'telegram',
+          recipientRole: 'downline',
+          workflow: 'crestline_booking_confirmation_dl',
+          destinationPhone: '',
+          recipientName: dl.member_name || dl.sponsor_code || 'Partner',
+          leadId: input.lead.id,
+          webinarRegistrationId: input.webinarRegistrationId ?? null,
+          downlineId: dl.id,
+          variables: {
+            participantName: input.lead.name,
+            participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
+            participantEmail,
+            eventName: input.eventName,
+            eventDateTime,
+            bookingRef: input.bookingRef,
+          },
+          metadata: {
+            bookingType: input.bookingType,
+            bookingRef: input.bookingRef,
+            downlineId: dl.id,
+          },
+        },
+        {
+          runner,
+          sendTelegramNotification: deps.sendTelegramNotification,
+          getNowMs: deps.getNowMs,
+        }
+      );
+      dlConfirmed = dlConfirmOutcome.finalStatus === 'accepted';
     }
   }
 
@@ -735,7 +765,8 @@ export async function handlePostBookingNotifications(
         webinarRegistrationId: input.webinarRegistrationId ?? null,
         webinarId: input.webinarId ?? null,
       },
-      runner
+      runner,
+      { checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible }
     );
   }
 
@@ -759,7 +790,10 @@ export async function scheduleBookingReminders(
     webinarRegistrationId?: number | null;
     webinarId?: string | null;
   },
-  runner: QueryRunner = getPool()
+  runner: QueryRunner = getPool(),
+  options: {
+    checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
+  } = {}
 ): Promise<number> {
   const eventIso =
     input.eventStartUtc instanceof Date
@@ -873,44 +907,38 @@ export async function scheduleBookingReminders(
     }
   }
 
-  // Schedule final 60-minute DL reminder independently (requires valid DL consent)
+  // Schedule final 60-minute DL reminder strictly on Telegram (NO WhatsApp fallback)
+  const checkDlTelegram = options.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
   if (plan.final60m && input.downline && input.downline.is_active) {
-    const dlPhoneCheck = normalizeWhatsAppRecipient(input.downline.whatsapp_phone);
-    if (!dlPhoneCheck.ok) {
-      console.warn(
-        `[ReminderSchedule] Skipping DL 60-min reminder for downline=${input.downline.id}: invalid WhatsApp phone.`
+    const dlEligibility = await checkDlTelegram(input.downline, runner);
+    const dlJobKey =
+      input.bookingType === 'cal_id'
+        ? `crestline_reminder_final_dl:dl:${input.downline.id}:lead:${input.lead.id}:cal:${startEpochSec}`
+        : `crestline_reminder_final_dl:dl:${input.downline.id}:webinar:${input.webinarId || 'occ'}:${startEpochSec}`;
+    const dlJoinUrl =
+      input.bookingType === 'webinar_gg'
+        ? sanitizeDlWebinarJoinUrl(input.dlJoinUrl || input.leadJoinUrl)
+        : input.dlJoinUrl || input.leadJoinUrl;
+
+    let participantCount = 1;
+    if (input.bookingType === 'webinar_gg' && input.webinarId) {
+      participantCount = await countConfirmedWebinarParticipantsForDownline(
+        input.downline.id,
+        input.webinarId,
+        runner
       );
-    } else {
-      const dlConsent = await isDownlineConsentEligible(input.downline, runner);
-      if (!dlConsent.allowed) {
-        console.info(
-          `[ReminderSchedule] Skipping DL 60-min reminder for downline=${input.downline.id}: ${dlConsent.reasonCode || 'MISSING_WHATSAPP_CONSENT'}.`
-        );
-      } else {
-        const dlJobKey =
-          input.bookingType === 'cal_id'
-            ? `crestline_reminder_final_dl:dl:${input.downline.id}:lead:${input.lead.id}:cal:${startEpochSec}`
-            : `crestline_reminder_final_dl:dl:${input.downline.id}:webinar:${input.webinarId || 'occ'}:${startEpochSec}`;
-        const dlJoinUrl =
-          input.bookingType === 'webinar_gg'
-            ? sanitizeDlWebinarJoinUrl(input.dlJoinUrl || input.leadJoinUrl)
-            : input.dlJoinUrl || input.leadJoinUrl;
+      if (participantCount < 1) participantCount = 1;
+    }
 
-        let participantCount = 1;
-        if (input.bookingType === 'webinar_gg' && input.webinarId) {
-          participantCount = await countConfirmedWebinarParticipantsForDownline(
-            input.downline.id,
-            input.webinarId,
-            runner
-          );
-          if (participantCount < 1) participantCount = 1;
-        }
-
-        const insertedDl = await schedulePendingOutboundJob(
+    if (!dlEligibility.allowed) {
+      if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+        await recordBlockedOutboundJob(
           {
             jobKey: dlJobKey,
+            channel: 'telegram',
+            recipientRole: 'downline',
             workflow: 'crestline_reminder_final_dl',
-            destinationPhone: input.downline.whatsapp_phone,
+            destinationPhone: '',
             recipientName: input.downline.member_name || input.downline.sponsor_code || 'Partner',
             leadId: input.bookingType === 'cal_id' ? input.lead.id : null,
             webinarRegistrationId:
@@ -930,11 +958,53 @@ export async function scheduleBookingReminders(
               eventStartUtc: eventIso,
               downlineId: input.downline.id,
             },
+            reasonCode: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+            reasonMessage:
+              dlEligibility.reasonMessage ||
+              'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
           },
           runner
-        );
-        if (insertedDl) scheduled += 1;
+        ).catch((err) => {
+          console.warn(
+            `[ReminderSchedule] Failed to record blocked Telegram reminder job for downline=${input.downline!.id}:`,
+            (err as Error).message
+          );
+        });
       }
+      console.info(
+        `[ReminderSchedule] Skipping DL 60-min Telegram reminder for downline=${input.downline.id}: ${dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED'}.`
+      );
+    } else {
+      const insertedDl = await schedulePendingOutboundJob(
+        {
+          jobKey: dlJobKey,
+          channel: 'telegram',
+          recipientRole: 'downline',
+          workflow: 'crestline_reminder_final_dl',
+          destinationPhone: '',
+          recipientName: input.downline.member_name || input.downline.sponsor_code || 'Partner',
+          leadId: input.bookingType === 'cal_id' ? input.lead.id : null,
+          webinarRegistrationId:
+            input.bookingType === 'webinar_gg' ? (input.webinarRegistrationId ?? null) : null,
+          downlineId: input.downline.id,
+          scheduledFor: plan.final60m.scheduledForUtc,
+          expiresAt: plan.final60m.expiresAtUtc,
+          variables: {
+            eventDate,
+            eventTime,
+            participantCount: String(participantCount),
+            joinUrl: dlJoinUrl,
+          },
+          metadata: {
+            bookingType: input.bookingType,
+            webinarId: input.webinarId ?? null,
+            eventStartUtc: eventIso,
+            downlineId: input.downline.id,
+          },
+        },
+        runner
+      );
+      if (insertedDl) scheduled += 1;
     }
   }
 
@@ -984,7 +1054,7 @@ export async function cancelBookingRemindersForLead(
            updated_at = NOW()
        WHERE webinar_registration_id = $1
          AND workflow = ANY($3::text[])
-         AND status IN ('pending', 'failed_retryable')
+         AND status IN ('pending', 'failed_retryable', 'blocked_provider_unavailable')
          AND workflow <> 'crestline_reminder_final_dl'
        RETURNING id`,
       [options.webinarRegistrationId, reason.slice(0, 200), [...ALL_REMINDER_WORKFLOWS]]
@@ -1000,7 +1070,7 @@ export async function cancelBookingRemindersForLead(
            updated_at = NOW()
        WHERE lead_id = $1
          AND workflow = ANY($3::text[])
-         AND status IN ('pending', 'failed_retryable')
+         AND status IN ('pending', 'failed_retryable', 'blocked_provider_unavailable')
        RETURNING id`,
       [leadId, reason.slice(0, 200), [...ALL_REMINDER_WORKFLOWS]]
     );
@@ -1025,7 +1095,7 @@ export async function cancelBookingRemindersForLead(
          WHERE downline_id = $1
            AND workflow = 'crestline_reminder_final_dl'
            AND job_key LIKE $2
-           AND status IN ('pending', 'failed_retryable')
+           AND status IN ('pending', 'failed_retryable', 'blocked_provider_unavailable')
          RETURNING id`,
         [
           options.downlineId,
@@ -1234,7 +1304,8 @@ export async function rescheduleWebinarRegistrationAndReminders(
       webinarRegistrationId: input.registrationId,
       webinarId: input.webinarId,
     },
-    runner
+    runner,
+    { checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible }
   );
 
   return { cancelledJobs, scheduledJobs };
@@ -1281,10 +1352,10 @@ export async function cancelAllRemindersForWorkflowCheck(
   return cancelOutboundJobById(jobId, reason, runner, 'cancelled');
 }
 
-export function isMorningReminderWorkflow(workflow: WhatsAppWorkflowId): boolean {
+export function isMorningReminderWorkflow(workflow: NotificationWorkflowId | string): boolean {
   return workflow === 'crestline_reminder_booking' || workflow === 'crestline_reminder_event_day';
 }
 
-export function isNudgeWorkflow(workflow: WhatsAppWorkflowId): boolean {
+export function isNudgeWorkflow(workflow: NotificationWorkflowId | string): boolean {
   return (NUDGE_WORKFLOWS as readonly string[]).includes(workflow);
 }

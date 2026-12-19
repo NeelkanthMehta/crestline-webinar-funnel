@@ -5,7 +5,7 @@
 **Date:** 2026-12-18 (Revised: **2026-12-19** — Lead WA vs DL Telegram Isolation)
 
 > [!IMPORTANT]
-> **2026-12-19 Architecture Revision:** Downline Leader (DL) operational communications are moving exclusively to a dedicated **Crestline Telegram bot** (no WhatsApp fallback). Lead WhatsApp consent and DL Telegram activation/preference/opt-out must be completely separate state machines. The current codebase (`1cc823a`) still has shared phone-keyed WhatsApp consent/opt-out side effects documented in Section 3 below — **those must be remediated in Phase 1 implementation.** See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
+> **2026-12-19 AiSensy Retirement & Consent Isolation Update:** Downline Leader (DL) operational communications are routed exclusively to the **Telegram channel** (bot pending Phase 3; no WhatsApp fallback). On `feature/wanotifier-migration`, cross-role phone-keyed WhatsApp cascades in `recordWhatsAppOptOut()`, `clearWhatsAppOptOut()`, `recordDownlineConsent()` (deprecated), `checkWhatsAppConsentAndSuppression()`, and `suppressPendingJobsForPhone()` have been removed, and `checkOptOut` now fails closed on DB errors. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
 
 ---
 
@@ -24,12 +24,10 @@
    - Added `whatsapp_consents` keyed by normalized 10-digit `phone_key` storing `opt_in_status` (`TRUE` / `FALSE` / `NULL` for unknown), `consent_at`, `consent_source`, `consent_version`, `consent_text`, `opt_out_at`, `suppressed`, `suppression_reason`, and `suppressed_at`.
    - Extended `leads` with `whatsapp_consent_source`, `whatsapp_consent_version`, `whatsapp_consent_text`, and `whatsapp_suppressed`, synchronized alongside `whatsapp_opt_in`, `whatsapp_opt_in_at`, `whatsapp_opt_out`, `whatsapp_opt_out_at`, and `whatsapp_opt_outs`.
 
-3. **Central & Route-Level Send Enforcement (`server/whatsapp.ts`, `server/whatsappScheduler.ts`, `server/cronJobs.ts`)**
-   - **Marketing Workflows** (`crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, `crestline_nudge_03_action`, and legacy `video_dropoff_nudge`) **require explicit opt-in consent (`TRUE`)** and are **blocked** whenever opted out, suppressed, declined (`FALSE`), or unknown (`NULL`).
-   - **Utility Prospect Booking & Reminder Workflows** (`crestline_booking_confirmation_lead`, `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`, and legacy `booking_confirmed`/`session_reminder`) also preserve the **explicit opt-in (`TRUE`) + opt-out/suppression** requirement cleanly (we never weaken consent checks for transactional messages).
-3. **Downline Leader (DL) Notifications (As-Is on `1cc823a` — Superseded by Telegram Target Architecture):**
-     - Currently (`1cc823a`), `downline_lead_alert`, `crestline_booking_confirmation_dl`, and `crestline_reminder_final_dl` set `requiresExplicitConsent: true` (`recipientRole = 'downline'`) and evaluate consent from `downlines.whatsapp_opt_in = TRUE` or non-lead `whatsapp_consents` records (`admin_verified_dl_opt_in`, `partner_onboarding`, `dl_opt_in_form`, or `inbound_whatsapp_start`).
-     - **Target architecture:** Replace DL WhatsApp consent completely with **DL Telegram activation, verification & notification preference state** in `dl_telegram_accounts`. The `/admin` Downlines `WA`/`STOP` checkbox will be replaced by Telegram verification/status controls in Phase 3.
+3. **Central & Route-Level Send Enforcement (`server/whatsapp.ts`, `server/notificationScheduler.ts`, `server/cronJobs.ts`)**
+   - **Marketing Workflows** (`crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, `crestline_nudge_03_action`) **require explicit opt-in consent (`TRUE`)** and are **blocked** whenever opted out, suppressed, declined (`FALSE`), or unknown (`NULL`).
+   - **Utility Prospect Booking & Reminder Workflows** (`crestline_booking_confirmation_lead`, `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`) also preserve the **explicit opt-in (`TRUE`) + opt-out/suppression** requirement cleanly.
+   - **Downline Leader (DL) Notifications (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`):** Structurally blocked on WhatsApp (`CHANNEL_MISMATCH`) and routed exclusively to `channel = 'telegram'` (pending Phase 3 bot implementation with `dl_telegram_accounts`). The deprecated `recordDownlineConsent()` no longer reads or writes WhatsApp consent/opt-out tables.
    - **`funnel_link_reply`** enforces recipient-level opt-out and suppression checks without requiring prior web form opt-in (one-time utility reply inside a user-initiated chat).
    - Receiving a `STOP` webhook or `"unsubscribed"` event immediately sets opt-out/suppression and **cancels/suppresses all pending and retryable jobs** in `whatsapp_outbound_jobs` (`suppressPendingJobsForPhone()`).
    - No `REPLAY` or `JOIN` keyword workflows exist in Phase 1 (`JOIN` is deferred to Phase 2).
@@ -67,17 +65,17 @@ Before cutting production traffic over to WANotifier, the business owner should 
 
 ---
 
-## 3. Shared Phone-Keyed Consent Risks Found in Existing Code (`1cc823a`) — Required Phase 1 Fixes
+## 3. Shared Phone-Keyed Consent Bugs — Remediated on `feature/wanotifier-migration` (2026-12-19)
 
-Code inspection on 2026-12-19 confirmed the following cross-role contamination bugs in the current shared `phone_key` WhatsApp design (to be fixed when moving DLs to Telegram):
+The cross-role contamination bugs discovered in the 2026-12-19 audit have been **fixed in code** on `feature/wanotifier-migration` (items 1–7 below; historical note retained for audit traceability):
 
-1. **`recordWhatsAppOptOut()` (`server/db.ts:765-833`):** Updates both `leads` AND `downlines` sharing a phone number — a Lead `STOP` disables the DL row too (and also runs via `syncProviderContactSubscription()` and `reconcileAiSensyConsents()`).
-2. **`clearWhatsAppOptOut()` (`server/db.ts:838-897`):** On inbound WhatsApp `START`/`RESTART`, updates both `leads` AND `downlines` (`OR whatsapp_opt_in IS DISTINCT FROM TRUE`), silently opting in previously unconsented DLs.
-3. **`recordDownlineConsent()` (`server/db.ts:951-969`):** Overwrites `whatsapp_consents.consent_source` to `'admin_verified_dl_opt_in'` on a shared `phone_key` row, breaking Lead consent checks (`!DL_ONLY_CONSENT_SOURCES.has(source)`).
-4. **`recordLeadConsentAtCapture()` (`server/db.ts:1070-1195`):** Writes/overwrites the shared `whatsapp_consents` row keyed solely by `phone_key` (an unchecked Lead form submit can overwrite `opt_in_status = FALSE`).
-5. **`checkWhatsAppConsentAndSuppression()` (`server/db.ts:1271-1414`):** `'inbound_whatsapp_start'` is in neither `LEAD_ONLY_CONSENT_SOURCES` nor `DL_ONLY_CONSENT_SOURCES`, so a single WhatsApp `START` passes both role checks.
-6. **`suppressPendingJobsForPhone()` (`server/whatsappScheduler.ts:474-495`):** Suppresses **all** pending jobs matching `phone_key = $1` with no `channel` or `workflow` filter.
-7. **`checkOptOut` fail-open (`server/whatsapp.ts:207-209`):** Catches DB errors and returns `false` (allowing sends), unlike `checkConsent` which fails closed.
+1. **`recordWhatsAppOptOut()` (`server/db.ts`):** Removed `UPDATE downlines` cascade — Lead `STOP` now affects Lead WhatsApp only.
+2. **`clearWhatsAppOptOut()` (`server/db.ts`):** Removed `UPDATE downlines` cascade — Lead `START`/`RESTART` never opts in DLs.
+3. **`recordDownlineConsent()` (`server/db.ts`):** Deprecated; no longer reads or writes `whatsapp_consents` or `whatsapp_opt_outs`.
+4. **`recordLeadConsentAtCapture()` (`server/db.ts`):** Scoped strictly to Lead WhatsApp capture.
+5. **`checkWhatsAppConsentAndSuppression()` (`server/db.ts`):** Immediately rejects `recipientRole === 'downline'` with `{ allowed: false, reasonCode: 'MISSING_WHATSAPP_CONSENT' }`.
+6. **`suppressPendingJobsForPhone()` (`server/notificationScheduler.ts`):** Scoped strictly to `channel = 'whatsapp' AND recipient_role IN ('lead', 'inbound_contact')`.
+7. **`checkOptOut` fail-closed (`server/whatsapp.ts`):** DB errors now return `true` (suppressed) instead of `false`.
 
 ### Target `/stop` and `/start` Rules (Post-Revision)
 - **Lead WhatsApp (`WANotifier`):** `STOP` opts out Lead WA only and suppresses only Lead WA jobs; `START`/`RESTART` updates Lead WA only.

@@ -122,17 +122,22 @@ interface WhatsAppDeliveryStages {
   messageDelivered: null;
   messageRead: null;
   messageFailed: boolean;
+  blockedUnavailable?: boolean;
   reconciliationRequired: boolean;
-  reconciliationSource: 'wanotifier_dashboard_logs' | 'aisensy_dashboard' | null;
+  reconciliationSource: 'wanotifier_dashboard_logs' | 'telegram_bot_api' | 'historical_aisensy' | null;
   honestSummary: string;
 }
 
 interface WhatsAppJobRow {
   id: number;
   job_key: string;
+  channel?: 'whatsapp' | 'telegram' | string;
+  recipient_role?: 'lead' | 'inbound_contact' | 'downline' | string;
   workflow: string;
   lead_id: number | null;
+  downline_id?: number | null;
   masked_phone: string;
+  destination_ref?: string | null;
   provider: string | null;
   provider_message_id: string | null;
   status: string;
@@ -271,6 +276,7 @@ export default function AdminDashboard({
     message: string;
   } | null>(null);
   const [whatsappJobs, setWhatsappJobs] = useState<WhatsAppJobRow[]>([]);
+  const [telegramIntegrationStatus, setTelegramIntegrationStatus] = useState<string>('pending_phase_3');
   const [whatsappReconcileFeedback, setWhatsappReconcileFeedback] = useState<string>('');
   const [reconcilingJobId, setReconcilingJobId] = useState<number | null>(null);
 
@@ -394,8 +400,14 @@ export default function AdminDashboard({
         }
       }
       if (whatsappJobsRes.ok) {
-        const wJson = (await whatsappJobsRes.json()) as { jobs?: WhatsAppJobRow[] };
+        const wJson = (await whatsappJobsRes.json()) as {
+          jobs?: WhatsAppJobRow[];
+          reconciliationPolicy?: { telegramIntegrationStatus?: string };
+        };
         setWhatsappJobs(wJson.jobs || []);
+        if (wJson.reconciliationPolicy?.telegramIntegrationStatus) {
+          setTelegramIntegrationStatus(wJson.reconciliationPolicy.telegramIntegrationStatus);
+        }
       }
     } catch (err) {
       setDataError((err as Error).message || 'Error loading analytics.');
@@ -2920,15 +2932,15 @@ export default function AdminDashboard({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
-                      WhatsApp Outbox &amp; Delivery Status Reconciliation
+                      Notification Outbox &amp; Delivery Status Reconciliation
                     </h2>
                     <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
-                      WANotifier webhooks cover <span className="font-mono">message.received</span>,{' '}
-                      <span className="font-mono">contact.created</span>, and{' '}
-                      <span className="font-mono">contact.updated</span> only. HTTP 2xx reflects
-                      provider acceptance—never sent, delivered, or read confirmation. Reconcile
-                      final delivery outcomes in WANotifier Dashboard &rarr; Analytics &amp; Reports
-                      &rarr; Notifications.
+                      Lead WhatsApp uses WANotifier (<span className="font-mono">message.received</span>,{' '}
+                      <span className="font-mono">contact.created</span>,{' '}
+                      <span className="font-mono">contact.updated</span> webhooks only; HTTP 2xx reflects
+                      provider acceptance, never sent/delivered/read confirmation). Private DL Telegram
+                      notifications are blocked safely in <span className="font-mono">blocked_provider_unavailable</span>{' '}
+                      until Phase 3 Telegram integration ships (never sent via WhatsApp or marked delivered).
                     </p>
                   </div>
                   <button
@@ -2947,9 +2959,19 @@ export default function AdminDashboard({
                   </div>
                 )}
 
+                {whatsappJobs.some((j) => j.status === 'blocked_provider_unavailable') && (
+                  <div className="text-xs rounded-none px-4 py-2.5 border border-[#854d0e]/40 bg-[#fefce8] text-[#854d0e]">
+                    {whatsappJobs.filter((j) => j.status === 'blocked_provider_unavailable').length}{' '}
+                    private DL Telegram notification(s) are currently retained in{' '}
+                    <span className="font-mono font-semibold">blocked_provider_unavailable</span>{' '}
+                    state pending Phase 3 Telegram Bot API setup. They have not been delivered and
+                    never fall back to WhatsApp.
+                  </div>
+                )}
+
                 {whatsappJobs.length === 0 ? (
                   <p className="text-xs text-[var(--color-text-muted)] py-3">
-                    No WhatsApp outbound jobs recorded yet.
+                    No outbound notification jobs recorded yet.
                   </p>
                 ) : (
                   <div className="overflow-x-auto border border-[var(--color-border-hairline)]">
@@ -2975,24 +2997,40 @@ export default function AdminDashboard({
                               className="border-b border-[var(--color-border-hairline)] last:border-b-0"
                             >
                               <td className="py-2.5 px-3">
-                                <div className="font-mono text-[var(--color-text-primary)]">
-                                  {job.workflow}
+                                <div className="flex items-center gap-1.5 font-mono text-[var(--color-text-primary)]">
+                                  <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)]">
+                                    {job.channel === 'telegram' ? 'TG' : 'WA'}
+                                  </span>
+                                  <span>{job.workflow}</span>
                                 </div>
                                 <div className="text-[11px] text-[var(--color-text-muted)] font-mono">
-                                  {job.masked_phone} · {job.provider || 'unassigned'}
+                                  {job.channel === 'telegram'
+                                    ? `DL #${job.downline_id ?? '?'}`
+                                    : job.masked_phone}{' '}
+                                  · {job.provider || 'unassigned'}
                                 </div>
                               </td>
                               <td className="py-2.5 px-3 font-mono">
-                                {s.requestAttempted ? `Yes (${job.attempts})` : 'Suppressed'}
+                                {s.blockedUnavailable
+                                  ? 'Blocked (0)'
+                                  : job.status === 'cancelled'
+                                    ? 'Cancelled'
+                                    : s.requestAttempted
+                                      ? `Yes (${job.attempts})`
+                                      : job.status === 'pending'
+                                        ? 'Pending'
+                                        : 'Suppressed'}
                               </td>
                               <td className="py-2.5 px-3 font-mono">
-                                {s.providerAccepted === true
-                                  ? 'Accepted'
-                                  : s.providerAccepted === false
-                                    ? 'No'
-                                    : job.status === 'uncertain_timeout'
-                                      ? 'Uncertain'
-                                      : 'Pending'}
+                                {s.blockedUnavailable
+                                  ? 'Unavailable'
+                                  : s.providerAccepted === true
+                                    ? 'Accepted'
+                                    : s.providerAccepted === false
+                                      ? 'No'
+                                      : job.status === 'uncertain_timeout'
+                                        ? 'Uncertain'
+                                        : 'Pending'}
                               </td>
                               <td className="py-2.5 px-3 text-[var(--color-text-muted)]">
                                 {s.messageSent === 'confirmed_manual'
@@ -3005,10 +3043,12 @@ export default function AdminDashboard({
                               <td className="py-2.5 px-3 text-[var(--color-text-muted)]">
                                 Unverified
                               </td>
-                              <td className="py-2.5 px-3 font-mono text-[var(--color-error)]">
-                                {s.messageFailed
-                                  ? job.last_error_code || job.status
-                                  : '—'}
+                              <td className={`py-2.5 px-3 font-mono ${s.blockedUnavailable ? 'text-[#854d0e]' : 'text-[var(--color-error)]'}`}>
+                                {s.blockedUnavailable
+                                  ? job.last_error_code || 'TELEGRAM_NOT_IMPLEMENTED'
+                                  : s.messageFailed
+                                    ? job.last_error_code || job.status
+                                    : '—'}
                               </td>
                               <td className="py-2.5 px-3 text-right">
                                 {job.status === 'uncertain_timeout' ? (
@@ -3034,6 +3074,25 @@ export default function AdminDashboard({
                                       Retry
                                     </button>
                                   </div>
+                                ) : job.status === 'blocked_provider_unavailable' ? (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      reconcilingJobId === job.id ||
+                                      telegramIntegrationStatus === 'pending_phase_3'
+                                    }
+                                    onClick={() =>
+                                      void handleReconcileWhatsappJob(job.id, 'requeue_retry')
+                                    }
+                                    className="px-2 py-1 border border-[var(--color-border-hairline)] hover:border-[var(--color-brand-black)] disabled:opacity-50 disabled:cursor-not-allowed text-[11px] font-semibold cursor-pointer"
+                                    title={
+                                      telegramIntegrationStatus === 'pending_phase_3'
+                                        ? 'Requeue unlocks once Phase 3 Telegram Bot API is operational'
+                                        : 'Requeue for Telegram delivery'
+                                    }
+                                  >
+                                    Requeue
+                                  </button>
                                 ) : (
                                   <span className="text-[var(--color-text-muted)]">—</span>
                                 )}

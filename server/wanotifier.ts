@@ -1,3 +1,4 @@
+import { isLeadWhatsAppWorkflowId } from './leadWhatsAppWorkflows.ts';
 import type { WhatsAppAdapterInput, WhatsAppSendResult } from './whatsapp.ts';
 import { postProviderJson } from './whatsappHttp.ts';
 
@@ -12,6 +13,11 @@ function splitRecipientName(fullName: string): { firstName: string; lastName: st
     firstName: parts[0],
     lastName: parts.slice(1).join(' '),
   };
+}
+
+function isLocalHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1';
 }
 
 function buildPermanentConfigError(
@@ -99,8 +105,6 @@ function buildWaNotifierRequestBody(
     };
   }
 
-  // Default format in WANotifier uses template-specific generated keys under `data` and `recipients`.
-  // Default-format keys must match the exact dashboard schema and are not interchangeable across templates.
   if (paramCount > 0 && (!varKeys || varKeys.length === 0)) {
     return {
       ok: false,
@@ -144,6 +148,15 @@ function buildWaNotifierRequestBody(
 export async function sendViaWaNotifier(
   input: WhatsAppAdapterInput
 ): Promise<Omit<WhatsAppSendResult, 'attempts'>> {
+  if (!isLeadWhatsAppWorkflowId(input.workflow)) {
+    return buildPermanentConfigError(
+      input,
+      'CHANNEL_MISMATCH',
+      `Workflow "${String(input.workflow)}" is not a Lead WhatsApp workflow and cannot be sent via WANotifier.`,
+      'invalid_request_error'
+    );
+  }
+
   const rawWebhookUrl = input.template.wanotifierWebhookUrl;
   if (!rawWebhookUrl) {
     return buildPermanentConfigError(
@@ -156,12 +169,18 @@ export async function sendViaWaNotifier(
   let targetUrl: URL;
   try {
     targetUrl = new URL(rawWebhookUrl);
-    if (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') {
-      return buildPermanentConfigError(
-        input,
-        'INVALID_WORKFLOW_WEBHOOK_URL',
-        `${input.template.wanotifierWebhookUrlEnvVar} must use http:// or https://.`
-      );
+    if (targetUrl.protocol !== 'https:') {
+      const allowLocalHttp =
+        targetUrl.protocol === 'http:' &&
+        input.env.NODE_ENV !== 'production' &&
+        isLocalHostname(targetUrl.hostname);
+      if (!allowLocalHttp) {
+        return buildPermanentConfigError(
+          input,
+          'INSECURE_WORKFLOW_WEBHOOK_URL',
+          `${input.template.wanotifierWebhookUrlEnvVar} must use https://.`
+        );
+      }
     }
   } catch {
     return buildPermanentConfigError(
@@ -169,15 +188,6 @@ export async function sendViaWaNotifier(
       'INVALID_WORKFLOW_WEBHOOK_URL',
       `${input.template.wanotifierWebhookUrlEnvVar} is not a valid URL.`
     );
-  }
-
-  const apiKey = (input.env.WANOTIFIER_API_KEY || '').trim();
-  if (
-    input.env.WANOTIFIER_APPEND_API_KEY === 'true' &&
-    apiKey &&
-    !targetUrl.searchParams.has('key')
-  ) {
-    targetUrl.searchParams.set('key', apiKey);
   }
 
   const rawMode = (input.env.WANOTIFIER_PAYLOAD_MODE || 'custom').trim().toLowerCase();

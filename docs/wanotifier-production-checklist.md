@@ -1,12 +1,12 @@
 # Production Readiness & Cutover Sign-Off Checklist
 
 **Application:** `crestline-webinar-funnel` (Render + NeonDB PostgreSQL)  
-**Target Provider:** WANotifier Advanced  
-**Current Production Provider:** `WHATSAPP_PROVIDER="aisensy"` (Production has **NOT** been switched to WANotifier)  
-**Date Updated:** 2026-12-19 (Channel-Scope Revision: **WANotifier Lead-Only + Telegram for DLs**)
+**Target Architecture:** WANotifier Advanced (exclusive Lead WhatsApp) + Crestline Telegram Bot (exclusive DL channel, bot pending Phase 3)  
+**AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER`, no AiSensy adapter/webhook/rollback). *(Any currently live Render deployment on an older commit may still depend on AiSensy until separate cutover.)*  
+**Date Updated:** 2026-12-19 (AiSensy Retirement & Module Refactoring Complete)
 
 > [!IMPORTANT]
-> **Mocked automated tests passing does NOT make this migration production-ready.** Live cutover remains blocked until **consent-isolation/security fixes (Phase 1)**, **Telegram DL bot implementation (Phases 2–4)**, **WANotifier Lead-only scope reduction (Phase 5)**, Section C (Account-Side Evidence & Owner Setup), and Section D (Live Account Verification) all pass. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
+> **Mocked automated tests passing does NOT make this migration production-ready.** Live cutover remains blocked until **Phase 3 Telegram DL bot implementation**, Section C (Account-Side Evidence & Owner Setup), and Section D (Live Account Verification + real PostgreSQL staging tests) all pass. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
 
 ---
 
@@ -22,23 +22,23 @@
 
 ## B. Verified Through Automated Tests (Mocked Providers & In-Memory DB Harnesses)
 
-- [x] 11 independent Phase 1 `WANOTIFIER_*_WEBHOOK_URL` routes (plus legacy fallbacks) + duplicate URL rejection (`wanotifierConfigValidator.ts`, `wanotifier.ts`)
-- [x] Fail-safe template parameter count validation (`TEMPLATE_PARAM_COUNT_MISMATCH`) including `video_dropoff_nudge` aligned on `2` parameters
-- [x] Raw-body HMAC-SHA256 signature verification (`401` invalid/missing, `503` missing prod secret)
+- [x] 8 independent Lead/inbound `WANOTIFIER_*_WEBHOOK_URL` routes + duplicate URL rejection + DL env var deprecation warnings (`wanotifierConfigValidator.ts`, `wanotifier.ts`, `leadWhatsAppWorkflows.ts`)
+- [x] Fail-safe template parameter count validation (`TEMPLATE_PARAM_COUNT_MISMATCH`) and `CHANNEL_MISMATCH` guard blocking DL workflows on WhatsApp
+- [x] Raw-body HMAC-SHA256 signature verification (`401` invalid/missing, fails closed `503` whenever `WANOTIFIER_WEBHOOK_SECRET` is unset in all environments)
 - [x] Official `message.received`, `contact.created`, and `contact.updated` (ignoring `previous_contact`) payload parsing
-- [x] Webhook idempotency on `X-Notifier-Delivery-Id` + `STOP` immediate cancellation of pending/retryable outbox jobs
+- [x] Webhook idempotency on `X-Notifier-Delivery-Id` + `STOP` immediate cancellation of Lead WhatsApp pending/retryable outbox jobs (isolated from DL/Telegram jobs)
 - [x] Progressive 30m / 24h / 48h Nudge lifecycle (`crestline_nudge_01_gentle..03_action`), timestamp preservation, and booking cancellation
-- [x] Separate Lead (`crestline_booking_confirmation_lead`) and individual DL (`crestline_booking_confirmation_dl`) confirmations + IST morning/alternate-day/event-day/60m reminders
-- [x] PostgreSQL consent & opt-out enforcement (`STOP` audit preservation, unsubscribed suppression, non-reactivation on `subscribed` webhooks)
-- [x] Honest delivery status separation (`Attempted` / `Provider Accepted` / `Sent` / `Delivered` / `Read` / `Failed`) in API & Admin UI
-- [x] AiSensy adapter & `/api/webhooks/aisensy` preserved for rollback; no `REPLAY` or `JOIN` workflows present; `npm run lint`, `npm test`, and `npm run build` pass
+- [x] Separate Lead (WANotifier WhatsApp) and individual DL (Telegram channel) booking/reminder routing + IST morning/alternate-day/event-day/60m reminders
+- [x] Cross-role consent isolation & fail-closed `checkOptOut` (`server/db.ts`, `server/whatsapp.ts`) + `downlineId` passed on `downline_lead_alert` (`server/leadCapture.ts`)
+- [x] Honest delivery status separation (`Attempted` / `Provider Accepted` / `Sent` / `Delivered` / `Read` / `Failed`) in API & Admin UI across `wanotifier_dashboard_logs`, `telegram_bot_api`, and `historical_aisensy`
+- [x] AiSensy adapter, `WHATSAPP_PROVIDER` selector, and unauthenticated `/api/webhooks/aisensy` permanently removed; no `REPLAY` or `JOIN` workflows present
 
 ---
 
 ## C. Still Awaiting Account-Side Evidence & Owner Setup (Pre-Cutover Blockers)
 
-- [ ] **Phase 1 — Consent Isolation & Security Fixes:** Remediate cross-role `phone_key` consent cascades (`recordWhatsAppOptOut`, `clearWhatsAppOptOut`, `recordDownlineConsent`, `checkWhatsAppConsentAndSuppression`, `suppressPendingJobsForPhone`), make `checkOptOut` fail closed, pass `downlineId` in `leadCapture.ts`, enforce `https://` in `wanotifier.ts` runtime, tighten non-prod webhook secret check, and address unauthenticated legacy `/api/webhooks/aisensy`.
-- [ ] **Phases 2–4 — Channel-Independent Layer & Dedicated DL Telegram Bot:** Build `server/notifications.ts`, `server/telegram.ts`, `server/telegramVerification.ts`, `server/telegramWebhook.ts`, additive DB tables (`dl_telegram_accounts`, `dl_telegram_verification_tokens`, `dl_telegram_audit_events`), Admin UI verification/rebind controls, Render `TELEGRAM_BOT_TOKEN` & `TELEGRAM_WEBHOOK_SECRET` (`sync: false`), webhook registration, and DL onboarding (**no WhatsApp fallback for DLs**).
+- [x] **Completed on `feature/wanotifier-migration` — Consent Isolation, Security Fixes & AiSensy Retirement:** Removed cross-role cascades, fixed fail-closed `checkOptOut`, passed `downlineId` in `leadCapture.ts`, enforced `https://` in `wanotifier.ts`, required `WANOTIFIER_WEBHOOK_SECRET` in all environments (`503`), removed `/api/webhooks/aisensy` & `WHATSAPP_PROVIDER`, added additive `channel`/`recipient_role`/`destination_ref` outbox columns, and renamed modules (`leadWhatsAppWorkflows.ts`, `notificationJobs.ts`, `notificationScheduler.ts`, `webhookUtils.ts`).
+- [ ] **Phase 3 (Remaining) — Dedicated DL Telegram Bot:** Build `server/telegram.ts`, `server/telegramVerification.ts`, `server/telegramWebhook.ts`, additive DB tables (`dl_telegram_accounts`, `dl_telegram_verification_tokens`, `dl_telegram_audit_events`), Admin UI verification/rebind controls, Render `TELEGRAM_BOT_TOKEN` & `TELEGRAM_WEBHOOK_SECRET` (`sync: false`), webhook registration, and DL onboarding (**no WhatsApp fallback for DLs**).
 - [ ] **WABA & Phone Number Retention (Leads Only):** Confirm whether AiSensy's existing WABA ID & number migrate cleanly to WANotifier; confirm `FUNNEL_WHATSAPP_NUMBER`.
 - [ ] **Create & Approve Target 8 Lead/Inbound Phase 1 Meta Templates (Do NOT create the 3 DL templates in WANotifier):** `crestline_nudge_01..03`, `crestline_booking_confirmation_lead`, `crestline_reminder_booking/event_day/final_lead`, `funnel_link_reply`, plus optional legacy Lead fallback templates. *(DL templates `downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl` are marked for removal from WANotifier.)*
 - [ ] **Populate Render Environment Variables & Validate:** Set `WANOTIFIER_WEBHOOK_SECRET`, `WANOTIFIER_RECIPIENT_PHONE_KEY` (if `default` mode), and for the **8 required Lead/inbound workflows** set `WANOTIFIER_*_WEBHOOK_URL`, `WANOTIFIER_*_PARAM_COUNT`, and (in `default` mode) `WANOTIFIER_*_VAR_KEYS` (`sync: false`, never committed in Git).
@@ -63,5 +63,5 @@
 
 | Role | Status | Notes |
 | :--- | :--- | :--- |
-| **Engineering (Phase 1 WA Scaffolding & Mocked Tests)** | Complete on `feature/wanotifier-migration` (`1cc823a`) | **Architecture revised 2026-12-19:** consent isolation, channel router, Telegram bot & WANotifier DL removal NOT yet implemented. Production remains on `WHATSAPP_PROVIDER="aisensy"` |
-| **Live Account Testing & Owner Sign-Off** | **Pending Section C & Section D** | Do **not** switch `WHATSAPP_PROVIDER="wanotifier"` until verified against live account |
+| **Engineering (AiSensy Retirement, Consent Isolation & Refactored Channel Outbox)** | Complete on `feature/wanotifier-migration` (uncommitted pending review) | Phase 3 Telegram Bot API & live account verification NOT yet implemented. Live Render deployment should NOT be switched until staging tests pass. |
+| **Live Account Testing & Owner Sign-Off** | **Pending Section C & Section D** | Do **not** deploy to production until verified against live WANotifier, real PostgreSQL, and (when ready) Telegram accounts |

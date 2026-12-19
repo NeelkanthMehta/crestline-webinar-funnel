@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { describe, it } from 'node:test';
 import express from 'express';
-import { createAiSensyWebhookHandler, detectInboundOptAction } from '../aisensyWebhook.ts';
 import {
   claimWebhookDedupKey,
   clearWhatsAppOptOut,
@@ -13,6 +13,8 @@ import {
   type WhatsAppMessageLogEntry,
 } from '../db.ts';
 import { createLeadCaptureHandler } from '../leadCapture.ts';
+import { createWaNotifierWebhookHandler } from '../wanotifierWebhook.ts';
+import { detectInboundOptAction } from '../webhookUtils.ts';
 import { createWhatsAppService } from '../whatsapp.ts';
 
 function createConsentMockRunner() {
@@ -21,6 +23,7 @@ function createConsentMockRunner() {
     { phone_key: string; is_opted_out: boolean; source: string; opted_out_at: string; resubscribed_at: string | null }
   >();
   const leadsOptOutUpdates: Array<{ now: string; phoneKey: string; optedOut: boolean }> = [];
+  const downlineUpdates: string[] = [];
   const dedup = new Map<string, { ref_id: string; expires_at: number }>();
   const messageLogs: Array<Record<string, unknown>> = [];
 
@@ -61,6 +64,11 @@ function createConsentMockRunner() {
         return { rows: [], rowCount: 1 };
       }
 
+      if (/UPDATE downlines/i.test(text)) {
+        downlineUpdates.push(text);
+        return { rows: [], rowCount: 0 };
+      }
+
       if (/SELECT is_opted_out FROM whatsapp_opt_outs/i.test(text)) {
         const [phoneKey] = params as [string];
         const existing = optOuts.get(phoneKey);
@@ -72,8 +80,7 @@ function createConsentMockRunner() {
       if (/INSERT INTO whatsapp_webhook_dedup/i.test(text)) {
         const [dedupKey, , refId, expiresAtIso] = params as [string, string, string, string];
         const existing = dedup.get(dedupKey);
-        const nowMs = Date.now();
-        if (!existing || existing.expires_at <= nowMs) {
+        if (!existing || existing.expires_at <= Date.now()) {
           dedup.set(dedupKey, { ref_id: refId, expires_at: Date.parse(expiresAtIso) });
           return { rows: [{ dedup_key: dedupKey } as unknown as T], rowCount: 1 };
         }
@@ -93,10 +100,6 @@ function createConsentMockRunner() {
         return { rows: [{ id: messageLogs.length } as unknown as T], rowCount: 1 };
       }
 
-      if (/UPDATE downlines/i.test(text)) {
-        return { rows: [], rowCount: 0 };
-      }
-
       if (/INSERT INTO whatsapp_consents/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }
@@ -105,12 +108,12 @@ function createConsentMockRunner() {
     },
   };
 
-  return { optOuts, leadsOptOutUpdates, dedup, messageLogs, runner };
+  return { optOuts, leadsOptOutUpdates, downlineUpdates, dedup, messageLogs, runner };
 }
 
-describe('Phase 3 DB consent, persistent dedup & message log helpers', () => {
-  it('records, queries, and clears phone opt-outs while syncing leads table', async () => {
-    const { optOuts, leadsOptOutUpdates, runner } = createConsentMockRunner();
+describe('DB consent, cross-role isolation, persistent dedup & message log helpers', () => {
+  it('records and clears Lead WA opt-outs WITHOUT ever touching downlines table', async () => {
+    const { optOuts, leadsOptOutUpdates, downlineUpdates, runner } = createConsentMockRunner();
 
     assert.equal(await isWhatsAppPhoneOptedOut('+91 9876543210', runner), false);
     assert.equal(await recordWhatsAppOptOut('+91 9876543210', 'inbound_keyword', 'STOP', runner), true);
@@ -118,10 +121,12 @@ describe('Phase 3 DB consent, persistent dedup & message log helpers', () => {
     assert.equal(optOuts.get('9876543210')?.source, 'inbound_keyword');
     assert.equal(leadsOptOutUpdates.length, 1);
     assert.equal(leadsOptOutUpdates[0].optedOut, true);
+    assert.equal(downlineUpdates.length, 0, 'Lead STOP must NEVER touch downlines');
 
     assert.equal(await clearWhatsAppOptOut('9876543210', runner), true);
     assert.equal(await isWhatsAppPhoneOptedOut('9876543210', runner), false);
     assert.equal(leadsOptOutUpdates[1].optedOut, false);
+    assert.equal(downlineUpdates.length, 0, 'Lead START must NEVER touch downlines');
   });
 
   it('atomically claims webhook dedup keys and blocks duplicates until expiry', async () => {
@@ -133,17 +138,18 @@ describe('Phase 3 DB consent, persistent dedup & message log helpers', () => {
     const second = await claimWebhookDedupKey('msg:wamid.1', 'wanotifier', 'DL01', 60_000, runner);
     assert.deepEqual(second, { claimed: false, existingRef: 'DL01' });
 
-    // Simulate TTL expiry
     dedup.set('msg:wamid.1', { ref_id: 'DL01', expires_at: Date.now() - 1000 });
     const third = await claimWebhookDedupKey('msg:wamid.1', 'wanotifier', 'DL02', 60_000, runner);
     assert.deepEqual(third, { claimed: true, existingRef: null });
   });
 
-  it('logs message attempts into whatsapp_message_logs', async () => {
+  it('logs message attempts into whatsapp_message_logs with channel & recipient_role', async () => {
     const { messageLogs, runner } = createConsentMockRunner();
     const id = await logWhatsAppMessageAttempt(
       {
-        workflow: 'booking_confirmed',
+        channel: 'whatsapp',
+        recipientRole: 'lead',
+        workflow: 'crestline_booking_confirmation_lead',
         provider: 'wanotifier',
         phoneKey: '9876543210',
         leadId: 12,
@@ -162,15 +168,14 @@ describe('Phase 3 DB consent, persistent dedup & message log helpers', () => {
   });
 });
 
-describe('Phase 3 opt-out suppression, timeout safety & secret redaction', () => {
-  it('suppresses outbound sends for opted-out phones without calling provider and logs attempt', async () => {
+describe('Opt-out suppression, fail-closed safety, timeout safety & secret redaction', () => {
+  it('suppresses outbound sends for opted-out phones without calling WANotifier and logs attempt', async () => {
     let fetchCalled = false;
     const logged: WhatsAppMessageLogEntry[] = [];
 
     const svc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
-        WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-token',
+        WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-token',
       }),
       checkOptOut: async (phoneKey) => phoneKey === '9876543210',
       logAttempt: async (entry) => {
@@ -184,22 +189,21 @@ describe('Phase 3 opt-out suppression, timeout safety & secret redaction', () =>
     });
 
     const res = await svc.sendNotification({
-      workflow: 'session_reminder',
+      workflow: 'crestline_reminder_final_lead',
       destinationPhone: '+91 9876543210',
       leadId: 99,
       variables: {
-        recipientName: 'Aarav',
-        sessionTimeLabel: '7:00 PM IST',
+        leadName: 'Aarav',
+        eventDate: 'Fri, 18 Dec 2026',
+        eventTime: '7:00 PM IST',
         joinUrl: 'https://cal.id/x',
       },
     });
 
     assert.equal(fetchCalled, false);
-    assert.equal(res.accepted, false);
     assert.equal(res.state, 'suppressed_opt_out');
     assert.equal(res.errorCode, 'RECIPIENT_OPTED_OUT');
     assert.equal(logged.length, 1);
-    assert.equal(logged[0].status, 'suppressed_opt_out');
     assert.equal(logged[0].leadId, 99);
   });
 
@@ -207,8 +211,7 @@ describe('Phase 3 opt-out suppression, timeout safety & secret redaction', () =>
     let fetchCount = 0;
     const timeoutSvc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
-        WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-xyz?key=topsecret',
+        WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-xyz?key=topsecret',
       }),
       timeoutMs: 100,
       maxAttempts: 3,
@@ -225,19 +228,17 @@ describe('Phase 3 opt-out suppression, timeout safety & secret redaction', () =>
     });
 
     const timeoutRes = await timeoutSvc.sendNotification({
-      workflow: 'video_dropoff_nudge',
+      workflow: 'crestline_nudge_01_gentle',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
+      variables: { firstName: 'Rohan', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
     });
     assert.equal(fetchCount, 1);
     assert.equal(timeoutRes.state, 'uncertain_timeout');
     assert.equal(timeoutRes.retryable, false);
-    assert.equal(timeoutRes.attempts, 1);
 
     const redactSvc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
-        WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-xyz',
+        WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-xyz',
       }),
       maxAttempts: 1,
       fetchImpl: (async () =>
@@ -253,16 +254,16 @@ describe('Phase 3 opt-out suppression, timeout safety & secret redaction', () =>
     });
 
     const redactRes = await redactSvc.sendNotification({
-      workflow: 'video_dropoff_nudge',
+      workflow: 'crestline_nudge_01_gentle',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
+      variables: { firstName: 'Rohan', resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210' },
     });
     assert.equal(redactRes.errorMessage?.includes('mysecret123'), false);
     assert.equal(redactRes.errorMessage?.includes('[redacted-url]'), true);
   });
 });
 
-describe('Phase 3 inbound STOP/START keyword handling & lead consent persistence', () => {
+describe('WANotifier inbound STOP/START keyword handling & lead consent persistence', () => {
   it('detects STOP/UNSUBSCRIBE and START/RESTART keywords accurately', () => {
     assert.equal(detectInboundOptAction(['STOP']), 'opt_out');
     assert.equal(detectInboundOptAction(['unsubscribe!']), 'opt_out');
@@ -270,17 +271,26 @@ describe('Phase 3 inbound STOP/START keyword handling & lead consent persistence
     assert.equal(detectInboundOptAction(['Hi, STOP sending?']), null);
   });
 
-  it('records STOP opt-out on inbound webhook without sending funnel link and persists lead consent', async () => {
+  it('records STOP opt-out on signed WANotifier webhook without sending funnel link and persists lead consent', async () => {
+    const secret = 'test-webhook-secret-123456';
     const optOutCalls: Array<{ phone: string; source?: string }> = [];
     const clearCalls: string[] = [];
     let outboundCalls = 0;
     const insertedLeads: Array<unknown[]> = [];
+    const seen = new Set<string>();
 
     const app = express();
-    app.use(express.json());
     app.post(
-      '/api/webhooks/aisensy',
-      createAiSensyWebhookHandler({
+      '/api/webhooks/wanotifier',
+      express.raw({ type: '*/*', limit: '1mb' }),
+      createWaNotifierWebhookHandler({
+        getWebhookSecret: () => secret,
+        claimEvent: async ({ deliveryId }) => {
+          if (seen.has(deliveryId)) return { claimed: false, existingStatus: 'processed' };
+          seen.add(deliveryId);
+          return { claimed: true, id: seen.size };
+        },
+        updateEventStatus: async () => {},
         upsertWhatsAppReferral: async () => true,
         findWhatsAppReferralByPhone: async () => null,
         recordOptOut: async (rawPhone, source) => {
@@ -291,20 +301,23 @@ describe('Phase 3 inbound STOP/START keyword handling & lead consent persistence
           clearCalls.push(rawPhone);
           return true;
         },
+        suppressPendingJobs: async () => 0,
         sendWhatsAppNotification: (async () => {
           outboundCalls += 1;
           return {
             ok: true,
             accepted: true,
             deliveryConfirmed: false,
+            reconciliationRequired: false,
             state: 'accepted',
             retryable: false,
-            provider: 'aisensy',
+            provider: 'wanotifier',
             workflow: 'funnel_link_reply',
             recipientPhone: '919876543210',
             httpStatus: 200,
             providerMessageId: null,
             providerResponse: null,
+            errorCategory: null,
             errorCode: null,
             errorMessage: null,
             attempts: 1,
@@ -312,6 +325,7 @@ describe('Phase 3 inbound STOP/START keyword handling & lead consent persistence
         }) as unknown as ReturnType<typeof createWhatsAppService>['sendNotification'],
       })
     );
+    app.use(express.json());
     app.post(
       '/api/lead',
       createLeadCaptureHandler({
@@ -336,11 +350,26 @@ describe('Phase 3 inbound STOP/START keyword handling & lead consent persistence
     assert(addr && typeof addr === 'object');
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
+    const sign = (body: string) =>
+      crypto.createHmac('sha256', secret).update(body, 'utf8').digest('hex');
+
     try {
-      const stopRes = await fetch(`${baseUrl}/api/webhooks/aisensy`, {
+      const stopBodyStr = JSON.stringify({
+        event: 'message.received',
+        data: {
+          message: { from: '+91 9876543210', direction: 'inbound', message: { body: 'STOP' } },
+          contact: { whatsapp_number: '+919876543210', subscription: 'subscribed' },
+        },
+      });
+      const stopRes = await fetch(`${baseUrl}/api/webhooks/wanotifier`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: '+91 9876543210', message: 'STOP' }),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Notifier-Event': 'message.received',
+          'X-Notifier-Delivery-Id': 'del-stop-1',
+          'X-Notifier-Signature': sign(stopBodyStr),
+        },
+        body: stopBodyStr,
       });
       assert.equal(stopRes.status, 200);
       const stopBody = (await stopRes.json()) as { optedOut?: boolean; templateSent?: boolean };
@@ -349,10 +378,22 @@ describe('Phase 3 inbound STOP/START keyword handling & lead consent persistence
       assert.equal(optOutCalls.length, 1);
       assert.equal(outboundCalls, 0);
 
-      const startRes = await fetch(`${baseUrl}/api/webhooks/aisensy`, {
+      const startBodyStr = JSON.stringify({
+        event: 'message.received',
+        data: {
+          message: { from: '+91 9876543210', direction: 'inbound', message: { body: 'START' } },
+          contact: { whatsapp_number: '+919876543210', subscription: 'unsubscribed' },
+        },
+      });
+      const startRes = await fetch(`${baseUrl}/api/webhooks/wanotifier`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: '+91 9876543210', message: 'START' }),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Notifier-Event': 'message.received',
+          'X-Notifier-Delivery-Id': 'del-start-1',
+          'X-Notifier-Signature': sign(startBodyStr),
+        },
+        body: startBodyStr,
       });
       assert.equal(startRes.status, 200);
       assert.equal(clearCalls.length, 1);

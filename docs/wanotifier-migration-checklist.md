@@ -3,7 +3,7 @@
 **Repository:** `https://github.com/NeelkanthMehta/crestline-webinar-funnel` (`rajivs-forever-webinar-funnel`)  
 **Branch:** `feature/wanotifier-migration`  
 **Target Plan:** WANotifier Advanced (₹4,999/month)  
-**Production Provider Status:** Still **`WHATSAPP_PROVIDER="aisensy"`** (NOT switched to WANotifier)  
+**Production Provider Status:** **AiSensy permanently retired on `feature/wanotifier-migration`** (WANotifier = exclusive Lead WhatsApp; Telegram = exclusive DL channel, bot pending Phase 3). *(Note: Any currently live Render deployment running an older commit may still depend on AiSensy until separate cutover.)*  
 **Revision Date:** 2026-12-19 — **WANotifier Lead-Only + Telegram for DLs**  
 **Reference Spec & Contract:** [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md), [`docs/wanotifier-api-contract.md`](./wanotifier-api-contract.md)
 
@@ -17,14 +17,16 @@
 > [!NOTE]
 > Items below are **verified through automated tests** (`npm test`, `npm run lint`, `npm run build`) using local HTTP servers, mock `fetch` stubs, and in-memory PostgreSQL runners. **Zero live WANotifier account tests have been executed yet.**
 
-- [x] **Provider Abstraction & Rollback Safety (`server/whatsapp.ts`, `server/aisensy.ts`, `server/wanotifier.ts`):**
-  - `WHATSAPP_PROVIDER` defaults to `"aisensy"` and AiSensy routes/adapter remain intact for immediate rollback.
-  - Five independent notification URL env vars (`WANOTIFIER_*_WEBHOOK_URL`) wired for all 5 workflows; general Messaging API (`/api/v1/messages`) is not used for templates.
+- [x] **Exclusive WANotifier Provider & AiSensy Retirement (`server/whatsapp.ts`, `server/wanotifier.ts`, `server/leadWhatsAppWorkflows.ts`):**
+  - AiSensy adapter, webhook route (`/api/webhooks/aisensy`), credentials, and `WHATSAPP_PROVIDER` selector are permanently removed.
+  - Eight independent Lead/inbound notification URL env vars (`WANOTIFIER_*_WEBHOOK_URL`) wired; DL workflows (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`) are structurally rejected with `CHANNEL_MISMATCH` on WhatsApp.
+  - Runtime HTTPS enforcement in `server/wanotifier.ts` (`http://` allowed only for loopback in non-production).
   - Outbound HTTP timeouts mark jobs `uncertain_timeout` (`retryable: false`) without automatic blind retries.
-- [x] **Template Variable Validation (`server/whatsappTemplates.ts`, `server/wanotifierConfigValidator.ts`):**
+- [x] **Template Variable Validation (`server/leadWhatsAppWorkflows.ts`, `server/wanotifierConfigValidator.ts`):**
+  - Validates strictly the 8 required Lead/inbound WANotifier workflows and warns if deprecated DL `WANOTIFIER_*` env vars remain set.
   - Optional per-workflow `WANOTIFIER_*_PARAM_COUNT` and `WANOTIFIER_*_VAR_KEYS` count checks reject mismatches (`TEMPLATE_PARAM_COUNT_MISMATCH`) before any HTTP call.
-- [x] **Inbound Webhook Security, Official Schemas & Retry Idempotency (`server.ts`, `server/wanotifierWebhook.ts`, `server/db.ts`):**
-  - `POST /api/webhooks/wanotifier` mounted with `express.raw` before `express.json` for raw-body HMAC-SHA256 verification (`X-Notifier-Signature`, `401` on invalid/missing).
+- [x] **Inbound Webhook Security, Official Schemas & Retry Idempotency (`server.ts`, `server/wanotifierWebhook.ts`, `server/webhookUtils.ts`, `server/db.ts`):**
+  - `POST /api/webhooks/wanotifier` mounted with `express.raw` before `express.json` for raw-body HMAC-SHA256 verification (`X-Notifier-Signature`, `401` on invalid/missing, fails closed `503` whenever `WANOTIFIER_WEBHOOK_SECRET` is unset).
   - Parses official `message.received` (`data.message.message.body`, `wa_message_id`, `from`, `direction`, `data.contact.subscription`), `contact.created`, and `contact.updated` (strictly ignoring `data.previous_contact`).
   - `webhook_events` (`UNIQUE(provider, delivery_id)`) deduplicates completed deliveries and safely re-claims `'failed'` deliveries on WANotifier retries (`1m`, `5m`, `15m`, manual).
   - Bounded outbound wait budget acknowledges valid webhooks within WANotifier's 10-second limit (`200` fast path / `202` async path) only after DB persistence succeeds.
@@ -38,12 +40,12 @@
 
 ## 2. Still Awaiting Account-Side Evidence & Owner Setup
 
-- [ ] **Phase 1 — Consent Isolation & Security Hardening (Not Yet Implemented):**
-  - Remove cross-role cascades in `recordWhatsAppOptOut()`, `clearWhatsAppOptOut()`, `recordDownlineConsent()`, `checkWhatsAppConsentAndSuppression()`, and `suppressPendingJobsForPhone()`.
-  - Fix `checkOptOut` fail-closed behavior (`server/whatsapp.ts`), pass `downlineId: matchedSponsor.id` in `server/leadCapture.ts`, enforce `https://` in `server/wanotifier.ts` production runtime, and review non-prod webhook secret enforcement.
-- [ ] **Phase 2 — Channel-Independent Notification Layer (Not Yet Implemented):**
-  - Introduce `server/notifications.ts` routing `'lead'`/`'inbound_contact'` -> WhatsApp and `'downline'` -> Telegram.
-  - Extend `whatsapp_outbound_jobs` & `whatsapp_message_logs` additively (`channel`, `recipient_role`, `destination_ref`).
+- [x] **Consent Isolation & Security Hardening (Completed on `feature/wanotifier-migration`):**
+  - Removed cross-role cascades in `recordWhatsAppOptOut()`, `clearWhatsAppOptOut()`, `recordDownlineConsent()` (deprecated), `checkWhatsAppConsentAndSuppression()`, and `suppressPendingJobsForPhone()`.
+  - Made `checkOptOut` fail closed (`server/whatsapp.ts`), passed `downlineId: matchedSponsor.id` in `server/leadCapture.ts`, enforced `https://` in `server/wanotifier.ts`, required `WANOTIFIER_WEBHOOK_SECRET` in all environments (`503`), and deleted unauthenticated `/api/webhooks/aisensy`.
+- [x] **Channel-Aware Outbox Schema & Routing (Completed on `feature/wanotifier-migration`):**
+  - Extended `whatsapp_outbound_jobs` & `whatsapp_message_logs` additively (`channel`, `recipient_role`, `destination_ref`) in `server/db.ts`, `schema.sql`, and `server/notificationJobs.ts`.
+  - Renamed `leadWhatsAppWorkflows.ts`, `notificationJobs.ts`, `notificationScheduler.ts`, and extracted `webhookUtils.ts`.
 - [ ] **Phase 3 — DL Telegram Bot Integration (Not Yet Implemented):**
   - Add `dl_telegram_accounts`, `dl_telegram_verification_tokens`, `dl_telegram_audit_events`, and verification rate-limit tables.
   - Implement `server/telegram.ts`, `server/telegramVerification.ts`, `server/telegramWebhook.ts` (`POST /api/webhooks/telegram`), and Admin UI activation link/status/rebind controls.
@@ -87,8 +89,8 @@
 
 ---
 
-## 4. Rollback Plan (Preserved & Ready)
+## 4. Incident Recovery Plan (No AiSensy Rollback)
 
-1. **Immediate Provider Rollback:** Set `WHATSAPP_PROVIDER="aisensy"` in Render Environment (no code deploy required if `AISENSY_API_KEY` and `AISENSY_*_CAMPAIGN` remain configured), or redeploy prior `main`.
-2. **Inbound Webhook Rollback:** `/api/webhooks/aisensy` remains mounted and active in `server.ts`.
-3. **Cron & Flag Safety:** `dropoff_nudge_sent`, `reminder_24h_sent`, and `reminder_1h_sent` only flip to `TRUE` upon provider acceptance (`2xx`). Failed WANotifier jobs stay recoverable in `whatsapp_outbound_jobs` (`failed_retryable`), while `uncertain_timeout` jobs stay held for manual reconciliation.
+1. **Lead WhatsApp Incidents:** Pause `/api/cron/run`, inspect `GET /api/admin/whatsapp-jobs?status=uncertain_timeout`, reconcile via WANotifier Dashboard logs, and resolve before resuming. AiSensy is permanently retired and is **not** a rollback target.
+2. **DL Telegram Incidents (Post-Phase 3):** Set `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"` to pause DL outbound notifications without affecting Leads or falling back to WhatsApp.
+3. **Cron & Flag Safety:** `dropoff_nudge_sent`, `reminder_24h_sent`, and `reminder_1h_sent` only flip to `TRUE` upon provider acceptance (`2xx`). Failed WANotifier jobs stay recoverable in `whatsapp_outbound_jobs` (`failed_retryable`), while `uncertain_timeout` jobs stay held for manual reconciliation. See [`docs/wanotifier-rollback.md`](./wanotifier-rollback.md).

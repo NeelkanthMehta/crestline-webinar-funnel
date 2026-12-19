@@ -22,7 +22,9 @@ This is a TypeScript full-stack webinar lead-generation funnel (`server.ts` + `s
 - **API & Webhook Contracts:**
   - Maintain both `/api/lead` + `/api/leads`; retain `/api/webhooks/cal-id` for Cal ID booking updates.
   - Keep the Webinar.gg webhook mounted with raw-body parsing before `express.json` for signature verification.
-  - Keep AiSensy API credentials server-only; external API failures must not block lead or webhook responses.
+  - Keep WANotifier and Telegram credentials server-only; external API failures must not block lead or webhook responses. AiSensy is permanently retired (no provider selector or rollback).
+  - Keep `POST /api/webhooks/wanotifier` mounted with `express.raw()` before `express.json()` and failing closed (`503`) if `WANOTIFIER_WEBHOOK_SECRET` is unset.
+  - Keep Lead WhatsApp (WANotifier) and DL Telegram routing strictly separated; never route DL notifications through WhatsApp.
   - Protect `/api/cron/run` with `CRON_SECRET` and mark reminder flags only after successful delivery.
   - Keep `src/lib/funnel.ts` response types synchronized with `server/analytics.ts` (`getCampaignAnalytics`).
 - **Funnel Routing & Telemetry:**

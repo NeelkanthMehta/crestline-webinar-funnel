@@ -1,9 +1,41 @@
 import { getPool, normalizePhoneKey, type QueryRunner } from './db.ts';
-import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
 import {
-  type WhatsAppWorkflowId,
-  type WhatsAppWorkflowVariablesMap,
-} from './whatsappTemplates.ts';
+  type DownlineTelegramWorkflowId,
+  DOWNLINE_TELEGRAM_WORKFLOWS,
+  type DownlineTelegramWorkflowVariablesMap,
+  isDownlineTelegramWorkflowId,
+} from './dlTelegramWorkflows.ts';
+import {
+  type LeadWhatsAppWorkflowId,
+  type LeadWhatsAppWorkflowVariablesMap,
+  REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
+} from './leadWhatsAppWorkflows.ts';
+import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
+
+export type NotificationChannel = 'whatsapp' | 'telegram';
+export type NotificationRecipientRole = 'lead' | 'inbound_contact' | 'downline';
+export type NotificationWorkflowId = LeadWhatsAppWorkflowId | DownlineTelegramWorkflowId;
+export type NotificationWorkflowVariablesMap = LeadWhatsAppWorkflowVariablesMap &
+  DownlineTelegramWorkflowVariablesMap;
+
+export const ALL_NOTIFICATION_WORKFLOWS: readonly NotificationWorkflowId[] = [
+  ...REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
+  ...DOWNLINE_TELEGRAM_WORKFLOWS,
+] as const;
+
+export function getNotificationChannelForWorkflow(
+  workflow: NotificationWorkflowId
+): NotificationChannel {
+  return isDownlineTelegramWorkflowId(workflow) ? 'telegram' : 'whatsapp';
+}
+
+export function getRecipientRoleForWorkflow(
+  workflow: NotificationWorkflowId
+): NotificationRecipientRole {
+  if (isDownlineTelegramWorkflowId(workflow)) return 'downline';
+  if (workflow === 'funnel_link_reply') return 'inbound_contact';
+  return 'lead';
+}
 
 export type OutboundJobStatus =
   | 'pending'
@@ -13,7 +45,18 @@ export type OutboundJobStatus =
   | 'dead_letter'
   | 'uncertain_timeout'
   | 'suppressed'
-  | 'cancelled';
+  | 'cancelled'
+  | 'blocked_provider_unavailable';
+
+export const TELEGRAM_UNAVAILABLE_REASON_CODES = new Set([
+  'TELEGRAM_NOT_IMPLEMENTED',
+  'TELEGRAM_NOT_CONFIGURED',
+  'TELEGRAM_NOT_ACTIVATED',
+]);
+
+export function isTelegramUnavailableReason(reasonCode: string | null | undefined): boolean {
+  return Boolean(reasonCode && TELEGRAM_UNAVAILABLE_REASON_CODES.has(reasonCode));
+}
 
 export interface OutboundJobFlagSync {
   table: 'leads' | 'webinar_registrations';
@@ -34,12 +77,15 @@ export interface WhatsAppOutboundJobPayload {
 export interface WhatsAppOutboundJobRow {
   id: number;
   job_key: string;
-  workflow: WhatsAppWorkflowId;
+  channel?: NotificationChannel;
+  recipient_role?: NotificationRecipientRole;
+  workflow: NotificationWorkflowId;
   lead_id: number | null;
   webinar_registration_id: number | null;
   downline_id?: number | null;
   phone_key: string;
   destination_phone: string;
+  destination_ref?: string | null;
   recipient_name: string;
   payload: WhatsAppOutboundJobPayload;
   status: OutboundJobStatus;
@@ -62,12 +108,15 @@ export interface WhatsAppOutboundJobRow {
   updated_at: string | Date;
 }
 
-export interface EnqueueWhatsAppJobInput<W extends WhatsAppWorkflowId = WhatsAppWorkflowId> {
+export interface EnqueueWhatsAppJobInput<W extends NotificationWorkflowId = NotificationWorkflowId> {
   jobKey: string;
+  channel?: NotificationChannel;
+  recipientRole?: NotificationRecipientRole;
   workflow: W;
-  destinationPhone: string;
+  destinationPhone?: string;
+  destinationRef?: string | null;
   recipientName?: string;
-  variables: WhatsAppWorkflowVariablesMap[W];
+  variables: NotificationWorkflowVariablesMap[W];
   leadId?: number | null;
   webinarRegistrationId?: number | null;
   downlineId?: number | null;
@@ -75,14 +124,26 @@ export interface EnqueueWhatsAppJobInput<W extends WhatsAppWorkflowId = WhatsApp
   expiresAt?: string | Date | null;
   sentIstDate?: string | null;
   metadata?: Record<string, unknown>;
-  campaignNameOverride?: string;
   flagSync?: OutboundJobFlagSync;
   maxAttempts?: number;
+}
+
+export interface TelegramSendRequest {
+  workflow: NotificationWorkflowId;
+  downlineId: number | null;
+  destinationRef?: string | null;
+  recipientName: string;
+  variables: Record<string, unknown>;
+  leadId?: number | null;
+  webinarRegistrationId?: number | null;
+  jobId?: number | null;
+  jobKey?: string | null;
 }
 
 export interface WhatsAppJobsDeps {
   runner?: QueryRunner;
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
+  sendTelegramNotification?: (req: TelegramSendRequest) => Promise<WhatsAppSendResult>;
   getNowMs?: () => number;
 }
 
@@ -151,20 +212,26 @@ function toIsoOrNull(value: string | Date | null | undefined): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-export async function schedulePendingOutboundJob<W extends WhatsAppWorkflowId>(
+export async function schedulePendingOutboundJob<W extends NotificationWorkflowId>(
   input: EnqueueWhatsAppJobInput<W>,
   runner: QueryRunner = getPool()
 ): Promise<WhatsAppOutboundJobRow | null> {
   const cleanJobKey = input.jobKey.trim().slice(0, 128);
-  const phoneKey = normalizePhoneKey(input.destinationPhone) || input.destinationPhone.trim().slice(0, 32);
-  const destinationPhone = input.destinationPhone.trim().slice(0, 32);
+  const channel = input.channel ?? getNotificationChannelForWorkflow(input.workflow);
+  const recipientRole = input.recipientRole ?? getRecipientRoleForWorkflow(input.workflow);
+  const rawDestPhone = (input.destinationPhone || '').trim();
+  const phoneKey =
+    channel === 'whatsapp'
+      ? normalizePhoneKey(rawDestPhone) || rawDestPhone.slice(0, 32)
+      : '';
+  const destinationPhone = channel === 'whatsapp' ? rawDestPhone.slice(0, 32) : '';
+  const destinationRef = input.destinationRef ? input.destinationRef.trim().slice(0, 128) : null;
   const recipientName = (input.recipientName || '').trim().slice(0, 120);
   const maxAttempts = Math.max(1, Math.min(10, Math.trunc(input.maxAttempts ?? 5)));
   const scheduledIso = toIsoOrNull(input.scheduledFor) || new Date().toISOString();
   const expiresIso = toIsoOrNull(input.expiresAt);
   const payload: WhatsAppOutboundJobPayload = {
     variables: { ...(input.variables as Record<string, unknown>) },
-    ...(input.campaignNameOverride ? { campaignNameOverride: input.campaignNameOverride } : {}),
     ...(input.flagSync ? { flagSync: input.flagSync } : {}),
     ...(input.sentIstDate ? { sentIstDate: input.sentIstDate } : {}),
     ...(input.metadata ? { metadata: input.metadata } : {}),
@@ -172,24 +239,27 @@ export async function schedulePendingOutboundJob<W extends WhatsAppWorkflowId>(
 
   const res = await runner.query<WhatsAppOutboundJobRow>(
     `INSERT INTO whatsapp_outbound_jobs (
-      job_key, workflow, lead_id, webinar_registration_id, downline_id, phone_key,
-      destination_phone, recipient_name, payload, status, attempts, max_attempts,
+      job_key, channel, recipient_role, workflow, lead_id, webinar_registration_id, downline_id, phone_key,
+      destination_phone, destination_ref, recipient_name, payload, status, attempts, max_attempts,
       scheduled_for, expires_at, next_attempt_at, updated_at
     ) VALUES (
-      $1, $2, $3, $4, $5, $6,
-      $7, $8, $9::jsonb, 'pending', 0, $10,
-      $11::timestamptz, $12::timestamptz, $11::timestamptz, NOW()
+      $1, $2, $3, $4, $5, $6, $7, $8,
+      $9, $10, $11, $12::jsonb, 'pending', 0, $13,
+      $14::timestamptz, $15::timestamptz, $14::timestamptz, NOW()
     )
     ON CONFLICT (job_key) DO NOTHING
     RETURNING *`,
     [
       cleanJobKey,
+      channel,
+      recipientRole,
       input.workflow,
       input.leadId ?? null,
       input.webinarRegistrationId ?? null,
       input.downlineId ?? null,
       phoneKey,
       destinationPhone,
+      destinationRef,
       recipientName,
       JSON.stringify(payload),
       maxAttempts,
@@ -218,6 +288,85 @@ export async function cancelOutboundJobById(
        AND status IN ('pending', 'failed_retryable', 'processing')
      RETURNING id`,
     [id, nextStatus, reason.slice(0, 200)]
+  );
+  return (res.rowCount ?? res.rows.length) > 0;
+}
+
+/**
+ * Durably records a Telegram DL notification in 'blocked_provider_unavailable' state
+ * so unimplemented/unconfigured Telegram notifications are NEVER marked delivered
+ * or silently discarded, and remain visible in Admin for Phase 3 cutover.
+ */
+export async function recordBlockedOutboundJob<W extends DownlineTelegramWorkflowId>(
+  input: EnqueueWhatsAppJobInput<W> & {
+    reasonCode: string;
+    reasonMessage: string;
+  },
+  runner: QueryRunner = getPool()
+): Promise<WhatsAppOutboundJobRow | null> {
+  const cleanJobKey = input.jobKey.trim().slice(0, 128);
+  const recipientName = (input.recipientName || '').trim().slice(0, 120);
+  const destinationRef = input.destinationRef ? input.destinationRef.trim().slice(0, 128) : null;
+  const maxAttempts = Math.max(1, Math.min(10, Math.trunc(input.maxAttempts ?? 5)));
+  const scheduledIso = toIsoOrNull(input.scheduledFor) || new Date().toISOString();
+  const expiresIso = toIsoOrNull(input.expiresAt);
+  const payload: WhatsAppOutboundJobPayload = {
+    variables: { ...(input.variables as Record<string, unknown>) },
+    ...(input.flagSync ? { flagSync: input.flagSync } : {}),
+    ...(input.sentIstDate ? { sentIstDate: input.sentIstDate } : {}),
+    ...(input.metadata ? { metadata: input.metadata } : {}),
+  };
+
+  const res = await runner.query<WhatsAppOutboundJobRow>(
+    `INSERT INTO whatsapp_outbound_jobs (
+      job_key, channel, recipient_role, workflow, lead_id, webinar_registration_id, downline_id, phone_key,
+      destination_phone, destination_ref, recipient_name, payload, status, provider, attempts, max_attempts,
+      scheduled_for, expires_at, next_attempt_at, last_error_code, last_error_message, updated_at
+    ) VALUES (
+      $1, 'telegram', 'downline', $2, $3, $4, $5, '',
+      '', $6, $7, $8::jsonb, 'blocked_provider_unavailable', 'telegram', 0, $9,
+      $10::timestamptz, $11::timestamptz, $10::timestamptz, $12, $13, NOW()
+    )
+    ON CONFLICT (job_key) DO NOTHING
+    RETURNING *`,
+    [
+      cleanJobKey,
+      input.workflow,
+      input.leadId ?? null,
+      input.webinarRegistrationId ?? null,
+      input.downlineId ?? null,
+      destinationRef,
+      recipientName,
+      JSON.stringify(payload),
+      maxAttempts,
+      scheduledIso,
+      expiresIso,
+      input.reasonCode.slice(0, 64),
+      input.reasonMessage.slice(0, 300),
+    ]
+  );
+
+  return res.rows[0] ?? null;
+}
+
+export async function markOutboundJobBlockedUnavailable(
+  id: number,
+  reasonCode: string,
+  reasonMessage: string,
+  runner: QueryRunner = getPool()
+): Promise<boolean> {
+  const res = await runner.query<{ id: number }>(
+    `UPDATE whatsapp_outbound_jobs
+     SET status = 'blocked_provider_unavailable',
+         provider = COALESCE(provider, 'telegram'),
+         locked_at = NULL,
+         last_error_code = $2,
+         last_error_message = $3,
+         updated_at = NOW()
+     WHERE id = $1
+       AND status IN ('pending', 'failed_retryable', 'processing')
+     RETURNING id`,
+    [id, reasonCode.slice(0, 64), reasonMessage.slice(0, 300)]
   );
   return (res.rowCount ?? res.rows.length) > 0;
 }
@@ -292,18 +441,24 @@ export async function syncLegacySentFlag(
   return false;
 }
 
-export async function claimOrEnqueueOutboundJob<W extends WhatsAppWorkflowId>(
+export async function claimOrEnqueueOutboundJob<W extends NotificationWorkflowId>(
   input: EnqueueWhatsAppJobInput<W>,
   runner: QueryRunner = getPool()
 ): Promise<WhatsAppOutboundJobRow | null> {
   const cleanJobKey = input.jobKey.trim().slice(0, 128);
-  const phoneKey = normalizePhoneKey(input.destinationPhone) || input.destinationPhone.trim().slice(0, 32);
-  const destinationPhone = input.destinationPhone.trim().slice(0, 32);
+  const channel = input.channel ?? getNotificationChannelForWorkflow(input.workflow);
+  const recipientRole = input.recipientRole ?? getRecipientRoleForWorkflow(input.workflow);
+  const rawDestPhone = (input.destinationPhone || '').trim();
+  const phoneKey =
+    channel === 'whatsapp'
+      ? normalizePhoneKey(rawDestPhone) || rawDestPhone.slice(0, 32)
+      : '';
+  const destinationPhone = channel === 'whatsapp' ? rawDestPhone.slice(0, 32) : '';
+  const destinationRef = input.destinationRef ? input.destinationRef.trim().slice(0, 128) : null;
   const recipientName = (input.recipientName || '').trim().slice(0, 120);
   const maxAttempts = Math.max(1, Math.min(10, Math.trunc(input.maxAttempts ?? 5)));
   const payload: WhatsAppOutboundJobPayload = {
     variables: { ...(input.variables as Record<string, unknown>) },
-    ...(input.campaignNameOverride ? { campaignNameOverride: input.campaignNameOverride } : {}),
     ...(input.flagSync ? { flagSync: input.flagSync } : {}),
     ...(input.sentIstDate ? { sentIstDate: input.sentIstDate } : {}),
     ...(input.metadata ? { metadata: input.metadata } : {}),
@@ -311,12 +466,13 @@ export async function claimOrEnqueueOutboundJob<W extends WhatsAppWorkflowId>(
 
   const res = await runner.query<WhatsAppOutboundJobRow>(
     `INSERT INTO whatsapp_outbound_jobs (
-      job_key, workflow, lead_id, webinar_registration_id, phone_key,
-      destination_phone, recipient_name, payload, status, attempts, max_attempts,
+      job_key, channel, recipient_role, workflow, lead_id, webinar_registration_id, phone_key,
+      destination_phone, destination_ref, recipient_name, payload, status, attempts, max_attempts,
       next_attempt_at, locked_at, updated_at, downline_id, scheduled_for, expires_at
     ) VALUES (
-      $1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'processing', 1, $9,
-      NOW(), NOW(), NOW(), $10, $11::timestamptz, $12::timestamptz
+      $1, $2, $3, $4, $5, $6, $7,
+      $8, $9, $10, $11::jsonb, 'processing', 1, $12,
+      NOW(), NOW(), NOW(), $13, $14::timestamptz, $15::timestamptz
     )
     ON CONFLICT (job_key) DO UPDATE
     SET status = 'processing',
@@ -329,11 +485,14 @@ export async function claimOrEnqueueOutboundJob<W extends WhatsAppWorkflowId>(
     RETURNING *`,
     [
       cleanJobKey,
+      channel,
+      recipientRole,
       input.workflow,
       input.leadId ?? null,
       input.webinarRegistrationId ?? null,
       phoneKey,
       destinationPhone,
+      destinationRef,
       recipientName,
       JSON.stringify(payload),
       maxAttempts,
@@ -408,8 +567,12 @@ export async function finalizeOutboundJobFromResult(
 
   let nextStatus: OutboundJobStatus;
   let nextAttemptAtIso: string | null = null;
+  const rollbackAttemptCount =
+    result.state === 'provider_unavailable' && result.attempts === 0;
 
-  if (result.state === 'suppressed_opt_out' || result.state === 'suppressed_no_consent') {
+  if (result.state === 'provider_unavailable') {
+    nextStatus = 'blocked_provider_unavailable';
+  } else if (result.state === 'suppressed_opt_out' || result.state === 'suppressed_no_consent') {
     nextStatus = 'suppressed';
   } else if (result.state === 'uncertain_timeout') {
     nextStatus = 'uncertain_timeout';
@@ -425,6 +588,7 @@ export async function finalizeOutboundJobFromResult(
     `UPDATE whatsapp_outbound_jobs
      SET status = $2,
          provider = $3,
+         attempts = CASE WHEN $8::boolean THEN GREATEST(0, attempts - 1) ELSE attempts END,
          locked_at = NULL,
          last_http_status = $4,
          last_error_code = $5,
@@ -440,6 +604,7 @@ export async function finalizeOutboundJobFromResult(
       result.errorCode ? result.errorCode.slice(0, 64) : null,
       result.errorMessage ? result.errorMessage.slice(0, 300) : null,
       nextAttemptAtIso,
+      rollbackAttemptCount,
     ]
   );
 
@@ -458,20 +623,60 @@ export async function executeClaimedOutboundJob(
   const notify = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
   const nowMs = deps.getNowMs ? deps.getNowMs() : Date.now();
   const payload = parseJobPayload(job.payload);
+  const channel = job.channel ?? getNotificationChannelForWorkflow(job.workflow);
 
-  const result = await notify({
-    workflow: job.workflow,
-    destinationPhone: job.destination_phone,
-    recipientName: job.recipient_name,
-    variables: payload.variables as WhatsAppWorkflowVariablesMap[typeof job.workflow],
-    leadId: job.lead_id,
-    webinarRegistrationId: job.webinar_registration_id,
-    downlineId: job.downline_id ?? null,
-    sentIstDate: payload.sentIstDate ?? null,
-    jobId: job.id,
-    jobKey: job.job_key,
-    campaignNameOverride: payload.campaignNameOverride,
-  });
+  let result: WhatsAppSendResult;
+  if (channel === 'telegram' || isDownlineTelegramWorkflowId(job.workflow)) {
+    if (deps.sendTelegramNotification) {
+      result = await deps.sendTelegramNotification({
+        workflow: job.workflow,
+        downlineId: job.downline_id ?? null,
+        destinationRef: job.destination_ref ?? null,
+        recipientName: job.recipient_name,
+        variables: payload.variables,
+        leadId: job.lead_id,
+        webinarRegistrationId: job.webinar_registration_id,
+        jobId: job.id,
+        jobKey: job.job_key,
+      });
+    } else {
+      // Telegram is the exclusive DL channel; NEVER fall back to WhatsApp/WANotifier.
+      // Use 'provider_unavailable' so the job stays visible in blocked state instead of
+      // being falsely marked delivered, suppressed, or dead-lettered.
+      result = {
+        ok: false,
+        accepted: false,
+        deliveryConfirmed: false,
+        reconciliationRequired: false,
+        state: 'provider_unavailable',
+        retryable: false,
+        provider: 'telegram',
+        workflow: job.workflow,
+        recipientPhone: null,
+        httpStatus: null,
+        providerMessageId: null,
+        providerResponse: null,
+        errorCategory: 'configuration_error',
+        errorCode: 'TELEGRAM_NOT_IMPLEMENTED',
+        errorMessage:
+          'Telegram bot integration is pending Phase 3 implementation; DL notifications never fall back to WhatsApp.',
+        attempts: 0,
+      };
+    }
+  } else {
+    const leadWorkflow = job.workflow as LeadWhatsAppWorkflowId;
+    result = await notify({
+      workflow: leadWorkflow,
+      destinationPhone: job.destination_phone,
+      recipientName: job.recipient_name,
+      variables: payload.variables as LeadWhatsAppWorkflowVariablesMap[typeof leadWorkflow],
+      leadId: job.lead_id,
+      webinarRegistrationId: job.webinar_registration_id,
+      sentIstDate: payload.sentIstDate ?? null,
+      jobId: job.id,
+      jobKey: job.job_key,
+    });
+  }
 
   const finalized = await finalizeOutboundJobFromResult(job, result, runner, nowMs);
   return {
@@ -485,7 +690,7 @@ export async function executeClaimedOutboundJob(
  * Enqueues a durable outbox job and attempts immediate delivery once claimed.
  * Safe across restarts and concurrent triggers via UNIQUE(job_key).
  */
-export async function enqueueAndDispatchWhatsAppJob<W extends WhatsAppWorkflowId>(
+export async function enqueueAndDispatchWhatsAppJob<W extends NotificationWorkflowId>(
   input: EnqueueWhatsAppJobInput<W>,
   deps: WhatsAppJobsDeps = {}
 ): Promise<{
@@ -594,10 +799,12 @@ export async function findDueRetryableOutboundJobs(
 export async function reconcileOutboundWhatsAppJob(
   jobId: number,
   action: 'confirm_sent' | 'requeue_retry',
-  options: { providerMessageId?: string | null } = {},
+  options: { providerMessageId?: string | null; telegramOperational?: boolean } = {},
   runner: QueryRunner = getPool()
 ): Promise<{
   found: boolean;
+  blocked?: boolean;
+  error?: string;
   status?: OutboundJobStatus;
   flagSynced?: boolean;
 }> {
@@ -612,6 +819,18 @@ export async function reconcileOutboundWhatsAppJob(
 
   const nowIso = new Date().toISOString();
   if (action === 'confirm_sent') {
+    if (
+      job.status === 'blocked_provider_unavailable' ||
+      isTelegramUnavailableReason(job.last_error_code)
+    ) {
+      return {
+        found: true,
+        blocked: true,
+        status: job.status,
+        error:
+          'Cannot mark a blocked/unavailable Telegram notification as sent or delivered until Telegram integration is active.',
+      };
+    }
     const cleanMsgId =
       options.providerMessageId && options.providerMessageId.trim()
         ? options.providerMessageId.trim().slice(0, 128)
@@ -645,6 +864,32 @@ export async function reconcileOutboundWhatsAppJob(
   }
 
   // action === 'requeue_retry'
+  if (job.status === 'blocked_provider_unavailable') {
+    if (options.telegramOperational !== true) {
+      return {
+        found: true,
+        blocked: true,
+        status: job.status,
+        error:
+          'Telegram Bot API integration is not yet operational (Phase 3 pending); blocked job cannot be requeued for delivery yet.',
+      };
+    }
+    await runner.query(
+      `UPDATE whatsapp_outbound_jobs
+       SET status = 'failed_retryable',
+           reconciled_at = $2::timestamptz,
+           next_attempt_at = NOW(),
+           locked_at = NULL,
+           attempts = 0,
+           last_error_code = NULL,
+           last_error_message = NULL,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [jobId, nowIso]
+    );
+    return { found: true, status: 'failed_retryable', flagSynced: false };
+  }
+
   await runner.query(
     `UPDATE whatsapp_outbound_jobs
      SET status = 'failed_retryable',
@@ -675,8 +920,9 @@ export interface HonestDeliveryStages {
   messageDelivered: null;
   messageRead: null;
   messageFailed: boolean;
+  blockedUnavailable: boolean;
   reconciliationRequired: boolean;
-  reconciliationSource: 'wanotifier_dashboard_logs' | 'aisensy_dashboard' | null;
+  reconciliationSource: 'wanotifier_dashboard_logs' | 'telegram_bot_api' | 'historical_aisensy' | null;
   honestSummary: string;
 }
 
@@ -691,18 +937,22 @@ export function deriveWhatsAppDeliveryStages(input: {
   const status = String(input.status || '').trim().toLowerCase();
   const provider = String(input.provider || '').trim().toLowerCase();
   const attempts = Number(input.attempts ?? 0);
+  const isBlockedUnavailable =
+    status === 'blocked_provider_unavailable' || status === 'provider_unavailable';
   const isSuppressed =
     status === 'suppressed' || status === 'suppressed_opt_out' || status === 'suppressed_no_consent';
   const isCancelled = status === 'cancelled';
-  const requestAttempted = !isSuppressed && !isCancelled && attempts > 0;
+  const requestAttempted = !isBlockedUnavailable && !isSuppressed && !isCancelled && attempts > 0;
 
   const isAccepted =
-    status === 'accepted' || input.accepted === true || Boolean(input.accepted_at);
+    !isBlockedUnavailable &&
+    (status === 'accepted' || input.accepted === true || Boolean(input.accepted_at));
   const isFailed =
-    status === 'dead_letter' ||
-    status === 'rejected_permanent' ||
-    status === 'failed_transient' ||
-    status === 'failed_retryable';
+    !isBlockedUnavailable &&
+    (status === 'dead_letter' ||
+      status === 'rejected_permanent' ||
+      status === 'failed_transient' ||
+      status === 'failed_retryable');
   const isUncertain = status === 'uncertain_timeout';
 
   const providerAccepted: boolean | null = isAccepted ? true : isFailed ? false : null;
@@ -711,12 +961,17 @@ export function deriveWhatsAppDeliveryStages(input: {
   const reconciliationSource =
     provider === 'wanotifier'
       ? 'wanotifier_dashboard_logs'
-      : provider === 'aisensy'
-        ? 'aisensy_dashboard'
-        : null;
+      : provider === 'telegram'
+        ? 'telegram_bot_api'
+        : provider === 'aisensy'
+          ? 'historical_aisensy'
+          : null;
 
   let honestSummary = 'Pending attempt';
-  if (isCancelled) {
+  if (isBlockedUnavailable) {
+    honestSummary =
+      'Blocked: Telegram bot is not yet implemented/configured — retained in outbox (no WhatsApp fallback, not delivered)';
+  } else if (isCancelled) {
     honestSummary = 'Cancelled before send (booking confirmed, rescheduled, cancelled, or expired)';
   } else if (isSuppressed) {
     honestSummary = 'Suppressed before provider request (PostgreSQL opt-out/consent guard)';
@@ -728,7 +983,9 @@ export function deriveWhatsAppDeliveryStages(input: {
       'Provider accepted; operator confirmed sent via dashboard logs (delivered/read unverified)';
   } else if (isAccepted) {
     honestSummary =
-      'Provider accepted HTTP request; WhatsApp sent/delivered/read status requires WANotifier dashboard check';
+      provider === 'telegram'
+        ? 'Telegram Bot API accepted request; read status unverified'
+        : 'Provider accepted HTTP request; WhatsApp sent/delivered/read status requires WANotifier dashboard check';
   } else if (isFailed) {
     honestSummary = 'Request failed at provider or validation';
   }
@@ -740,6 +997,7 @@ export function deriveWhatsAppDeliveryStages(input: {
     messageDelivered: null,
     messageRead: null,
     messageFailed: isFailed,
+    blockedUnavailable: isBlockedUnavailable,
     reconciliationRequired: isUncertain,
     reconciliationSource,
     honestSummary,

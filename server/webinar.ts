@@ -14,7 +14,7 @@ import {
   handlePostBookingNotifications,
   rescheduleWebinarRegistrationAndReminders,
   sanitizeDlWebinarJoinUrl,
-} from './whatsappScheduler.ts';
+} from './notificationScheduler.ts';
 
 const WEBINAR_API_BASE = (
   process.env.WEBINAR_GG_API_BASE || 'https://webinar-api.webinar.gg/api/v1'

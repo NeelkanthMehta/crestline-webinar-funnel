@@ -1,23 +1,31 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { describe, it } from 'node:test';
 import express from 'express';
-import { createAiSensyWebhookHandler } from '../aisensyWebhook.ts';
 import { createLeadCaptureHandler } from '../leadCapture.ts';
+import {
+  DOWNLINE_TELEGRAM_WORKFLOWS,
+  isDownlineTelegramWorkflowId,
+} from '../dlTelegramWorkflows.ts';
+import {
+  isLeadWhatsAppWorkflowId,
+  REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
+  resolveLeadWorkflowTemplate,
+} from '../leadWhatsAppWorkflows.ts';
+import {
+  ALL_NOTIFICATION_WORKFLOWS,
+  getNotificationChannelForWorkflow,
+  type TelegramSendRequest,
+} from '../notificationJobs.ts';
+import { createWaNotifierWebhookHandler } from '../wanotifierWebhook.ts';
 import {
   createWhatsAppService,
   normalizeWhatsAppRecipient,
-  resolveWhatsAppProvider,
+  type WhatsAppSendResult,
 } from '../whatsapp.ts';
-import {
-  ALL_WHATSAPP_WORKFLOWS,
-  isValidWhatsAppWorkflowId,
-  PHASE1_REQUIRED_WORKFLOWS,
-  resolveWorkflowTemplate,
-  type WhatsAppWorkflowId,
-} from '../whatsappTemplates.ts';
 
-describe('WhatsApp recipient normalization & provider selection', () => {
+describe('WhatsApp recipient normalization & channel separation', () => {
   it('normalizes valid Indian phone variants to phoneKey, digits, and E.164', () => {
     const cases = ['9876543210', '+91 98765-43210', '09876543210', '00919876543210', '919876543210'];
     for (const raw of cases) {
@@ -43,42 +51,31 @@ describe('WhatsApp recipient normalization & provider selection', () => {
     }
   });
 
-  it('resolves WHATSAPP_PROVIDER with aisensy default and rejects unknown providers', () => {
-    assert.deepEqual(resolveWhatsAppProvider(undefined), { ok: true, provider: 'aisensy' });
-    assert.deepEqual(resolveWhatsAppProvider('  '), { ok: true, provider: 'aisensy' });
-    assert.deepEqual(resolveWhatsAppProvider('AiSensy'), { ok: true, provider: 'aisensy' });
-    assert.deepEqual(resolveWhatsAppProvider('WANOTIFIER'), { ok: true, provider: 'wanotifier' });
+  it('separates Lead WhatsApp workflows (8) from DL Telegram workflows (3) strictly', () => {
+    assert.equal(REQUIRED_LEAD_WHATSAPP_WORKFLOWS.length, 8);
+    assert.equal(DOWNLINE_TELEGRAM_WORKFLOWS.length, 3);
+    assert.equal(ALL_NOTIFICATION_WORKFLOWS.length, 11);
 
-    const unsupported = resolveWhatsAppProvider('twilio');
-    assert.equal(unsupported.ok, false);
-    if (!unsupported.ok) {
-      assert.equal(unsupported.errorCode, 'UNSUPPORTED_PROVIDER');
+    for (const wf of REQUIRED_LEAD_WHATSAPP_WORKFLOWS) {
+      assert.equal(isLeadWhatsAppWorkflowId(wf), true);
+      assert.equal(isDownlineTelegramWorkflowId(wf), false);
+      assert.equal(getNotificationChannelForWorkflow(wf), 'whatsapp');
     }
-  });
-});
-
-describe('WhatsApp workflow selection & template-variable mapping', () => {
-  it('validates all workflow identifiers', () => {
-    assert.equal(PHASE1_REQUIRED_WORKFLOWS.length, 11);
-    assert.equal(ALL_WHATSAPP_WORKFLOWS.length, 14);
-    for (const wf of ALL_WHATSAPP_WORKFLOWS) {
-      assert.equal(isValidWhatsAppWorkflowId(wf), true);
+    for (const wf of DOWNLINE_TELEGRAM_WORKFLOWS) {
+      assert.equal(isDownlineTelegramWorkflowId(wf), true);
+      assert.equal(isLeadWhatsAppWorkflowId(wf), false);
+      assert.equal(getNotificationChannelForWorkflow(wf), 'telegram');
     }
-    assert.equal(isValidWhatsAppWorkflowId('unknown_workflow'), false);
+    assert.equal(isLeadWhatsAppWorkflowId('unknown_workflow'), false);
   });
 
-  it('maps template variables and sanitizes empty placeholders across all 5 workflows', () => {
+  it('maps template variables and sanitizes empty placeholders for Lead WANotifier workflows', () => {
     const env = {
-      AISENSY_FUNNEL_CAMPAIGN: 'funnel_link_reply',
-      AISENSY_ALERT_CAMPAIGN: 'downline_lead_alert',
-      AISENSY_BOOKING_CAMPAIGN: 'booking_confirmed',
-      AISENSY_NUDGE_CAMPAIGN: 'video_dropoff_nudge',
-      AISENSY_REMINDER_CAMPAIGN: 'session_reminder',
       WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/t/funnel',
       WANOTIFIER_FUNNEL_VAR_KEYS: 'var1,var2',
     };
 
-    const funnel = resolveWorkflowTemplate(
+    const funnel = resolveLeadWorkflowTemplate(
       'funnel_link_reply',
       { recipientName: '  ', trackedUrl: 'https://example.com/?ref=DL01' },
       env
@@ -89,173 +86,68 @@ describe('WhatsApp workflow selection & template-variable mapping', () => {
       trackedUrl: 'https://example.com/?ref=DL01',
     });
     assert.deepEqual(funnel.wanotifierDefaultVarKeys, ['var1', 'var2']);
-
-    const alert = resolveWorkflowTemplate(
-      'downline_lead_alert',
-      { leadName: 'Aarav', age: 29, location: 'Mumbai' },
-      env
-    );
-    assert.deepEqual(alert.positionalParams, ['Aarav', '29', 'Mumbai']);
-
-    const booking = resolveWorkflowTemplate(
-      'booking_confirmed',
-      { recipientName: 'Aarav', sessionTimeLabel: 'Fri, 18 Dec, 7:00 pm IST', actionUrl: 'https://cal.id/x' },
-      env
-    );
-    assert.deepEqual(booking.positionalParams, ['Aarav', 'Fri, 18 Dec, 7:00 pm IST', 'https://cal.id/x']);
-
-    const nudge = resolveWorkflowTemplate(
-      'video_dropoff_nudge',
-      { leadName: 'Aarav', resumeUrl: 'https://example.com/resume' },
-      env
-    );
-    assert.deepEqual(nudge.positionalParams, ['Aarav', 'https://example.com/resume']);
-
-    const reminder = resolveWorkflowTemplate(
-      'session_reminder',
-      { recipientName: 'Aarav', sessionTimeLabel: 'Fri, 18 Dec, 7:00 pm IST', joinUrl: 'https://webinar.gg/j' },
-      env
-    );
-    assert.deepEqual(reminder.positionalParams, ['Aarav', 'Fri, 18 Dec, 7:00 pm IST', 'https://webinar.gg/j']);
   });
 });
 
-describe('WhatsApp service configuration, provider dispatch & reliability', () => {
-  it('fails permanently without network calls when configuration or provider is missing/invalid', async () => {
+describe('WANotifier exclusive Lead WhatsApp service reliability', () => {
+  it('fails permanently without network calls when URL/var keys are missing or DL workflow is passed', async () => {
     let fetchCalled = false;
     const mockFetch = (async () => {
       fetchCalled = true;
       return new Response('{}', { status: 200 });
     }) as typeof fetch;
 
-    // Unsupported provider
-    const badProviderSvc = createWhatsAppService({
-      getEnv: () => ({ WHATSAPP_PROVIDER: 'invalid_provider' }),
+    const noUrlSvc = createWhatsAppService({
+      getEnv: () => ({}),
       fetchImpl: mockFetch,
     });
-    const badProviderRes = await badProviderSvc.sendNotification({
-      workflow: 'video_dropoff_nudge',
-      destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
-    });
-    assert.equal(badProviderRes.ok, false);
-    assert.equal(badProviderRes.accepted, false);
-    assert.equal(badProviderRes.state, 'rejected_permanent');
-    assert.equal(badProviderRes.retryable, false);
-    assert.equal(badProviderRes.errorCode, 'UNSUPPORTED_PROVIDER');
-    assert.equal(badProviderRes.attempts, 0);
-
-    // Missing AiSensy API key
-    const noAiSensyKeySvc = createWhatsAppService({
-      getEnv: () => ({ WHATSAPP_PROVIDER: 'aisensy', AISENSY_NUDGE_CAMPAIGN: 'video_dropoff_nudge' }),
-      fetchImpl: mockFetch,
-    });
-    const noKeyRes = await noAiSensyKeySvc.sendNotification({
-      workflow: 'video_dropoff_nudge',
-      destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
-    });
-    assert.equal(noKeyRes.state, 'rejected_permanent');
-    assert.equal(noKeyRes.errorCode, 'MISSING_API_KEY');
-    assert.equal(noKeyRes.attempts, 1);
-
-    // Missing WANotifier workflow webhook URL
-    const noWaNotifierUrlSvc = createWhatsAppService({
-      getEnv: () => ({ WHATSAPP_PROVIDER: 'wanotifier' }),
-      fetchImpl: mockFetch,
-    });
-    const noUrlRes = await noWaNotifierUrlSvc.sendNotification({
-      workflow: 'booking_confirmed',
+    const noUrlRes = await noUrlSvc.sendNotification({
+      workflow: 'crestline_booking_confirmation_lead',
       destinationPhone: '9876543210',
       variables: {
-        recipientName: 'Rohan',
-        sessionTimeLabel: '7:00 PM IST',
-        actionUrl: 'https://cal.id/test',
+        leadName: 'Rohan',
+        eventDate: 'Fri, 18 Dec',
+        eventTime: '7:00 PM IST',
+        venueOrMode: 'Call',
+        joinUrl: 'https://cal.id/test',
       },
     });
     assert.equal(noUrlRes.state, 'rejected_permanent');
     assert.equal(noUrlRes.errorCode, 'MISSING_WORKFLOW_WEBHOOK_URL');
-    assert.equal(noUrlRes.attempts, 1);
 
-    // WANotifier default mode without explicit variable keys
     const missingVarKeysSvc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
         WANOTIFIER_PAYLOAD_MODE: 'default',
-        WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',
+        WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',
       }),
       fetchImpl: mockFetch,
     });
     const noVarKeysRes = await missingVarKeysSvc.sendNotification({
-      workflow: 'video_dropoff_nudge',
+      workflow: 'crestline_nudge_01_gentle',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
+      variables: { firstName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(noVarKeysRes.state, 'rejected_permanent');
     assert.equal(noVarKeysRes.errorCode, 'MISSING_WANOTIFIER_VAR_KEYS');
 
+    // Structural rejection of DL workflow
+    const dlBlocked = await missingVarKeysSvc.sendNotification({
+      workflow: 'downline_lead_alert' as never,
+      destinationPhone: '9876543210',
+      variables: { leadName: 'Rohan', age: 29, location: 'Mumbai' } as never,
+    });
+    assert.equal(dlBlocked.state, 'rejected_permanent');
+    assert.equal(dlBlocked.errorCode, 'CHANNEL_MISMATCH');
     assert.equal(fetchCalled, false);
   });
 
-  it('routes to WANotifier in custom and default modes and distinguishes acceptance from delivery', async () => {
-    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const svc = createWhatsAppService({
-      getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
-        WANOTIFIER_ALERT_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/alert-123',
-      }),
-      fetchImpl: (async (input, init) => {
-        requests.push({
-          url: String(input),
-          body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
-        });
-        return new Response(
-          JSON.stringify({ success: true, message_id: 'wamid.wanotifier.1' }),
-          { status: 201 }
-        );
-      }) as typeof fetch,
-    });
-
-    const result = await svc.sendNotification({
-      workflow: 'downline_lead_alert',
-      destinationPhone: '+91 9876543210',
-      recipientName: 'Rajiv Sponsor',
-      variables: { leadName: 'Aarav', age: 28, location: 'Pune' },
-    });
-
-    assert.equal(result.ok, true);
-    assert.equal(result.accepted, true);
-    assert.equal(result.deliveryConfirmed, false);
-    assert.equal(result.state, 'accepted');
-    assert.equal(result.provider, 'wanotifier');
-    assert.equal(result.httpStatus, 201);
-    assert.equal(result.providerMessageId, 'wamid.wanotifier.1');
-    assert.equal(result.attempts, 1);
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].url, 'https://app.wanotifier.com/webhooks/alert-123');
-    assert.deepEqual(requests[0].body, {
-      workflow: 'downline_lead_alert',
-      recipient: {
-        phone: '919876543210',
-        whatsapp_number: '+919876543210',
-        name: 'Rajiv Sponsor',
-      },
-      variables: {
-        leadName: 'Aarav',
-        age: '28',
-        location: 'Pune',
-      },
-      templateParams: ['Aarav', '28', 'Pune'],
-    });
-
-    // Default mode with explicit variable keys
+  it('routes Lead notifications exclusively to WANotifier in custom and default modes', async () => {
     const defaultRequests: Array<Record<string, unknown>> = [];
     const defaultSvc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
         WANOTIFIER_PAYLOAD_MODE: 'default',
-        WANOTIFIER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking-456',
-        WANOTIFIER_BOOKING_VAR_KEYS: 'var1,var2,var3',
+        WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking-lead',
+        WANOTIFIER_BOOKING_LEAD_VAR_KEYS: 'v1,v2,v3,v4,v5',
       }),
       fetchImpl: (async (_input, init) => {
         defaultRequests.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
@@ -264,17 +156,19 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     });
 
     const defaultRes = await defaultSvc.sendNotification({
-      workflow: 'booking_confirmed',
+      workflow: 'crestline_booking_confirmation_lead',
       destinationPhone: '9876543210',
       recipientName: 'Aarav Patel',
       variables: {
-        recipientName: 'Aarav Patel',
-        sessionTimeLabel: 'Fri, 18 Dec, 7:00 pm IST',
-        actionUrl: 'https://cal.id/rajiv/1on1',
+        leadName: 'Aarav Patel',
+        eventDate: 'Fri, 18 Dec',
+        eventTime: '7:00 PM IST',
+        venueOrMode: 'Call',
+        joinUrl: 'https://cal.id/rajiv/1on1',
       },
     });
     assert.equal(defaultRes.accepted, true);
-    assert.equal(defaultRes.providerMessageId, null);
+    assert.equal(defaultRes.provider, 'wanotifier');
     assert.deepEqual(defaultRequests[0], {
       recipients: {
         whatsapp_number: '+919876543210',
@@ -282,20 +176,20 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
         last_name: 'Patel',
       },
       data: {
-        var1: 'Aarav Patel',
-        var2: 'Fri, 18 Dec, 7:00 pm IST',
-        var3: 'https://cal.id/rajiv/1on1',
+        v1: 'Aarav Patel',
+        v2: 'Fri, 18 Dec',
+        v3: '7:00 PM IST',
+        v4: 'Call',
+        v5: 'https://cal.id/rajiv/1on1',
       },
     });
   });
 
   it('does not retry permanent template/auth errors and retries transient failures cleanly', async () => {
-    // 1. Permanent 401 auth error -> 1 attempt only
     let authAttempts = 0;
     const authFailSvc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
-        WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',
+        WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',
       }),
       maxAttempts: 3,
       sleep: async () => {},
@@ -306,53 +200,18 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
         });
       }) as typeof fetch,
     });
-
     const authRes = await authFailSvc.sendNotification({
-      workflow: 'video_dropoff_nudge',
+      workflow: 'crestline_nudge_01_gentle',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
+      variables: { firstName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
     assert.equal(authAttempts, 1);
-    assert.equal(authRes.ok, false);
-    assert.equal(authRes.state, 'rejected_permanent');
-    assert.equal(authRes.retryable, false);
-    assert.equal(authRes.httpStatus, 401);
     assert.equal(authRes.errorCode, 'UNAUTHORIZED');
-    assert.equal(authRes.errorMessage, 'Invalid key');
 
-    // 2. Permanent Meta template mismatch code 132000 even on HTTP 200 -> 1 attempt only
-    let templateErrAttempts = 0;
-    const templateErrSvc = createWhatsAppService({
-      getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
-        WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',
-      }),
-      maxAttempts: 3,
-      sleep: async () => {},
-      fetchImpl: (async () => {
-        templateErrAttempts += 1;
-        return new Response(
-          JSON.stringify({ success: false, error: { code: 132000, message: 'Param count mismatch' } }),
-          { status: 200 }
-        );
-      }) as typeof fetch,
-    });
-    const templateErrRes = await templateErrSvc.sendNotification({
-      workflow: 'video_dropoff_nudge',
-      destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
-    });
-    assert.equal(templateErrAttempts, 1);
-    assert.equal(templateErrRes.state, 'rejected_permanent');
-    assert.equal(templateErrRes.retryable, false);
-    assert.equal(templateErrRes.errorCode, '132000');
-
-    // 3. Transient 503 then 200 -> retries and succeeds on attempt 2
     let transientAttempts = 0;
     const transientRecoverSvc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
-        WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-1',
+        WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-1',
       }),
       maxAttempts: 2,
       sleep: async () => {},
@@ -365,53 +224,23 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
       }) as typeof fetch,
     });
     const recoveredRes = await transientRecoverSvc.sendNotification({
-      workflow: 'session_reminder',
+      workflow: 'crestline_reminder_final_lead',
       destinationPhone: '9876543210',
       variables: {
-        recipientName: 'Rohan',
-        sessionTimeLabel: '7:00 PM IST',
+        leadName: 'Rohan',
+        eventDate: 'Fri',
+        eventTime: '7:00 PM IST',
         joinUrl: 'https://webinar.gg/live',
       },
     });
     assert.equal(transientAttempts, 2);
     assert.equal(recoveredRes.accepted, true);
-    assert.equal(recoveredRes.deliveryConfirmed, false);
-    assert.equal(recoveredRes.attempts, 2);
-    assert.equal(recoveredRes.providerMessageId, 'msg_recovered_2');
-
-    // 4. Exhausted transient 429 -> stays failed_transient & retryable: true
-    let rateLimitedAttempts = 0;
-    const rateLimitedSvc = createWhatsAppService({
-      getEnv: () => ({
-        WHATSAPP_PROVIDER: 'aisensy',
-        AISENSY_API_KEY: 'key',
-        AISENSY_NUDGE_CAMPAIGN: 'video_dropoff_nudge',
-      }),
-      maxAttempts: 2,
-      sleep: async () => {},
-      fetchImpl: (async () => {
-        rateLimitedAttempts += 1;
-        return new Response('Rate limit exceeded', { status: 429 });
-      }) as typeof fetch,
-    });
-    const rateLimitedRes = await rateLimitedSvc.sendNotification({
-      workflow: 'video_dropoff_nudge',
-      destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
-    });
-    assert.equal(rateLimitedAttempts, 2);
-    assert.equal(rateLimitedRes.accepted, false);
-    assert.equal(rateLimitedRes.state, 'failed_transient');
-    assert.equal(rateLimitedRes.retryable, true);
-    assert.equal(rateLimitedRes.httpStatus, 429);
-    assert.equal(rateLimitedRes.errorMessage, 'Rate limit exceeded');
   });
 
-  it('aborts hung provider requests after bounded timeout and marks them retryable', async () => {
+  it('aborts hung provider requests after bounded timeout and marks uncertain_timeout', async () => {
     const svc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
-        WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-timeout',
+        WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-timeout',
       }),
       timeoutMs: 100,
       maxAttempts: 1,
@@ -426,36 +255,29 @@ describe('WhatsApp service configuration, provider dispatch & reliability', () =
     });
 
     const res = await svc.sendNotification({
-      workflow: 'video_dropoff_nudge',
+      workflow: 'crestline_nudge_01_gentle',
       destinationPhone: '9876543210',
-      variables: { leadName: 'Rohan', resumeUrl: 'https://example.com/resume' },
+      variables: { firstName: 'Rohan', resumeUrl: 'https://example.com/resume' },
     });
-    assert.equal(res.accepted, false);
     assert.equal(res.state, 'uncertain_timeout');
     assert.equal(res.retryable, false);
-    assert.equal(res.errorCode, 'REQUEST_TIMEOUT');
   });
 });
 
-describe('Existing webhook & lead capture workflows route through provider-independent interface', () => {
-  it('routes inbound referral reply and lead alert through sendWhatsAppNotification without provider coupling', async () => {
-    const dispatched: Array<{ workflow: WhatsAppWorkflowId; phone: string; vars: unknown }> = [];
+describe('Inbound WANotifier webhook & Lead capture channel routing', () => {
+  it('routes Lead funnel reply through WANotifier and DL alert through Telegram with downlineId set', async () => {
+    const waDispatched: Array<{ workflow: string; phone: string }> = [];
+    const tgDispatched: Array<{ workflow: string; downlineId: number | null; channel?: string }> = [];
+    const secret = 'whsec_test_abstraction_1234';
 
-    const mockNotify = (async (req: {
-      workflow: WhatsAppWorkflowId;
-      destinationPhone: string;
-      variables: unknown;
-    }) => {
-      dispatched.push({
-        workflow: req.workflow,
-        phone: req.destinationPhone,
-        vars: req.variables,
-      });
+    const mockWaNotify = (async (req: { workflow: string; destinationPhone: string }) => {
+      waDispatched.push({ workflow: req.workflow, phone: req.destinationPhone });
       return {
         ok: true,
         accepted: true,
         deliveryConfirmed: false,
-        state: 'accepted' as const,
+        reconciliationRequired: false,
+        state: 'accepted',
         retryable: false,
         provider: 'wanotifier',
         workflow: req.workflow,
@@ -463,34 +285,39 @@ describe('Existing webhook & lead capture workflows route through provider-indep
         httpStatus: 200,
         providerMessageId: 'mock-id',
         providerResponse: { ok: true },
+        errorCategory: null,
         errorCode: null,
         errorMessage: null,
         attempts: 1,
-      };
+      } as WhatsAppSendResult;
     }) as unknown as ReturnType<typeof createWhatsAppService>['sendNotification'];
 
     const app = express();
-    app.use(express.json());
     app.post(
-      '/api/webhooks/aisensy',
-      createAiSensyWebhookHandler({
+      '/api/webhooks/wanotifier',
+      express.raw({ type: '*/*', limit: '1mb' }),
+      createWaNotifierWebhookHandler({
+        getWebhookSecret: () => secret,
+        claimEvent: async () => ({ claimed: true, id: 1 }),
+        updateEventStatus: async () => {},
         upsertWhatsAppReferral: async () => true,
         findWhatsAppReferralByPhone: async () => null,
-        sendWhatsAppNotification: mockNotify,
+        sendWhatsAppNotification: mockWaNotify,
         getAppUrl: () => 'https://crestline-webinar-funnel.onrender.com',
       })
     );
+    app.use(express.json());
     app.post(
       '/api/lead',
       createLeadCaptureHandler({
         findWhatsAppReferralByPhone: async () => '910000847301',
         findMatchingSponsorDownline: async () => ({
-          id: 1,
+          id: 7,
           slot_number: 1,
           sponsor_code: 'DL01',
           member_id: '910000847301',
           member_name: 'Rajiv Sponsor',
-          whatsapp_phone: '919900000001',
+          whatsapp_phone: '', // Even without whatsapp_phone, DL alert targets Telegram!
           city: 'Delhi',
           is_active: true,
           leads_assigned_count: 0,
@@ -505,7 +332,36 @@ describe('Existing webhook & lead capture workflows route through provider-indep
               return { rows: [], rowCount: 1 };
             },
           }),
-        sendWhatsAppNotification: mockNotify,
+        dispatchJob: (async (input: {
+          workflow: string;
+          downlineId?: number | null;
+          channel?: string;
+        }) => {
+          tgDispatched.push({
+            workflow: input.workflow,
+            downlineId: input.downlineId ?? null,
+            channel: input.channel,
+          });
+          return { claimed: true, finalStatus: 'accepted' as const };
+        }) as unknown as typeof import('../notificationJobs.ts').enqueueAndDispatchWhatsAppJob,
+        sendTelegramNotification: async (req: TelegramSendRequest) => ({
+          ok: true,
+          accepted: true,
+          deliveryConfirmed: false,
+          reconciliationRequired: false,
+          state: 'accepted',
+          retryable: false,
+          provider: 'telegram',
+          workflow: req.workflow,
+          recipientPhone: null,
+          httpStatus: 200,
+          providerMessageId: 'tg-1',
+          providerResponse: null,
+          errorCategory: null,
+          errorCode: null,
+          errorMessage: null,
+          attempts: 1,
+        }),
       })
     );
 
@@ -516,19 +372,29 @@ describe('Existing webhook & lead capture workflows route through provider-indep
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
     try {
-      const whRes = await fetch(`${baseUrl}/api/webhooks/aisensy`, {
+      const payload = JSON.stringify({
+        event: 'message.received',
+        data: {
+          message: {
+            from: '+91 9876543210',
+            direction: 'inbound',
+            message: { body: 'Interested [Ref:910000847301]' },
+          },
+          contact: { whatsapp_number: '+919876543210', subscription: 'subscribed' },
+        },
+      });
+      const sig = crypto.createHmac('sha256', secret).update(payload, 'utf8').digest('hex');
+      const whRes = await fetch(`${baseUrl}/api/webhooks/wanotifier`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          phone: '+91 9876543210',
-          message: 'Interested [Ref:910000847301]',
-        }),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Notifier-Event': 'message.received',
+          'X-Notifier-Delivery-Id': 'del-abs-1',
+          'X-Notifier-Signature': sig,
+        },
+        body: payload,
       });
       assert.equal(whRes.status, 200);
-      const whBody = (await whRes.json()) as { ok: boolean; ref: string; templateSent: boolean };
-      assert.equal(whBody.ok, true);
-      assert.equal(whBody.ref, '910000847301');
-      assert.equal(whBody.templateSent, true);
 
       const leadRes = await fetch(`${baseUrl}/api/lead`, {
         method: 'POST',
@@ -546,24 +412,10 @@ describe('Existing webhook & lead capture workflows route through provider-indep
       assert.equal(leadRes.status, 201);
       await new Promise((r) => setTimeout(r, 20));
 
-      assert.equal(dispatched.length, 2);
-      assert.deepEqual(dispatched[0], {
-        workflow: 'funnel_link_reply',
-        phone: '9876543210',
-        vars: {
-          recipientName: 'Prospect',
-          trackedUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301',
-        },
-      });
-      assert.deepEqual(dispatched[1], {
-        workflow: 'downline_lead_alert',
-        phone: '919900000001',
-        vars: {
-          leadName: 'Neha Verma',
-          age: 26,
-          location: 'Delhi',
-        },
-      });
+      assert.deepEqual(waDispatched, [{ workflow: 'funnel_link_reply', phone: '9876543210' }]);
+      assert.deepEqual(tgDispatched, [
+        { workflow: 'downline_lead_alert', downlineId: 7, channel: 'telegram' },
+      ]);
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve()))

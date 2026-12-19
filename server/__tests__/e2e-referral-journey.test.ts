@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { after, describe, it } from 'node:test';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { readUrlContext } from '../../src/lib/funnel.ts';
-import { sendAiSensyTemplate } from '../aisensy.ts';
-import { createAiSensyWebhookHandler } from '../aisensyWebhook.ts';
 import {
   type AssignmentMode,
   type DownlineRecord,
@@ -16,6 +15,9 @@ import {
   upsertWhatsAppReferral,
 } from '../db.ts';
 import { createLeadCaptureHandler } from '../leadCapture.ts';
+import type { TelegramSendRequest } from '../notificationJobs.ts';
+import { createWaNotifierWebhookHandler } from '../wanotifierWebhook.ts';
+import { createWhatsAppService } from '../whatsapp.ts';
 
 interface LeadTableRow extends MatchedLeadBookingRow {
   age_bracket: string;
@@ -276,17 +278,39 @@ function createInMemoryDb(initialDownlines: DownlineRecord[]): InMemoryDb {
   };
 }
 
-async function startE2EServer(db: InMemoryDb) {
+async function startE2EServer(db: InMemoryDb, webhookSecret: string) {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
 
-  const webhookHandler = createAiSensyWebhookHandler({
+  const telegramCalls: TelegramSendRequest[] = [];
+  const whatsappSvc = createWhatsAppService({
+    getEnv: () => ({
+      WANOTIFIER_PAYLOAD_MODE: 'custom',
+      WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/funnel',
+    }),
+    checkConsent: async () => ({ allowed: true, reasonCode: null, reasonMessage: null }),
+    checkOptOut: async () => false,
+    logAttempt: async () => 1,
+    maxAttempts: 1,
+  });
+
+  const webhookEvents = new Map<string, number>();
+  const webhookHandler = createWaNotifierWebhookHandler({
+    getWebhookSecret: () => webhookSecret,
+    claimEvent: async (input) => {
+      const key = `${input.provider}:${input.deliveryId}`;
+      if (webhookEvents.has(key)) {
+        return { claimed: false as const, existingStatus: 'completed' };
+      }
+      const id = webhookEvents.size + 1;
+      webhookEvents.set(key, id);
+      return { claimed: true as const, id };
+    },
+    updateEventStatus: async () => {},
     upsertWhatsAppReferral: (rawPhone, rawRefId) =>
       upsertWhatsAppReferral(rawPhone, rawRefId, db.runner),
     findWhatsAppReferralByPhone: (rawPhone) => findWhatsAppReferralByPhone(rawPhone, db.runner),
-    sendAiSensyTemplate,
+    sendWhatsAppNotification: (req) => whatsappSvc.sendNotification(req),
     getAppUrl: () => process.env.APP_URL,
-    getCampaignName: () => process.env.AISENSY_FUNNEL_CAMPAIGN || 'funnel_link_reply',
   });
 
   const leadCaptureHandler = createLeadCaptureHandler({
@@ -294,13 +318,47 @@ async function startE2EServer(db: InMemoryDb) {
     findMatchingSponsorDownline: (sponsorId, referralPhone) =>
       findMatchingSponsorDownline(sponsorId, referralPhone, db.runner),
     withTransaction: async (fn) => fn(db.runner),
-    sendAiSensyTemplate,
-    getAlertCampaignName: () => process.env.AISENSY_ALERT_CAMPAIGN || 'downline_lead_alert',
+    dispatchJob: async (input) => {
+      if (input.channel === 'telegram' || input.workflow === 'downline_lead_alert') {
+        telegramCalls.push({
+          workflow: input.workflow,
+          downlineId: input.downlineId ?? null,
+          recipientName: input.recipientName || '',
+          variables: input.variables as Record<string, unknown>,
+          leadId: input.leadId ?? null,
+          jobKey: input.jobKey,
+        });
+        return {
+          claimed: true,
+          finalStatus: 'accepted',
+          result: {
+            ok: true,
+            accepted: true,
+            deliveryConfirmed: false,
+            reconciliationRequired: false,
+            state: 'accepted',
+            retryable: false,
+            provider: 'telegram',
+            workflow: input.workflow,
+            recipientPhone: null,
+            httpStatus: 200,
+            providerMessageId: 'tg_mock_1',
+            providerResponse: null,
+            errorCategory: null,
+            errorCode: null,
+            errorMessage: null,
+            attempts: 1,
+          },
+        };
+      }
+      throw new Error(`Unexpected dispatch channel: ${String(input.channel)}`);
+    },
   });
 
-  app.post('/api/webhooks/aisensy', (req, res, next) => {
+  app.post('/api/webhooks/wanotifier', express.raw({ type: '*/*', limit: '1mb' }), (req, res, next) => {
     Promise.resolve(webhookHandler(req, res)).catch(next);
   });
+  app.use(express.json({ limit: '1mb' }));
   app.post(['/api/lead', '/api/leads'], (req, res, next) => {
     Promise.resolve(leadCaptureHandler(req, res)).catch(next);
   });
@@ -326,6 +384,7 @@ async function startE2EServer(db: InMemoryDb) {
 
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
+    telegramCalls,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -333,20 +392,18 @@ async function startE2EServer(db: InMemoryDb) {
   };
 }
 
-describe('End-to-end AiSensy referral journey & sponsor-lock survival', () => {
+describe('End-to-end WANotifier referral journey, Telegram DL alert & sponsor-lock survival', () => {
   const originalFetch = globalThis.fetch;
-  const originalApiKey = process.env.AISENSY_API_KEY;
   const originalAppUrl = process.env.APP_URL;
 
   after(() => {
     globalThis.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.AISENSY_API_KEY;
-    else process.env.AISENSY_API_KEY = originalApiKey;
     if (originalAppUrl === undefined) delete process.env.APP_URL;
     else process.env.APP_URL = originalAppUrl;
   });
 
   it('simulates full steps 1-11 and proves sponsor_lock survives campaign fallback routing', async () => {
+    const webhookSecret = 'whsec_e2e_referral_test_123';
     const db = createInMemoryDb([
       {
         id: 1,
@@ -374,32 +431,35 @@ describe('End-to-end AiSensy referral journey & sponsor-lock survival', () => {
       },
     ]);
 
-    const outboundAiSensyCalls: Array<{
+    const outboundWaNotifierCalls: Array<{
       url: string;
-      campaignName: string;
-      destination: string;
-      templateParams: string[];
+      workflow: string;
+      phone: string;
+      variables: Record<string, unknown>;
     }> = [];
 
-    process.env.AISENSY_API_KEY = 'mock-aisensy-key';
     delete process.env.APP_URL;
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const payload = JSON.parse(String(init?.body || '{}')) as {
-        campaignName: string;
-        destination: string;
-        templateParams: string[];
+        workflow: string;
+        recipient?: { whatsapp_number?: string; phone?: string };
+        variables?: Record<string, unknown>;
       };
-      outboundAiSensyCalls.push({
+      outboundWaNotifierCalls.push({
         url: String(input),
-        campaignName: payload.campaignName,
-        destination: payload.destination,
-        templateParams: payload.templateParams,
+        workflow: payload.workflow,
+        phone: payload.recipient?.whatsapp_number || payload.recipient?.phone || '',
+        variables: payload.variables || {},
       });
-      return new Response(JSON.stringify({ success: true }), { status: 200 });
+      return new Response(JSON.stringify({ id: `wamid_wn_${outboundWaNotifierCalls.length}` }), {
+        status: 200,
+      });
     }) as typeof fetch;
 
-    const srv = await startE2EServer(db);
+    const srv = await startE2EServer(db, webhookSecret);
+    const signBody = (raw: string) =>
+      crypto.createHmac('sha256', webhookSecret).update(raw).digest('hex');
 
     try {
       // Step 1: Sponsor generates WhatsApp referral link (matching PartnerGenerator.tsx)
@@ -408,21 +468,26 @@ describe('End-to-end AiSensy referral journey & sponsor-lock survival', () => {
       const decodedText = new URL(waMeUrl).searchParams.get('text') || '';
       assert.equal(decodedText, prefilledMessage);
 
-      // Steps 2-8: Prospect sends WhatsApp message; AiSensy invokes /api/webhooks/aisensy
-      const webhookRes = await originalFetch(`${srv.baseUrl}/api/webhooks/aisensy`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          topic: 'message.sender.user',
-          data: {
-            message: {
-              id: 'wamid.e2e.001',
-              sender: 'USER',
-              phone_number: '+91 9876543210',
-              message_content: { text: decodedText },
-            },
+      // Steps 2-8: Prospect sends WhatsApp message; WANotifier invokes signed /api/webhooks/wanotifier
+      const firstBody = JSON.stringify({
+        event: 'message.received',
+        data: {
+          contact: { whatsapp_number: '+91 9876543210' },
+          message: {
+            message_id: 'wamid.e2e.001',
+            text: { body: decodedText },
           },
-        }),
+        },
+      });
+      const webhookRes = await originalFetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Notifier-Event': 'message.received',
+          'X-Notifier-Delivery-Id': 'deliv-e2e-001',
+          'X-Notifier-Signature': signBody(firstBody),
+        },
+        body: firstBody,
       });
       assert.equal(webhookRes.status, 200);
       const webhookBody = (await webhookRes.json()) as { ok: boolean; ref: string; templateSent: boolean };
@@ -437,58 +502,58 @@ describe('End-to-end AiSensy referral journey & sponsor-lock survival', () => {
       assert.equal(storedMapping.raw_phone, '+91 9876543210');
       assert.equal(storedMapping.ref_id, '910000847301');
 
-      // Steps 7-8 check: Outbound AiSensy template contains tracked landing page URL
-      assert.equal(outboundAiSensyCalls.length, 1);
-      assert.equal(outboundAiSensyCalls[0].url, 'https://backend.aisensy.com/campaign/t1/api/v2');
-      assert.equal(outboundAiSensyCalls[0].campaignName, 'funnel_link_reply');
-      assert.equal(outboundAiSensyCalls[0].destination, '919876543210');
-      const trackedLandingUrl = outboundAiSensyCalls[0].templateParams[1];
+      // Steps 7-8 check: Outbound WANotifier workflow contains tracked landing page URL
+      assert.equal(outboundWaNotifierCalls.length, 1);
+      assert.equal(outboundWaNotifierCalls[0].url, 'https://app.wanotifier.com/webhooks/funnel');
+      assert.equal(outboundWaNotifierCalls[0].workflow, 'funnel_link_reply');
+      assert.equal(outboundWaNotifierCalls[0].phone, '+919876543210');
+      const trackedLandingUrl = String(outboundWaNotifierCalls[0].variables.trackedUrl || '');
       assert.equal(
         trackedLandingUrl,
         'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301'
       );
 
       // Duplicate inbound message must NOT trigger another outbound template or corrupt DB
-      const dupRes = await originalFetch(`${srv.baseUrl}/api/webhooks/aisensy`, {
+      const dupRes = await originalFetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          topic: 'message.sender.user',
-          data: {
-            message: {
-              id: 'wamid.e2e.001',
-              sender: 'USER',
-              phone_number: '+91 9876543210',
-              message_content: { text: decodedText },
-            },
-          },
-        }),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Notifier-Event': 'message.received',
+          'X-Notifier-Delivery-Id': 'deliv-e2e-001',
+          'X-Notifier-Signature': signBody(firstBody),
+        },
+        body: firstBody,
       });
       assert.equal(dupRes.status, 200);
       assert.equal(((await dupRes.json()) as { duplicate?: boolean }).duplicate, true);
-      assert.equal(outboundAiSensyCalls.length, 1);
+      assert.equal(outboundWaNotifierCalls.length, 1);
 
       // Follow-up message with missing referral code preserves 910000847301
-      const missingRefFollowUp = await originalFetch(`${srv.baseUrl}/api/webhooks/aisensy`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          topic: 'message.sender.user',
-          data: {
-            message: {
-              id: 'wamid.e2e.002',
-              sender: 'USER',
-              phone_number: '919876543210',
-              message_content: { text: 'Please send the link again' },
-            },
+      const followUpBody = JSON.stringify({
+        event: 'message.received',
+        data: {
+          contact: { whatsapp_number: '919876543210' },
+          message: {
+            message_id: 'wamid.e2e.002',
+            text: { body: 'Please send the link again' },
           },
-        }),
+        },
+      });
+      const missingRefFollowUp = await originalFetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Notifier-Event': 'message.received',
+          'X-Notifier-Delivery-Id': 'deliv-e2e-002',
+          'X-Notifier-Signature': signBody(followUpBody),
+        },
+        body: followUpBody,
       });
       assert.equal(missingRefFollowUp.status, 200);
       assert.equal(((await missingRefFollowUp.json()) as { ref: string }).ref, '910000847301');
       assert.equal(db.whatsappReferrals.get('9876543210')?.ref_id, '910000847301');
-      assert.equal(outboundAiSensyCalls.length, 2);
-      assert.equal(outboundAiSensyCalls[1].templateParams[1], trackedLandingUrl);
+      assert.equal(outboundWaNotifierCalls.length, 2);
+      assert.equal(outboundWaNotifierCalls[1].variables.trackedUrl, trackedLandingUrl);
 
       // Step 9: Prospect opens tracked landing page URL; frontend readUrlContext parses phone & ref
       const urlCtx = readUrlContext(new URL(trackedLandingUrl).search);
@@ -531,6 +596,15 @@ describe('End-to-end AiSensy referral journey & sponsor-lock survival', () => {
       assert.equal(leadBody.assigned_downline_id, 1);
       assert.equal(leadBody.assigned_sponsor_code, 'DL01');
       assert.equal(leadBody.assignment_source, 'sponsor_lock');
+
+      // Verify DL alert was dispatched to Telegram with downlineId: 1 (not WhatsApp)
+      for (let i = 0; i < 40 && srv.telegramCalls.length === 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(srv.telegramCalls.length, 1);
+      assert.equal(srv.telegramCalls[0].workflow, 'downline_lead_alert');
+      assert.equal(srv.telegramCalls[0].downlineId, 1);
+      assert.equal(outboundWaNotifierCalls.some((c) => c.workflow === 'downline_lead_alert'), false);
 
       // Step 11: Verify persisted leads table row has sponsor attribution
       const savedLead = db.leads.find((l) => l.id === leadBody.lead_id);
@@ -612,13 +686,21 @@ describe('End-to-end AiSensy referral journey & sponsor-lock survival', () => {
       assert.equal(refFallbackBody.assignment_source, 'sponsor_lock');
 
       // Brand-new prospect with missing referral code routes as DIRECT and falls back on booking
-      const directWebhookRes = await originalFetch(`${srv.baseUrl}/api/webhooks/aisensy`, {
+      const directWebhookBody = JSON.stringify({
+        event: 'message.received',
+        phone: '+91 9844444444',
+        message: 'Hi, tell me about the webinar',
+        message_id: 'wamid.e2e.direct',
+      });
+      const directWebhookRes = await originalFetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          phone: '+91 9844444444',
-          message: 'Hi, tell me about the webinar',
-        }),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Notifier-Event': 'message.received',
+          'X-Notifier-Delivery-Id': 'deliv-e2e-direct',
+          'X-Notifier-Signature': signBody(directWebhookBody),
+        },
+        body: directWebhookBody,
       });
       assert.equal(directWebhookRes.status, 200);
       assert.equal(((await directWebhookRes.json()) as { ref: string }).ref, 'DIRECT');

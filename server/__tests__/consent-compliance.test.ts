@@ -397,20 +397,18 @@ function createProviderTestService(db: ReturnType<typeof createPhase6Db>) {
   const networkCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
   const service = createWhatsAppService({
     getEnv: () => ({
-      WHATSAPP_PROVIDER: 'wanotifier',
       WANOTIFIER_PAYLOAD_MODE: 'custom',
       WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/funnel',
-      WANOTIFIER_ALERT_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/alert',
-      WANOTIFIER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking',
-      WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge',
-      WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/reminder',
+      WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',
+      WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking-lead',
+      WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-final',
     }),
     checkOptOut: async (phoneKey) => {
       const eligibility = await checkWhatsAppConsentAndSuppression(phoneKey, false, db.runner);
       return !eligibility.allowed && eligibility.reasonCode === 'RECIPIENT_OPTED_OUT';
     },
-    checkConsent: async (phoneKey, requireExplicitConsent, recipientRole) =>
-      checkWhatsAppConsentAndSuppression(phoneKey, requireExplicitConsent, db.runner, recipientRole),
+    checkConsent: async (phoneKey, requireExplicitConsent) =>
+      checkWhatsAppConsentAndSuppression(phoneKey, requireExplicitConsent, db.runner, 'lead'),
     logAttempt: async (entry) => {
       db.messageLogs.push({ ...entry });
       return db.messageLogs.length;
@@ -543,13 +541,15 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
 
     // Consented user can receive automated booking confirmation / nudge / reminder
     const allowedBooking = await service.sendNotification({
-      workflow: 'booking_confirmed',
+      workflow: 'crestline_booking_confirmation_lead',
       destinationPhone: '9876543210',
       recipientName: 'Priya Nair',
       variables: {
-        recipientName: 'Priya Nair',
-        sessionTimeLabel: 'Today 7 PM IST',
-        actionUrl: 'https://cal.id/rajiv/session',
+        leadName: 'Priya Nair',
+        eventDate: 'Fri, 18 Dec 2026',
+        eventTime: '7:00 PM IST',
+        venueOrMode: 'Personal 1-on-1 Call (Cal ID)',
+        joinUrl: 'https://cal.id/rajiv/session',
       },
     });
     assert.equal(allowedBooking.accepted, true);
@@ -558,31 +558,34 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
     // Unchecked user is blocked from booking confirmation, dropoff nudge & session reminder
     const blockedRequests = [
       {
-        workflow: 'booking_confirmed' as const,
-        destinationPhone: '9811112222',
-        recipientName: 'Rohan Desai',
-        variables: {
-          recipientName: 'Rohan Desai',
-          sessionTimeLabel: 'Today 7 PM IST',
-          actionUrl: 'https://cal.id/rajiv/session',
-        },
-      },
-      {
-        workflow: 'video_dropoff_nudge' as const,
+        workflow: 'crestline_booking_confirmation_lead' as const,
         destinationPhone: '9811112222',
         recipientName: 'Rohan Desai',
         variables: {
           leadName: 'Rohan Desai',
+          eventDate: 'Fri, 18 Dec 2026',
+          eventTime: '7:00 PM IST',
+          venueOrMode: 'Personal 1-on-1 Call (Cal ID)',
+          joinUrl: 'https://cal.id/rajiv/session',
+        },
+      },
+      {
+        workflow: 'crestline_nudge_01_gentle' as const,
+        destinationPhone: '9811112222',
+        recipientName: 'Rohan Desai',
+        variables: {
+          firstName: 'Rohan',
           resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9811112222',
         },
       },
       {
-        workflow: 'session_reminder' as const,
+        workflow: 'crestline_reminder_final_lead' as const,
         destinationPhone: '9811112222',
         recipientName: 'Rohan Desai',
         variables: {
-          recipientName: 'Rohan Desai',
-          sessionTimeLabel: 'in 1 hour',
+          leadName: 'Rohan Desai',
+          eventDate: 'Fri, 18 Dec 2026',
+          eventTime: '7:00 PM IST',
           joinUrl: 'https://cal.id/rajiv/session',
         },
       },
@@ -631,10 +634,10 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
     const { service, networkCalls } = createProviderTestService(db);
 
     const unknownResult = await service.sendNotification({
-      workflow: 'video_dropoff_nudge',
+      workflow: 'crestline_nudge_01_gentle',
       destinationPhone: '9822223333',
       variables: {
-        leadName: 'Legacy Unknown',
+        firstName: 'Legacy',
         resumeUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9822223333',
       },
     });
@@ -643,11 +646,12 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
     assert.equal(unknownResult.errorCode, 'MISSING_WHATSAPP_CONSENT');
 
     const unknownPhoneResult = await service.sendNotification({
-      workflow: 'session_reminder',
+      workflow: 'crestline_reminder_final_lead',
       destinationPhone: '9844445555',
       variables: {
-        recipientName: 'Never Seen',
-        sessionTimeLabel: '7 PM IST',
+        leadName: 'Never Seen',
+        eventDate: 'Fri, 18 Dec 2026',
+        eventTime: '7:00 PM IST',
         joinUrl: 'https://cal.id/rajiv/session',
       },
     });
@@ -655,11 +659,12 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
     assert.equal(unknownPhoneResult.state, 'suppressed_no_consent');
 
     const existingConsentedResult = await service.sendNotification({
-      workflow: 'session_reminder',
+      workflow: 'crestline_reminder_final_lead',
       destinationPhone: '9833334444',
       variables: {
-        recipientName: 'Verified Contact',
-        sessionTimeLabel: '7 PM IST',
+        leadName: 'Verified Contact',
+        eventDate: 'Fri, 18 Dec 2026',
+        eventTime: '7:00 PM IST',
         joinUrl: 'https://cal.id/rajiv/session',
       },
     });
@@ -763,12 +768,14 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
     assert.equal(reRegAfterStopJson.whatsapp_opt_in, false);
 
     const stillBlocked = await service.sendNotification({
-      workflow: 'booking_confirmed',
+      workflow: 'crestline_booking_confirmation_lead',
       destinationPhone: '9855556666',
       variables: {
-        recipientName: 'Neha Kulkarni',
-        sessionTimeLabel: '7 PM IST',
-        actionUrl: 'https://cal.id/rajiv/session',
+        leadName: 'Neha Kulkarni',
+        eventDate: 'Fri, 18 Dec 2026',
+        eventTime: '7:00 PM IST',
+        venueOrMode: 'Personal 1-on-1 Call (Cal ID)',
+        joinUrl: 'https://cal.id/rajiv/session',
       },
     });
     assert.equal(stillBlocked.accepted, false);

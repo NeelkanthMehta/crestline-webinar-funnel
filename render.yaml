@@ -20,38 +20,7 @@ services:
         sync: false
       - key: APP_URL
         sync: false
-      - key: WHATSAPP_PROVIDER
-        value: "aisensy"
-      - key: AISENSY_API_KEY
-        sync: false
-      - key: AISENSY_FUNNEL_CAMPAIGN
-        value: "funnel_link_reply"
-      - key: AISENSY_ALERT_CAMPAIGN
-        value: "downline_lead_alert"
-      - key: AISENSY_NUDGE_01_CAMPAIGN
-        value: "crestline_nudge_01_gentle"
-      - key: AISENSY_NUDGE_02_CAMPAIGN
-        value: "crestline_nudge_02_interest"
-      - key: AISENSY_NUDGE_03_CAMPAIGN
-        value: "crestline_nudge_03_action"
-      - key: AISENSY_BOOKING_LEAD_CAMPAIGN
-        value: "crestline_booking_confirmation_lead"
-      - key: AISENSY_BOOKING_DL_CAMPAIGN
-        value: "crestline_booking_confirmation_dl"
-      - key: AISENSY_REMINDER_BOOKING_CAMPAIGN
-        value: "crestline_reminder_booking"
-      - key: AISENSY_REMINDER_EVENT_DAY_CAMPAIGN
-        value: "crestline_reminder_event_day"
-      - key: AISENSY_REMINDER_FINAL_LEAD_CAMPAIGN
-        value: "crestline_reminder_final_lead"
-      - key: AISENSY_REMINDER_FINAL_DL_CAMPAIGN
-        value: "crestline_reminder_final_dl"
-      - key: AISENSY_NUDGE_CAMPAIGN
-        value: "video_dropoff_nudge"
-      - key: AISENSY_BOOKING_CAMPAIGN
-        value: "booking_confirmed"
-      - key: AISENSY_REMINDER_CAMPAIGN
-        value: "session_reminder"
+      # Lead WhatsApp Messaging — WANotifier (exclusive provider; AiSensy permanently retired)
       - key: WANOTIFIER_PAYLOAD_MODE
         value: "custom"
       - key: WANOTIFIER_RECIPIENT_PHONE_KEY
@@ -59,8 +28,6 @@ services:
       - key: WANOTIFIER_WEBHOOK_SECRET
         sync: false
       - key: WANOTIFIER_FUNNEL_WEBHOOK_URL
-        sync: false
-      - key: WANOTIFIER_ALERT_WEBHOOK_URL
         sync: false
       - key: WANOTIFIER_NUDGE_01_WEBHOOK_URL
         sync: false
@@ -70,25 +37,13 @@ services:
         sync: false
       - key: WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL
         sync: false
-      - key: WANOTIFIER_BOOKING_DL_WEBHOOK_URL
-        sync: false
       - key: WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL
         sync: false
       - key: WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL
         sync: false
       - key: WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL
         sync: false
-      - key: WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL
-        sync: false
-      - key: WANOTIFIER_BOOKING_WEBHOOK_URL
-        sync: false
-      - key: WANOTIFIER_NUDGE_WEBHOOK_URL
-        sync: false
-      - key: WANOTIFIER_REMINDER_WEBHOOK_URL
-        sync: false
       - key: WANOTIFIER_FUNNEL_VAR_KEYS
-        sync: false
-      - key: WANOTIFIER_ALERT_VAR_KEYS
         sync: false
       - key: WANOTIFIER_NUDGE_01_VAR_KEYS
         sync: false
@@ -98,25 +53,13 @@ services:
         sync: false
       - key: WANOTIFIER_BOOKING_LEAD_VAR_KEYS
         sync: false
-      - key: WANOTIFIER_BOOKING_DL_VAR_KEYS
-        sync: false
       - key: WANOTIFIER_REMINDER_BOOKING_VAR_KEYS
         sync: false
       - key: WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS
         sync: false
       - key: WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS
         sync: false
-      - key: WANOTIFIER_REMINDER_FINAL_DL_VAR_KEYS
-        sync: false
-      - key: WANOTIFIER_BOOKING_VAR_KEYS
-        sync: false
-      - key: WANOTIFIER_NUDGE_VAR_KEYS
-        sync: false
-      - key: WANOTIFIER_REMINDER_VAR_KEYS
-        sync: false
       - key: WANOTIFIER_FUNNEL_PARAM_COUNT
-        sync: false
-      - key: WANOTIFIER_ALERT_PARAM_COUNT
         sync: false
       - key: WANOTIFIER_NUDGE_01_PARAM_COUNT
         sync: false
@@ -126,22 +69,23 @@ services:
         sync: false
       - key: WANOTIFIER_BOOKING_LEAD_PARAM_COUNT
         sync: false
-      - key: WANOTIFIER_BOOKING_DL_PARAM_COUNT
-        sync: false
       - key: WANOTIFIER_REMINDER_BOOKING_PARAM_COUNT
         sync: false
       - key: WANOTIFIER_REMINDER_EVENT_DAY_PARAM_COUNT
         sync: false
       - key: WANOTIFIER_REMINDER_FINAL_LEAD_PARAM_COUNT
         sync: false
-      - key: WANOTIFIER_REMINDER_FINAL_DL_PARAM_COUNT
+      # Downline Leader (DL) Messaging — Telegram Bot (exclusive; Phase 3 pending)
+      - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: WANOTIFIER_BOOKING_PARAM_COUNT
+      - key: TELEGRAM_WEBHOOK_SECRET
         sync: false
-      - key: WANOTIFIER_NUDGE_PARAM_COUNT
+      - key: TELEGRAM_BOT_USERNAME
         sync: false
-      - key: WANOTIFIER_REMINDER_PARAM_COUNT
-        sync: false
+      - key: TELEGRAM_VERIFICATION_TTL_MINUTES
+        value: "1440"
+      - key: TELEGRAM_DL_NOTIFICATIONS_ENABLED
+        value: "false"
       - key: CRON_SECRET
         sync: false
       - key: CAL_ID_WEBHOOK_SECRET

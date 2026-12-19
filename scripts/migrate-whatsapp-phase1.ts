@@ -23,14 +23,23 @@ async function main() {
       ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS last_morning_reminder_date TEXT DEFAULT NULL;
 
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS recipient_role TEXT NOT NULL DEFAULT 'lead';
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS destination_ref TEXT DEFAULT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS cancel_reason TEXT DEFAULT NULL;
 
+      ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+      ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS recipient_role TEXT NOT NULL DEFAULT 'lead';
+      ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS destination_ref TEXT DEFAULT NULL;
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL;
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS sent_ist_date TEXT DEFAULT NULL;
+
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_channel_status_due
+        ON whatsapp_outbound_jobs(channel, status, next_attempt_at);
 
       -- Backfill nudge_anchor_at from created_at for pre-existing unbooked leads without overwriting
       UPDATE leads

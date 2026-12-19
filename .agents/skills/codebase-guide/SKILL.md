@@ -45,7 +45,7 @@ Read [API, Schema & Metrics Reference](./references/api-and-schema.md) when edit
 
 - **Webinar Attendance Webhook (`server/webinar.ts`) and Reminders (`server.ts`):**
   - `POST /api/webinar-webhook` (mounted before `express.json()`) handles `webinar.attendance.ready`, fetches `/webinar/:id/attendees`, updates `webinar_registrations.attended` / `watch_duration_seconds`, and promotes `leads.booking_status` to `'attended'`.
-  - Secured `GET /api/cron/run` handles one-time lead nudges and scheduled AiSensy reminders; an external scheduler should call it every five minutes.
+  - Secured `GET /api/cron/run` handles Lead nudges, scheduled WANotifier Lead reminders, and Telegram DL final reminders (Telegram bot integration pending Phase 3); an external scheduler should call it every five minutes.
 
 - **Visual Design System (`STYLE.md` & `src/index.css`):**
   - Forever Living India palette (`#f4f4f4` canvas, `#111111` primary ink/CTAs, `#164e52` teal eyebrow, `#f7d117` Forever Gold footer), `0px` sharp corners, flat shadows, `Playfair Display` + `Montserrat`.

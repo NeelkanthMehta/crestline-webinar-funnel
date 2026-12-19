@@ -2,13 +2,12 @@
 
 **Companion Workbook:** [wanotifier-template-migration.xlsx](wanotifier-template-migration.xlsx)  
 **Target Provider:** WANotifier Advanced (`https://wanotifier.com/`)  
-**Codebase Reference:** [`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts), [`server/wanotifier.ts`](../server/wanotifier.ts), [`.env.example`](../.env.example)  
-**Revision Date:** 2026-12-19 (DL Templates Marked for Removal -> Migrating to Telegram)  
+**Codebase Reference:** [`server/leadWhatsAppWorkflows.ts`](../server/leadWhatsAppWorkflows.ts) (8 Lead WhatsApp workflows), [`server/dlTelegramWorkflows.ts`](../server/dlTelegramWorkflows.ts) (3 DL Telegram workflows), [`server/wanotifier.ts`](../server/wanotifier.ts), [`.env.example`](../.env.example)  
+**Revision Date:** 2026-12-19 (AiSensy Permanently Retired; DL Workflows Split into `dlTelegramWorkflows.ts`; `.xlsx` Regenerated for 8 Lead Workflows)  
 **Security Rule:** Never write real API keys, signing secrets, or unique WANotifier notification trigger URLs into this Markdown file, the companion `.xlsx` workbook, or any Git-tracked file. Store all live credentials only in Render environment variables or your owner password vault.
 
 > [!IMPORTANT]
-> **Scope Reduction (2026-12-19):** Do **not** create or submit Meta templates in WANotifier for the 3 DL workflows (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`). All DL communications move exclusively to a dedicated Crestline Telegram bot (see [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md)). Target WANotifier scope is **8 Lead/inbound Phase 1 workflows** (+ up to 3 optional legacy Lead fallbacks).  
-> *Note:* The binary workbook `docs/wanotifier-template-migration.xlsx` has **not** been modified in this Markdown-only revision and should be updated/regenerated during Phase 5 cleanup to drop the 3 DL rows.
+> **Final Scope (2026-12-19):** Active WANotifier scope is strictly **8 Lead/inbound WhatsApp workflows** (`server/leadWhatsAppWorkflows.ts`). The 3 Downline Leader (DL) workflows (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`) live separately in `server/dlTelegramWorkflows.ts` and route exclusively to Telegram (pending Phase 3; unavailable jobs stay in `blocked_provider_unavailable`). The companion workbook `docs/wanotifier-template-migration.xlsx` has been regenerated to include **only** the 8 Lead WhatsApp workflows.
 
 ---
 
@@ -110,7 +109,7 @@ See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specificat
 ### 4) Video drop-off nudge (`video_dropoff_nudge` — legacy fallback; aligned to 2 parameters)
 > [!NOTE]
 > **Variable Count Discrepancy Resolved:**  
-> Code ([`server/whatsappTemplates.ts`](../server/whatsappTemplates.ts) & [`server/cronJobs.ts`](../server/cronJobs.ts)), `WANOTIFIER_NUDGE_PARAM_COUNT`, `server/wanotifierConfigValidator.ts`, and automated tests are now aligned on **2 variables** (`leadName`, `resumeUrl`), matching the 2-variable template body below. New Phase 1 nudges use `crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, and `crestline_nudge_03_action` (`[firstName, resumeUrl]`).
+> Code ([`server/leadWhatsAppWorkflows.ts`](../server/leadWhatsAppWorkflows.ts) & [`server/cronJobs.ts`](../server/cronJobs.ts)) retired the 3 unused legacy templates (`booking_confirmed`, `video_dropoff_nudge`, `session_reminder`) from the active registry/validator while keeping string literals in historical SQL filters. Active Lead nudges use `crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, and `crestline_nudge_03_action` (`[firstName, resumeUrl]`).
 
 | Field | Value / Owner Entry |
 | :--- | :--- |
@@ -201,7 +200,7 @@ After populating `.env` locally or verifying Render environment variables, run t
 npm run config:validate:wanotifier
 ```
 
-It checks *(current `1cc823a` code checks 11 workflows; after Phase 5 DL scope reduction it will check only the **8 Lead/inbound Phase 1 workflows** plus optional legacy Lead fallbacks)*:
+It checks strictly the **8 Lead/inbound WhatsApp workflows** (`server/leadWhatsAppWorkflows.ts`):
 1. All required Phase 1 `WANOTIFIER_*_WEBHOOK_URL` variables are valid `https://` URLs and distinct across workflows (plus validates any configured optional legacy URLs).
 2. `WANOTIFIER_WEBHOOK_SECRET` is configured (with strong length check for HMAC-SHA256 verification).
 3. If `WANOTIFIER_PAYLOAD_MODE="default"`, every `WANOTIFIER_*_VAR_KEYS` matches the expected variable count.

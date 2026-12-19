@@ -5,13 +5,13 @@ import {
   collectInboundRecords,
   collectWebhookRecords,
   detectInboundOptAction,
-  extractAiSensyMessageId,
-  extractAiSensyMessageTexts,
-  extractAiSensyPhone,
-  extractAiSensyReferral,
-  isNonInboundAiSensyWebhook,
+  extractInboundMessageId,
+  extractInboundMessageTexts,
+  extractInboundPhone,
+  extractInboundReferral,
+  isNonInboundWebhookEvent,
   webhookText,
-} from './aisensyWebhook.ts';
+} from './webhookUtils.ts';
 import {
   claimDurableWebhookEvent,
   claimRecoverableWebhookEvent,
@@ -27,7 +27,7 @@ import {
 } from './db.ts';
 import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
 import { sanitizeErrorText } from './whatsappHttp.ts';
-import { suppressPendingJobsForPhone } from './whatsappScheduler.ts';
+import { suppressPendingJobsForPhone } from './notificationScheduler.ts';
 
 const DEFAULT_OUTBOUND_WAIT_BUDGET_MS = 6_500;
 
@@ -208,7 +208,7 @@ function extractWaNotifierPhone(
   ]);
   if (fromContact) return fromContact;
 
-  return extractAiSensyPhone(inboundRecords);
+  return extractInboundPhone(inboundRecords);
 }
 
 function extractWaNotifierMessageId(
@@ -227,7 +227,7 @@ function extractWaNotifierMessageId(
       return candidate.trim().slice(0, 128);
     }
   }
-  return extractAiSensyMessageId(inboundRecords);
+  return extractInboundMessageId(inboundRecords);
 }
 
 function extractWaNotifierMessageTexts(
@@ -256,7 +256,7 @@ function extractWaNotifierMessageTexts(
     addText(msgObj.text);
   }
 
-  for (const fallback of extractAiSensyMessageTexts(inboundRecords)) {
+  for (const fallback of extractInboundMessageTexts(inboundRecords)) {
     addText(fallback);
   }
   return texts;
@@ -388,7 +388,6 @@ async function dispatchInboundFunnelReply(
 
 export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {}) {
   const getWebhookSecret = deps.getWebhookSecret ?? (() => process.env.WANOTIFIER_WEBHOOK_SECRET);
-  const isProduction = deps.isProduction ?? (() => process.env.NODE_ENV === 'production');
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
   const outboundWaitBudgetMs = Math.max(
     50,
@@ -415,28 +414,26 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
     const rawBody = extractRawBodyBuffer(req);
     const configuredSecret = (getWebhookSecret() || '').trim();
 
-    if (!configuredSecret && isProduction()) {
-      console.error('[WANotifier Webhook] WANOTIFIER_WEBHOOK_SECRET is missing in production.');
+    if (!configuredSecret) {
+      console.error('[WANotifier Webhook] WANOTIFIER_WEBHOOK_SECRET is missing; failing closed.');
       res.status(503).json({ ok: false, error: 'WANOTIFIER_WEBHOOK_SECRET is not configured.' });
       return;
     }
 
-    if (configuredSecret) {
-      if (!rawBody) {
-        res.status(400).json({ ok: false, error: 'Raw request body is required for verification.' });
-        return;
-      }
-      const signatureHeader = firstHeaderValue(req.headers['x-notifier-signature']);
-      if (!signatureHeader) {
-        console.warn('[WANotifier Webhook] Rejected request with missing X-Notifier-Signature.');
-        res.status(401).json({ ok: false, error: 'Missing webhook signature.' });
-        return;
-      }
-      if (!verifyWaNotifierSignature(rawBody, signatureHeader, configuredSecret)) {
-        console.warn('[WANotifier Webhook] Rejected request with invalid X-Notifier-Signature.');
-        res.status(401).json({ ok: false, error: 'Invalid webhook signature.' });
-        return;
-      }
+    if (!rawBody) {
+      res.status(400).json({ ok: false, error: 'Raw request body is required for verification.' });
+      return;
+    }
+    const signatureHeader = firstHeaderValue(req.headers['x-notifier-signature']);
+    if (!signatureHeader) {
+      console.warn('[WANotifier Webhook] Rejected request with missing X-Notifier-Signature.');
+      res.status(401).json({ ok: false, error: 'Missing webhook signature.' });
+      return;
+    }
+    if (!verifyWaNotifierSignature(rawBody, signatureHeader, configuredSecret)) {
+      console.warn('[WANotifier Webhook] Rejected request with invalid X-Notifier-Signature.');
+      res.status(401).json({ ok: false, error: 'Invalid webhook signature.' });
+      return;
     }
 
     let payload: unknown = null;
@@ -489,18 +486,18 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
     const phoneCandidate = extractWaNotifierPhone(eventType, payloadRecord, inboundRecords);
     const wanotifierTexts = extractWaNotifierMessageTexts(payloadRecord, inboundRecords);
     const { refId: fallbackRefId, messageText: fallbackMsgText } =
-      extractAiSensyReferral(inboundRecords);
+      extractInboundReferral(inboundRecords);
     let parsedRefId = fallbackRefId;
     if (parsedRefId === 'DIRECT') {
-      const explicitExtracted = extractAiSensyReferral([{ message: wanotifierTexts }]);
+      const explicitExtracted = extractInboundReferral([{ message: wanotifierTexts }]);
       if (explicitExtracted.refId !== 'DIRECT') {
         parsedRefId = explicitExtracted.refId;
       }
     }
     const messageText = wanotifierTexts.join(' ') || fallbackMsgText;
-    const inboundTexts = wanotifierTexts.length > 0 ? wanotifierTexts : extractAiSensyMessageTexts(inboundRecords);
+    const inboundTexts = wanotifierTexts.length > 0 ? wanotifierTexts : extractInboundMessageTexts(inboundRecords);
     const optAction = detectInboundOptAction(inboundTexts);
-    const isOutboundOrStatus = isNonInboundAiSensyWebhook(allRecords, parsedRefId, messageText);
+    const isOutboundOrStatus = isNonInboundWebhookEvent(allRecords, parsedRefId, messageText);
     const isInboundMessageEvent = eventType === 'message.received' && !isOutboundOrStatus;
     const contactName = extractWaNotifierContactName(payloadRecord);
     const contactSubStatus = extractContactSubscriptionStatus(payloadRecord, allRecords);

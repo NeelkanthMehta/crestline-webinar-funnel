@@ -27,7 +27,7 @@ import { runWhatsAppCronCycle } from './server/cronJobs.ts';
 import {
   deriveWhatsAppDeliveryStages,
   reconcileOutboundWhatsAppJob,
-} from './server/whatsappJobs.ts';
+} from './server/notificationJobs.ts';
 import {
   cancelBookingRemindersForLead,
   cancelCalIdBookingAndReminders,
@@ -36,13 +36,12 @@ import {
   rescheduleCalIdBookingAndReminders,
   rescheduleWebinarRegistrationAndReminders,
   sanitizeDlWebinarJoinUrl,
-} from './server/whatsappScheduler.ts';
+} from './server/notificationScheduler.ts';
 import {
   collectWebhookRecords,
-  createAiSensyWebhookHandler,
   safeHttpUrl,
   webhookText,
-} from './server/aisensyWebhook.ts';
+} from './server/webhookUtils.ts';
 import {
   createWaNotifierWebhookHandler,
   recoverPendingWaNotifierWebhooks,
@@ -409,8 +408,6 @@ async function startServer() {
 
   app.post('/api/lead', handleLeadCapture);
   app.post('/api/leads', handleLeadCapture);
-
-  app.post('/api/webhooks/aisensy', asyncHandler(createAiSensyWebhookHandler()));
 
   app.post(
     '/api/webhooks/cal-id',
@@ -1603,78 +1600,73 @@ async function startServer() {
     asyncHandler(async (req, res) => {
       const statusFilter =
         typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
-      const jobsRes = statusFilter
-        ? await query<{
-            id: number;
-            job_key: string;
-            workflow: string;
-            lead_id: number | null;
-            webinar_registration_id: number | null;
-            masked_phone: string;
-            provider: string | null;
-            provider_message_id: string | null;
-            status: string;
-            attempts: number;
-            max_attempts: number;
-            last_http_status: number | null;
-            last_error_code: string | null;
-            last_error_message: string | null;
-            next_attempt_at: string | Date;
-            accepted_at: string | Date | null;
-            reconciled_at: string | Date | null;
-            created_at: string | Date;
-            updated_at: string | Date;
-          }>(
-            `SELECT id, job_key, workflow, lead_id, webinar_registration_id,
-                    '***' || right(phone_key, 4) AS masked_phone,
-                    provider, provider_message_id, status, attempts, max_attempts,
-                    last_http_status, last_error_code, last_error_message,
-                    next_attempt_at, accepted_at, reconciled_at, created_at, updated_at
-             FROM whatsapp_outbound_jobs
-             WHERE status = $1
-             ORDER BY updated_at DESC, id DESC
-             LIMIT 150`,
-            [statusFilter]
-          )
-        : await query<{
-            id: number;
-            job_key: string;
-            workflow: string;
-            lead_id: number | null;
-            webinar_registration_id: number | null;
-            masked_phone: string;
-            provider: string | null;
-            provider_message_id: string | null;
-            status: string;
-            attempts: number;
-            max_attempts: number;
-            last_http_status: number | null;
-            last_error_code: string | null;
-            last_error_message: string | null;
-            next_attempt_at: string | Date;
-            accepted_at: string | Date | null;
-            reconciled_at: string | Date | null;
-            created_at: string | Date;
-            updated_at: string | Date;
-          }>(
-            `SELECT id, job_key, workflow, lead_id, webinar_registration_id,
-                    '***' || right(phone_key, 4) AS masked_phone,
-                    provider, provider_message_id, status, attempts, max_attempts,
-                    last_http_status, last_error_code, last_error_message,
-                    next_attempt_at, accepted_at, reconciled_at, created_at, updated_at
-             FROM whatsapp_outbound_jobs
-             ORDER BY updated_at DESC, id DESC
-             LIMIT 150`
-          );
+      const channelFilterRaw =
+        typeof req.query.channel === 'string' ? req.query.channel.trim().toLowerCase() : '';
+      const channelFilter =
+        channelFilterRaw === 'whatsapp' || channelFilterRaw === 'telegram'
+          ? channelFilterRaw
+          : '';
+      const whereParts: string[] = [];
+      const whereParams: unknown[] = [];
+      if (statusFilter) {
+        whereParams.push(statusFilter);
+        whereParts.push(`status = $${whereParams.length}`);
+      }
+      if (channelFilter) {
+        whereParams.push(channelFilter);
+        whereParts.push(`channel = $${whereParams.length}`);
+      }
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+      const jobsRes = await query<{
+        id: number;
+        job_key: string;
+        channel: string;
+        recipient_role: string;
+        workflow: string;
+        lead_id: number | null;
+        webinar_registration_id: number | null;
+        downline_id: number | null;
+        masked_phone: string;
+        destination_ref: string | null;
+        provider: string | null;
+        provider_message_id: string | null;
+        status: string;
+        attempts: number;
+        max_attempts: number;
+        last_http_status: number | null;
+        last_error_code: string | null;
+        last_error_message: string | null;
+        next_attempt_at: string | Date;
+        accepted_at: string | Date | null;
+        reconciled_at: string | Date | null;
+        created_at: string | Date;
+        updated_at: string | Date;
+      }>(
+        `SELECT id, job_key, channel, recipient_role, workflow, lead_id, webinar_registration_id, downline_id,
+                CASE WHEN phone_key <> '' THEN '***' || right(phone_key, 4) ELSE 'telegram' END AS masked_phone,
+                destination_ref,
+                provider, provider_message_id, status, attempts, max_attempts,
+                last_http_status, last_error_code, last_error_message,
+                next_attempt_at, accepted_at, reconciled_at, created_at, updated_at
+         FROM whatsapp_outbound_jobs
+         ${whereSql}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 150`,
+        whereParams
+      );
 
       const logsRes = await query<{
         id: number;
         job_id: number | null;
         job_key: string | null;
+        channel: string;
+        recipient_role: string;
         workflow: string;
         provider: string;
         masked_phone: string;
+        destination_ref: string | null;
         lead_id: number | null;
+        downline_id: number | null;
         status: string;
         accepted: boolean;
         delivery_confirmed: boolean;
@@ -1687,9 +1679,10 @@ async function startServer() {
         reconciled_at: string | Date | null;
         created_at: string | Date;
       }>(
-        `SELECT id, job_id, job_key, workflow, provider,
-                '***' || right(phone_key, 4) AS masked_phone,
-                lead_id, status, accepted, delivery_confirmed, retryable,
+        `SELECT id, job_id, job_key, channel, recipient_role, workflow, provider,
+                CASE WHEN phone_key <> '' THEN '***' || right(phone_key, 4) ELSE 'telegram' END AS masked_phone,
+                destination_ref,
+                lead_id, downline_id, status, accepted, delivery_confirmed, retryable,
                 http_status, provider_message_id, error_code, error_message,
                 attempts, reconciled_at, created_at
          FROM whatsapp_message_logs
@@ -1697,11 +1690,20 @@ async function startServer() {
          LIMIT 100`
       );
 
-      const countsRes = await query<{ status: string; provider: string | null; count: string }>(
-        `SELECT status, provider, COUNT(*)::text AS count
+      const countsRes = await query<{
+        channel: string;
+        status: string;
+        provider: string | null;
+        count: string;
+      }>(
+        `SELECT channel, status, provider, COUNT(*)::text AS count
          FROM whatsapp_outbound_jobs
-         GROUP BY status, provider`
+         GROUP BY channel, status, provider`
       );
+
+      const blockedUnavailableCount = countsRes.rows
+        .filter((r) => r.status === 'blocked_provider_unavailable')
+        .reduce((sum, r) => sum + (Number.parseInt(r.count, 10) || 0), 0);
 
       const jobs = jobsRes.rows.map((row) => ({
         ...row,
@@ -1729,9 +1731,11 @@ async function startServer() {
         jobs,
         logs,
         summary: countsRes.rows,
+        blockedUnavailableCount,
         reconciliationPolicy: {
           wanotifierDeliveryWebhooksSupported: false,
           reconciliationSource: 'WANotifier Dashboard -> Analytics & Reports -> Notifications',
+          telegramIntegrationStatus: 'pending_phase_3',
         },
       });
     })
@@ -1757,6 +1761,13 @@ async function startServer() {
       });
       if (!result.found) {
         res.status(404).json({ error: 'WhatsApp outbox job not found.' });
+        return;
+      }
+      if (result.blocked) {
+        res.status(409).json({
+          error: result.error || 'Blocked unavailable job cannot be marked sent.',
+          status: result.status,
+        });
         return;
       }
       res.json({ ok: true, id: jobId, status: result.status, flagSynced: result.flagSynced });

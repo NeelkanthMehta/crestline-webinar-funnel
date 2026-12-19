@@ -1,14 +1,13 @@
 import {
+  getLeadWorkflowConfig,
   getRequiredFieldCount,
-  getWorkflowTemplateConfig,
-  LEGACY_WHATSAPP_WORKFLOWS,
-  PHASE1_REQUIRED_WORKFLOWS,
-  type WhatsAppWorkflowId,
-} from './whatsappTemplates.ts';
+  type LeadWhatsAppWorkflowId,
+  REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
+} from './leadWhatsAppWorkflows.ts';
 
 export interface WaNotifierConfigValidationResult {
   valid: boolean;
-  provider: string;
+  provider: 'wanotifier';
   payloadMode: string;
   checkedWorkflows: number;
   errors: string[];
@@ -24,50 +23,42 @@ function summarizeHost(url: URL): string {
 }
 
 function validateWorkflowConfigEntry(
-  workflow: WhatsAppWorkflowId,
-  required: boolean,
+  workflow: LeadWhatsAppWorkflowId,
   rawPayloadMode: string,
   env: Record<string, string | undefined>,
-  seenUrls: Map<string, WhatsAppWorkflowId>,
+  seenUrls: Map<string, LeadWhatsAppWorkflowId>,
   errors: string[]
-): boolean {
-  const cfg = getWorkflowTemplateConfig(workflow);
+): void {
+  const cfg = getLeadWorkflowConfig(workflow);
   const rawUrl = (env[cfg.wanotifierWebhookUrlEnvVar] || '').trim();
   const rawParamCount = (env[cfg.wanotifierParamCountEnvVar] || '').trim();
   const rawVarKeys = (env[cfg.wanotifierVarKeysEnvVar] || '').trim();
 
-  const isConfigured = Boolean(rawUrl || rawParamCount || rawVarKeys);
-  if (!required && !isConfigured) {
-    return false;
-  }
+  if (!rawUrl) {
+    errors.push(`${cfg.wanotifierWebhookUrlEnvVar} is not configured for Lead workflow "${workflow}".`);
+  } else if (looksLikePlaceholder(rawUrl)) {
+    errors.push(`${cfg.wanotifierWebhookUrlEnvVar} still contains placeholder text.`);
+  } else {
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      errors.push(`${cfg.wanotifierWebhookUrlEnvVar} is not a valid URL.`);
+    }
 
-  if (required || rawUrl) {
-    if (!rawUrl) {
-      errors.push(`${cfg.wanotifierWebhookUrlEnvVar} is not configured for workflow "${workflow}".`);
-    } else if (looksLikePlaceholder(rawUrl)) {
-      errors.push(`${cfg.wanotifierWebhookUrlEnvVar} still contains placeholder text.`);
-    } else {
-      let parsed: URL | null = null;
-      try {
-        parsed = new URL(rawUrl);
-      } catch {
-        errors.push(`${cfg.wanotifierWebhookUrlEnvVar} is not a valid URL.`);
+    if (parsed) {
+      if (parsed.protocol !== 'https:') {
+        errors.push(
+          `${cfg.wanotifierWebhookUrlEnvVar} (${summarizeHost(parsed)}) must use https:// in WANotifier production.`
+        );
       }
-
-      if (parsed) {
-        if (parsed.protocol !== 'https:') {
-          errors.push(
-            `${cfg.wanotifierWebhookUrlEnvVar} (${summarizeHost(parsed)}) must use https:// in WANotifier production.`
-          );
-        }
-        const previousWorkflow = seenUrls.get(parsed.toString());
-        if (previousWorkflow) {
-          errors.push(
-            `${cfg.wanotifierWebhookUrlEnvVar} duplicates ${getWorkflowTemplateConfig(previousWorkflow).wanotifierWebhookUrlEnvVar}; each WANotifier transactional notification has its own unique URL.`
-          );
-        } else {
-          seenUrls.set(parsed.toString(), workflow);
-        }
+      const previousWorkflow = seenUrls.get(parsed.toString());
+      if (previousWorkflow) {
+        errors.push(
+          `${cfg.wanotifierWebhookUrlEnvVar} duplicates ${getLeadWorkflowConfig(previousWorkflow).wanotifierWebhookUrlEnvVar}; each WANotifier transactional notification has its own unique URL.`
+        );
+      } else {
+        seenUrls.set(parsed.toString(), workflow);
       }
     }
   }
@@ -97,7 +88,7 @@ function validateWorkflowConfigEntry(
       `${cfg.wanotifierVarKeysEnvVar} contains duplicate variable key names for workflow "${workflow}".`
     );
   }
-  if (rawPayloadMode === 'default' && (required || rawUrl || rawVarKeys)) {
+  if (rawPayloadMode === 'default') {
     if (keys.length !== expected) {
       errors.push(
         `${cfg.wanotifierVarKeysEnvVar} must define ${expected} comma-separated variable key(s) for workflow "${workflow}" when WANOTIFIER_PAYLOAD_MODE="default" (found ${keys.length}).`
@@ -108,22 +99,17 @@ function validateWorkflowConfigEntry(
       `TEMPLATE_PARAM_COUNT_MISMATCH: ${cfg.wanotifierVarKeysEnvVar} defines ${keys.length} key(s), which does not match the ${expected} variable(s) supplied by code for workflow "${workflow}".`
     );
   }
-
-  return true;
 }
 
+/**
+ * Validates WANotifier configuration strictly for the 8 required Lead/inbound
+ * WhatsApp workflows. Downline Leader (DL) notifications belong exclusively to Telegram.
+ */
 export function validateWaNotifierConfig(
   env: Record<string, string | undefined> = process.env
 ): WaNotifierConfigValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
-
-  const provider = (env.WHATSAPP_PROVIDER || 'aisensy').trim().toLowerCase() || 'aisensy';
-  if (provider !== 'wanotifier') {
-    warnings.push(
-      `WHATSAPP_PROVIDER is currently "${provider}". Keep "aisensy" until cutover verification, then set WHATSAPP_PROVIDER=wanotifier.`
-    );
-  }
 
   const rawPayloadMode = (env.WANOTIFIER_PAYLOAD_MODE || 'custom').trim().toLowerCase();
   if (rawPayloadMode !== 'custom' && rawPayloadMode !== 'default') {
@@ -139,26 +125,27 @@ export function validateWaNotifierConfig(
     errors.push('WANOTIFIER_WEBHOOK_SECRET must be a real random signing secret (>= 16 chars).');
   }
 
-  const seenUrls = new Map<string, WhatsAppWorkflowId>();
-  let checkedWorkflows = 0;
-
-  for (const workflow of PHASE1_REQUIRED_WORKFLOWS) {
-    if (validateWorkflowConfigEntry(workflow, true, rawPayloadMode, env, seenUrls, errors)) {
-      checkedWorkflows += 1;
-    }
+  const deprecatedDlVars = [
+    'WANOTIFIER_ALERT_WEBHOOK_URL',
+    'WANOTIFIER_BOOKING_DL_WEBHOOK_URL',
+    'WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL',
+  ].filter((name) => Boolean((env[name] || '').trim()));
+  if (deprecatedDlVars.length > 0) {
+    warnings.push(
+      `Deprecated DL WANotifier env var(s) detected (${deprecatedDlVars.join(', ')}). Downline Leader notifications use Telegram exclusively and these variables are ignored.`
+    );
   }
 
-  for (const workflow of LEGACY_WHATSAPP_WORKFLOWS) {
-    if (validateWorkflowConfigEntry(workflow, false, rawPayloadMode, env, seenUrls, errors)) {
-      checkedWorkflows += 1;
-    }
+  const seenUrls = new Map<string, LeadWhatsAppWorkflowId>();
+  for (const workflow of REQUIRED_LEAD_WHATSAPP_WORKFLOWS) {
+    validateWorkflowConfigEntry(workflow, rawPayloadMode, env, seenUrls, errors);
   }
 
   return {
     valid: errors.length === 0,
-    provider,
+    provider: 'wanotifier',
     payloadMode: rawPayloadMode,
-    checkedWorkflows,
+    checkedWorkflows: REQUIRED_LEAD_WHATSAPP_WORKFLOWS.length,
     errors,
     warnings,
   };

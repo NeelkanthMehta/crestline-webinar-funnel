@@ -257,7 +257,7 @@ export async function initDb(): Promise<void> {
 
       CREATE TABLE IF NOT EXISTS whatsapp_webhook_dedup (
         dedup_key TEXT PRIMARY KEY,
-        provider TEXT NOT NULL DEFAULT 'aisensy',
+        provider TEXT NOT NULL DEFAULT 'wanotifier',
         ref_id TEXT NOT NULL DEFAULT 'DIRECT',
         expires_at TIMESTAMPTZ NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -266,12 +266,15 @@ export async function initDb(): Promise<void> {
       CREATE TABLE IF NOT EXISTS whatsapp_outbound_jobs (
         id SERIAL PRIMARY KEY,
         job_key TEXT NOT NULL UNIQUE,
+        channel TEXT NOT NULL DEFAULT 'whatsapp',
+        recipient_role TEXT NOT NULL DEFAULT 'lead',
         workflow TEXT NOT NULL,
         lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
         webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
         downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
         phone_key TEXT NOT NULL,
         destination_phone TEXT NOT NULL,
+        destination_ref TEXT DEFAULT NULL,
         recipient_name TEXT NOT NULL DEFAULT '',
         payload JSONB NOT NULL DEFAULT '{}'::jsonb,
         status TEXT NOT NULL DEFAULT 'pending',
@@ -298,9 +301,12 @@ export async function initDb(): Promise<void> {
         id SERIAL PRIMARY KEY,
         job_id INTEGER REFERENCES whatsapp_outbound_jobs(id) ON DELETE SET NULL,
         job_key TEXT DEFAULT NULL,
+        channel TEXT NOT NULL DEFAULT 'whatsapp',
+        recipient_role TEXT NOT NULL DEFAULT 'lead',
         workflow TEXT NOT NULL,
         provider TEXT NOT NULL,
         phone_key TEXT NOT NULL,
+        destination_ref TEXT DEFAULT NULL,
         lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
         webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
         downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
@@ -380,11 +386,17 @@ export async function initDb(): Promise<void> {
       ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'confirmed';
       ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS last_morning_reminder_date TEXT DEFAULT NULL;
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS recipient_role TEXT NOT NULL DEFAULT 'lead';
+      ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS destination_ref TEXT DEFAULT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS cancel_reason TEXT DEFAULT NULL;
+      ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+      ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS recipient_role TEXT NOT NULL DEFAULT 'lead';
+      ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS destination_ref TEXT DEFAULT NULL;
     `);
 
     await client.query(`
@@ -440,6 +452,7 @@ export async function initDb(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_status ON whatsapp_message_logs(status);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_job_id ON whatsapp_message_logs(job_id);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_status_due ON whatsapp_outbound_jobs(status, next_attempt_at);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_channel_status_due ON whatsapp_outbound_jobs(channel, status, next_attempt_at);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead ON whatsapp_outbound_jobs(lead_id);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_webinar ON whatsapp_outbound_jobs(webinar_registration_id);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead_workflow_status ON whatsapp_outbound_jobs(lead_id, workflow, status);
@@ -819,21 +832,13 @@ export async function recordWhatsAppOptOut(
     [now, phoneKey]
   );
 
-  await runner.query(
-    `UPDATE downlines
-     SET whatsapp_opt_out = TRUE,
-         whatsapp_opt_out_at = COALESCE(whatsapp_opt_out_at, $1::timestamptz),
-         whatsapp_opt_in = FALSE
-     WHERE whatsapp_phone <> ''
-       AND right(regexp_replace(whatsapp_phone, '[^0-9]', '', 'g'), 10) = $2`,
-    [now, phoneKey]
-  );
-
+  // Lead WhatsApp opt-out NEVER cascades to Downline Leader records (DLs use Telegram independently).
   return true;
 }
 
 /**
- * Clears an active WhatsApp opt-out when a contact explicitly resubscribes (e.g. START/RESTART).
+ * Clears an active Lead WhatsApp opt-out when a prospect explicitly resubscribes (e.g. START/RESTART).
+ * Strictly isolated to Lead WhatsApp records — NEVER modifies Downline Leader records.
  */
 export async function clearWhatsAppOptOut(
   rawPhone: string,
@@ -880,19 +885,6 @@ export async function clearWhatsAppOptOut(
     [phoneKey, now]
   );
 
-  await runner.query(
-    `UPDATE downlines
-     SET whatsapp_opt_out = FALSE,
-         whatsapp_opt_in = TRUE,
-         whatsapp_opt_in_at = COALESCE(whatsapp_opt_in_at, $2::timestamptz),
-         whatsapp_consent_source = COALESCE(NULLIF(whatsapp_consent_source, ''), 'inbound_whatsapp_start'),
-         whatsapp_consent_version = COALESCE(NULLIF(whatsapp_consent_version, ''), 'whatsapp-keyword-start-v1')
-     WHERE whatsapp_phone <> ''
-       AND right(regexp_replace(whatsapp_phone, '[^0-9]', '', 'g'), 10) = $1
-       AND (whatsapp_opt_out = TRUE OR whatsapp_opt_in IS DISTINCT FROM TRUE)`,
-    [phoneKey, now]
-  );
-
   return true;
 }
 
@@ -900,8 +892,9 @@ export const DL_WHATSAPP_CONSENT_SOURCE = 'admin_verified_dl_opt_in';
 export const DL_WHATSAPP_CONSENT_VERSION = 'dl-v1-2026-12';
 
 /**
- * Records explicit independent WhatsApp consent for a Downline Leader (DL),
- * while strictly preserving any active phone-level STOP opt-out or suppression.
+ * DEPRECATED: Downline Leaders (DLs) communicate exclusively via Telegram (Phase 3).
+ * Never reads or writes the Lead-only `whatsapp_consents` / `whatsapp_opt_outs` tables
+ * so shared phone numbers can never pollute Lead WhatsApp consent state.
  */
 export async function recordDownlineConsent(
   input: {
@@ -918,66 +911,32 @@ export async function recordDownlineConsent(
   effectiveOptInAt: string | null;
   suppressed: boolean;
 }> {
-  const phoneKey = normalizePhoneKey(input.rawPhone);
   const now = input.now || new Date().toISOString();
   const cleanSource = (input.consentSource || DL_WHATSAPP_CONSENT_SOURCE).trim().slice(0, 64);
   const cleanVersion = (input.consentVersion || DL_WHATSAPP_CONSENT_VERSION).trim().slice(0, 64);
-  const cleanRawPhone = String(input.rawPhone || '').trim().slice(0, 32);
-
-  if (phoneKey) {
-    const optOutRes = await runner.query<{ is_opted_out: boolean }>(
-      'SELECT is_opted_out FROM whatsapp_opt_outs WHERE phone_key = $1 AND is_opted_out = TRUE LIMIT 1',
-      [phoneKey]
-    );
-    const consentRes = await runner.query<{ suppressed: boolean }>(
-      'SELECT suppressed FROM whatsapp_consents WHERE phone_key = $1 LIMIT 1',
-      [phoneKey]
-    );
-    if (optOutRes.rows[0]?.is_opted_out || consentRes.rows[0]?.suppressed) {
-      if (input.downlineId) {
-        await runner.query(
-          `UPDATE downlines
-           SET whatsapp_opt_out = TRUE,
-               whatsapp_opt_out_at = COALESCE(whatsapp_opt_out_at, $2::timestamptz),
-               whatsapp_opt_in = FALSE
-           WHERE id = $1`,
-          [input.downlineId, now]
-        );
-      }
-      return { effectiveOptIn: false, effectiveOptInAt: null, suppressed: true };
-    }
-  }
 
   if (input.optInRequested === true) {
-    if (phoneKey) {
-      await runner.query(
-        `INSERT INTO whatsapp_consents (
-          phone_key, raw_phone, opt_in_status, consent_at,
-          consent_source, consent_version, consent_text, suppressed
-        ) VALUES ($1, $2, TRUE, $3::timestamptz, $4, $5, 'Verified Downline Leader WhatsApp opt-in consent', FALSE)
-        ON CONFLICT (phone_key) DO UPDATE
-        SET raw_phone = CASE WHEN EXCLUDED.raw_phone <> '' THEN EXCLUDED.raw_phone ELSE whatsapp_consents.raw_phone END,
-            opt_in_status = TRUE,
-            consent_at = COALESCE(whatsapp_consents.consent_at, EXCLUDED.consent_at),
-            consent_source = EXCLUDED.consent_source,
-            consent_version = EXCLUDED.consent_version,
-            consent_text = EXCLUDED.consent_text,
-            suppressed = FALSE,
-            updated_at = NOW()`,
-        [phoneKey, cleanRawPhone || phoneKey, now, cleanSource, cleanVersion]
-      );
-    }
     if (input.downlineId) {
-      await runner.query(
+      const upd = await runner.query(
         `UPDATE downlines
          SET whatsapp_opt_in = TRUE,
              whatsapp_opt_in_at = COALESCE(whatsapp_opt_in_at, $2::timestamptz),
              whatsapp_consent_source = $3,
              whatsapp_consent_version = $4,
              whatsapp_opt_out = FALSE
-         WHERE id = $1`,
+         WHERE id = $1 AND COALESCE(whatsapp_opt_out, FALSE) = FALSE`,
         [input.downlineId, now, cleanSource, cleanVersion]
       );
+      if ((upd.rowCount ?? 0) === 0) {
+        const existsRes = await runner.query<{ id: number; whatsapp_opt_out: boolean }>(
+          'SELECT id, COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out FROM downlines WHERE id = $1 LIMIT 1',
+          [input.downlineId]
+        );
+        if (!existsRes.rows[0]) {
+          return { effectiveOptIn: null, effectiveOptInAt: null, suppressed: false };
+        }
+        return { effectiveOptIn: false, effectiveOptInAt: null, suppressed: true };
+      }
     }
     return { effectiveOptIn: true, effectiveOptInAt: now, suppressed: false };
   }
@@ -1285,6 +1244,15 @@ export async function checkWhatsAppConsentAndSuppression(
   reasonCode: 'RECIPIENT_OPTED_OUT' | 'RECIPIENT_SUPPRESSED' | 'MISSING_WHATSAPP_CONSENT' | null;
   reasonMessage: string | null;
 }> {
+  if (recipientRole === 'downline') {
+    return {
+      allowed: false,
+      reasonCode: 'MISSING_WHATSAPP_CONSENT',
+      reasonMessage:
+        'Downline Leader notifications do not use WhatsApp consent; Telegram is the exclusive DL channel.',
+    };
+  }
+
   const phoneKey = normalizePhoneKey(rawPhone);
   if (!phoneKey) {
     return { allowed: true, reasonCode: null, reasonMessage: null };
@@ -1322,52 +1290,6 @@ export async function checkWhatsAppConsentAndSuppression(
       reasonCode: 'RECIPIENT_SUPPRESSED',
       reasonMessage: 'Recipient is marked suppressed from WhatsApp notifications.',
     };
-  }
-
-  if (recipientRole === 'downline') {
-    const dlRes = await runner.query<{
-      whatsapp_opt_in: boolean | null;
-      whatsapp_opt_out: boolean;
-    }>(
-      `SELECT whatsapp_opt_in, COALESCE(whatsapp_opt_out, FALSE) AS whatsapp_opt_out
-       FROM downlines
-       WHERE whatsapp_phone <> ''
-         AND right(regexp_replace(whatsapp_phone, '[^0-9]', '', 'g'), 10) = $1
-       ORDER BY is_active DESC, id DESC
-       LIMIT 1`,
-      [phoneKey]
-    );
-    const dlRow = dlRes.rows[0] ?? null;
-
-    if (dlRow?.whatsapp_opt_out === true) {
-      return {
-        allowed: false,
-        reasonCode: 'RECIPIENT_OPTED_OUT',
-        reasonMessage: 'Downline leader has opted out of WhatsApp notifications.',
-      };
-    }
-
-    if (requireExplicitConsent) {
-      const source = (consentRow?.consent_source || '').trim();
-      const hasIndependentConsentRow =
-        consentRow?.opt_in_status === true &&
-        !consentRow.suppressed &&
-        !LEAD_ONLY_CONSENT_SOURCES.has(source);
-      const hasExplicitDlConsent =
-        dlRow?.whatsapp_opt_in === true || (dlRow?.whatsapp_opt_in !== false && hasIndependentConsentRow);
-      if (!hasExplicitDlConsent) {
-        return {
-          allowed: false,
-          reasonCode: 'MISSING_WHATSAPP_CONSENT',
-          reasonMessage:
-            dlRow?.whatsapp_opt_in === false
-              ? 'Downline leader declined WhatsApp notifications.'
-              : 'Downline leader WhatsApp opt-in consent is not recorded; DL messaging stays suppressed.',
-        };
-      }
-    }
-
-    return { allowed: true, reasonCode: null, reasonMessage: null };
   }
 
   const leadRes = await runner.query<{
@@ -1472,9 +1394,12 @@ export async function claimWebhookDedupKey(
 export interface WhatsAppMessageLogEntry {
   jobId?: number | null;
   jobKey?: string | null;
+  channel?: 'whatsapp' | 'telegram';
+  recipientRole?: 'lead' | 'inbound_contact' | 'downline';
   workflow: string;
   provider: string;
   phoneKey: string;
+  destinationRef?: string | null;
   leadId?: number | null;
   webinarRegistrationId?: number | null;
   downlineId?: number | null;
@@ -1496,18 +1421,22 @@ export async function logWhatsAppMessageAttempt(
 ): Promise<number | null> {
   const res = await runner.query<{ id: number }>(
     `INSERT INTO whatsapp_message_logs (
-      job_id, job_key, workflow, provider, phone_key, lead_id, webinar_registration_id,
+      job_id, job_key, channel, recipient_role, workflow, provider, phone_key, destination_ref,
+      lead_id, webinar_registration_id,
       status, accepted, delivery_confirmed,
       retryable, http_status, provider_message_id, error_code, error_message, attempts,
       downline_id, sent_ist_date
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
     RETURNING id`,
     [
       entry.jobId ?? null,
       entry.jobKey ? entry.jobKey.slice(0, 128) : null,
+      entry.channel ?? 'whatsapp',
+      entry.recipientRole ?? 'lead',
       entry.workflow.slice(0, 64),
       entry.provider.slice(0, 32),
       entry.phoneKey.slice(0, 32),
+      entry.destinationRef ? entry.destinationRef.slice(0, 128) : null,
       entry.leadId ?? null,
       entry.webinarRegistrationId ?? null,
       entry.status.slice(0, 32),

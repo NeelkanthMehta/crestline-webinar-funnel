@@ -7,7 +7,7 @@
 **Scope:** Audit-only. No application code, configuration, database schema, or deployment settings were modified.
 
 > [!NOTE]
-> **Historical Pre-Migration Snapshot:** This document records the repository state at `main @ 282bafb` prior to Phase 1 implementation and the **2026-12-19 architecture revision** (WANotifier for Leads only, dedicated Telegram bot exclusively for Downline Leaders). For the current target architecture, see [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
+> **Historical Pre-Migration Snapshot (Non-Operational):** This document records the repository state at `main @ 282bafb` prior to Phase 1 implementation, the **2026-12-19 Telegram DL revision**, and the **permanent retirement of AiSensy** on `feature/wanotifier-migration`. All `server/aisensy*.ts` files, `/api/webhooks/aisensy`, and `WHATSAPP_PROVIDER` have since been removed. For the authoritative current architecture, see [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
 
 ---
 

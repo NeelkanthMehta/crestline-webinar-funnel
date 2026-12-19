@@ -8,7 +8,7 @@ import {
   parseJobPayload,
   reconcileOutboundWhatsAppJob,
   type WhatsAppOutboundJobRow,
-} from '../whatsappJobs.ts';
+} from '../notificationJobs.ts';
 
 interface MockLead {
   id: number;
@@ -242,15 +242,18 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         return { rows: [], rowCount: 0 };
       }
 
-      // 5. Enqueue + atomic claim by job_key
+      // 5. Enqueue + atomic claim by job_key (15 params with channel, recipient_role, destination_ref)
       if (/INSERT INTO whatsapp_outbound_jobs/i.test(text)) {
         const [
           jobKey,
+          channel,
+          recipientRole,
           workflow,
           leadId,
           webinarRegId,
           phoneKey,
           destinationPhone,
+          destinationRef,
           recipientName,
           payloadJson,
           maxAttempts,
@@ -259,11 +262,14 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
           expiresAt,
         ] = params as [
           string,
+          WhatsAppOutboundJobRow['channel'],
+          WhatsAppOutboundJobRow['recipient_role'],
           WhatsAppOutboundJobRow['workflow'],
           number | null,
           number | null,
           string,
           string,
+          string | null,
           string,
           string,
           number,
@@ -291,12 +297,15 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         const created: WhatsAppOutboundJobRow = {
           id: nextJobId++,
           job_key: jobKey,
+          channel,
+          recipient_role: recipientRole,
           workflow,
           lead_id: leadId,
           webinar_registration_id: webinarRegId,
           downline_id: downlineId ?? null,
           phone_key: phoneKey,
           destination_phone: destinationPhone,
+          destination_ref: destinationRef ?? null,
           recipient_name: recipientName,
           payload: JSON.parse(payloadJson),
           status: 'processing',
@@ -569,44 +578,21 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
 
 function createServiceHarness(
   db: ReturnType<typeof createSchedulingMockDb>,
-  providerRef: { current: 'aisensy' | 'wanotifier' },
   fetchHandler: (url: string, body: Record<string, unknown>, init?: RequestInit) => Promise<Response>
 ) {
   const providerCalls: Array<{ provider: string; workflow: string; phone: string }> = [];
 
   const service = createWhatsAppService({
     getEnv: () => ({
-      WHATSAPP_PROVIDER: providerRef.current,
-      AISENSY_API_KEY: 'aisensy-key',
-      AISENSY_FUNNEL_CAMPAIGN: 'funnel_link_reply',
-      AISENSY_ALERT_CAMPAIGN: 'downline_lead_alert',
-      AISENSY_NUDGE_01_CAMPAIGN: 'crestline_nudge_01_gentle',
-      AISENSY_NUDGE_02_CAMPAIGN: 'crestline_nudge_02_interest',
-      AISENSY_NUDGE_03_CAMPAIGN: 'crestline_nudge_03_action',
-      AISENSY_BOOKING_LEAD_CAMPAIGN: 'crestline_booking_confirmation_lead',
-      AISENSY_BOOKING_DL_CAMPAIGN: 'crestline_booking_confirmation_dl',
-      AISENSY_REMINDER_BOOKING_CAMPAIGN: 'crestline_reminder_booking',
-      AISENSY_REMINDER_EVENT_DAY_CAMPAIGN: 'crestline_reminder_event_day',
-      AISENSY_REMINDER_FINAL_LEAD_CAMPAIGN: 'crestline_reminder_final_lead',
-      AISENSY_REMINDER_FINAL_DL_CAMPAIGN: 'crestline_reminder_final_dl',
-      AISENSY_BOOKING_CAMPAIGN: 'booking_confirmed',
-      AISENSY_NUDGE_CAMPAIGN: 'video_dropoff_nudge',
-      AISENSY_REMINDER_CAMPAIGN: 'session_reminder',
       WANOTIFIER_PAYLOAD_MODE: 'custom',
       WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/f',
-      WANOTIFIER_ALERT_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/a',
       WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n1',
       WANOTIFIER_NUDGE_02_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n2',
       WANOTIFIER_NUDGE_03_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n3',
       WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/bl',
-      WANOTIFIER_BOOKING_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/bdl',
       WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rb',
       WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/red',
       WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rfl',
-      WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rfdl',
-      WANOTIFIER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/b',
-      WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n',
-      WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/r',
     }),
     timeoutMs: 100,
     maxAttempts: 1,
@@ -626,7 +612,7 @@ function createServiceHarness(
       const url = String(input);
       const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
       providerCalls.push({
-        provider: providerRef.current,
+        provider: 'wanotifier',
         workflow: String(body.workflow || body.campaignName || 'unknown'),
         phone: String(
           (body.recipient as Record<string, unknown> | undefined)?.phone || body.destination || ''
@@ -707,8 +693,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       reminder_1h_sent: false,
     });
 
-    const providerRef = { current: 'wanotifier' as const };
-    const { service, providerCalls } = createServiceHarness(db, providerRef, async () =>
+    const { service, providerCalls } = createServiceHarness(db, async () =>
       new Response(JSON.stringify({ ok: true, id: `wamid_${providerCalls.length}` }), { status: 200 })
     );
 
@@ -760,8 +745,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       whatsapp_suppressed: false,
     });
 
-    const providerRef = { current: 'wanotifier' as const };
-    const { service, providerCalls } = createServiceHarness(db, providerRef, async () => {
+    const { service, providerCalls } = createServiceHarness(db, async () => {
       await new Promise((r) => setTimeout(r, 25));
       return new Response(JSON.stringify({ id: 'wamid_concurrent' }), { status: 200 });
     });
@@ -836,8 +820,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       }
     );
 
-    const providerRef = { current: 'wanotifier' as const };
-    const { service, providerCalls } = createServiceHarness(db, providerRef, async (_url, body, init) => {
+    const { service, providerCalls } = createServiceHarness(db, async (_url, body, init) => {
       if ((body.recipient as Record<string, unknown>)?.name === 'Timeout Lead') {
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => {
@@ -974,8 +957,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     );
 
     let transientCount = 0;
-    const providerRef = { current: 'wanotifier' as const };
-    const { service, providerCalls } = createServiceHarness(db, providerRef, async (_url, body) => {
+    const { service, providerCalls } = createServiceHarness(db, async (_url, body) => {
       const name = (body.recipient as Record<string, unknown>)?.name;
       if (name === 'AuthFail User') {
         return new Response(JSON.stringify({ message: 'Invalid webhook secret' }), { status: 401 });
@@ -1023,7 +1005,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     assert.equal(db.leads[1].dropoff_nudge_sent, false);
   });
 
-  it('9. rollback safety: AiSensy never resends WANotifier-accepted jobs but delivers queued/new windows', async () => {
+  it('9. retry safety: WANotifier never resends accepted jobs and recovers failed_retryable + unsynced flags', async () => {
     const baseMs = Date.parse('2026-12-18T10:00:00.000Z');
     const db = createSchedulingMockDb(baseMs);
     db.leads.push(
@@ -1044,7 +1026,7 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       },
       {
         id: 52,
-        name: 'QueuedDuringCutover',
+        name: 'QueuedDuringOutage',
         phone: '9855550002',
         booking_status: 'booked',
         created_at: new Date(baseMs - 120 * 60 * 1000).toISOString(),
@@ -1060,9 +1042,9 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
       }
     );
 
-    const providerRef = { current: 'wanotifier' as 'aisensy' | 'wanotifier' };
-    const { service, providerCalls } = createServiceHarness(db, providerRef, async (_url, body) => {
-      if (providerRef.current === 'wanotifier' && body.workflow === 'crestline_reminder_final_lead') {
+    let failReminder = true;
+    const { service, providerCalls } = createServiceHarness(db, async (_url, body) => {
+      if (failReminder && body.workflow === 'crestline_reminder_final_lead') {
         return new Response('WANotifier 502', { status: 502 });
       }
       return new Response(JSON.stringify({ id: `msg_${providerCalls.length}` }), { status: 200 });
@@ -1078,23 +1060,27 @@ describe('PostgreSQL durable WhatsApp scheduling & migration safety', () => {
     const remJob = db.jobs.find((j) => j.workflow === 'crestline_reminder_final_lead' && j.lead_id === 52);
     assert.equal(remJob?.status, 'failed_retryable');
 
-    // Emergency rollback -> switch WHATSAPP_PROVIDER back to 'aisensy' + advance 2 min past backoff
-    providerRef.current = 'aisensy';
+    // WANotifier recovers -> advance 2 min past backoff and verify accepted nudge is NEVER resent
+    failReminder = false;
     db.advanceMs(2 * 60 * 1000);
     db.leads[0].dropoff_nudge_sent = false;
 
-    const rollbackSummary = await runWhatsAppCronCycle({
+    const recoverySummary = await runWhatsAppCronCycle({
       runner: db.runner,
       sendWhatsAppNotification: (req) => service.sendNotification(req),
       getNowMs: db.getNowMs,
     });
-    assert.equal(rollbackSummary.retriesRecovered, 1);
-    assert.equal(rollbackSummary.acceptedFlagsSynced, 1);
+    assert.equal(recoverySummary.retriesRecovered, 1);
+    assert.equal(recoverySummary.acceptedFlagsSynced, 1);
     assert.equal(db.leads[0].dropoff_nudge_sent, true);
 
-    const aisensyCalls = providerCalls.filter((c) => c.provider === 'aisensy');
-    assert.equal(aisensyCalls.length, 1);
-    assert.equal(aisensyCalls[0].phone, '919855550002');
-    assert.equal(aisensyCalls[0].workflow, 'crestline_reminder_final_lead');
+    assert.equal(
+      providerCalls.filter((c) => c.phone === '919855550001' && c.workflow === 'crestline_nudge_01_gentle').length,
+      1
+    );
+    assert.equal(
+      providerCalls.filter((c) => c.phone === '919855550002' && c.workflow === 'crestline_reminder_final_lead').length,
+      2
+    );
   });
 });

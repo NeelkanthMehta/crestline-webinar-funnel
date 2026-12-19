@@ -1,3 +1,8 @@
+/**
+ * HISTORICAL ONE-TIME UTILITY: Imports legacy pre-retirement AiSensy consent CSV/JSON exports
+ * into PostgreSQL `whatsapp_consents` / `whatsapp_opt_outs` (Lead-only).
+ * AiSensy has been permanently retired; retained solely for historical export reconciliation.
+ */
 import 'dotenv/config';
 import fs from 'node:fs/promises';
 import path from 'node:path';

@@ -7,7 +7,7 @@ import {
   collectWebhookRecords,
   safeHttpUrl,
   webhookText,
-} from '../aisensyWebhook.ts';
+} from '../webhookUtils.ts';
 import {
   extractBearerToken,
   issueAdminToken,
@@ -35,12 +35,15 @@ import { createWhatsAppService } from '../whatsapp.ts';
 import {
   parseJobPayload,
   reconcileOutboundWhatsAppJob,
+  type TelegramSendRequest,
   type WhatsAppOutboundJobRow,
-} from '../whatsappJobs.ts';
+} from '../notificationJobs.ts';
 import {
   handlePostBookingNotifications,
   sanitizeDlWebinarJoinUrl,
-} from '../whatsappScheduler.ts';
+} from '../notificationScheduler.ts';
+import { isDownlineTelegramWorkflowId } from '../dlTelegramWorkflows.ts';
+import { type LeadWhatsAppWorkflowId, type LeadWhatsAppWorkflowVariablesMap } from '../leadWhatsAppWorkflows.ts';
 
 interface RegLead extends MatchedLeadBookingRow {
   created_at: string;
@@ -305,12 +308,15 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         if (isPendingSchedule) {
           const [
             jobKey,
+            channel,
+            recipientRole,
             workflow,
             leadId,
             regId,
             downlineId,
             phoneKey,
             destPhone,
+            destRef,
             recName,
             payloadJson,
             maxAttempts,
@@ -318,12 +324,15 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
             expiresAt,
           ] = params as [
             string,
+            WhatsAppOutboundJobRow['channel'],
+            WhatsAppOutboundJobRow['recipient_role'],
             WhatsAppOutboundJobRow['workflow'],
             number | null,
             number | null,
             number | null,
             string,
             string,
+            string | null,
             string,
             string,
             number,
@@ -337,12 +346,15 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           const created: WhatsAppOutboundJobRow = {
             id: nextJobId++,
             job_key: jobKey,
+            channel,
+            recipient_role: recipientRole,
             workflow,
             lead_id: leadId,
             webinar_registration_id: regId,
             downline_id: downlineId,
             phone_key: phoneKey,
             destination_phone: destPhone,
+            destination_ref: destRef ?? null,
             recipient_name: recName,
             payload: JSON.parse(payloadJson),
             status: 'pending',
@@ -370,11 +382,14 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
 
         const [
           jobKey,
+          channel,
+          recipientRole,
           workflow,
           leadId,
           regId,
           phoneKey,
           destPhone,
+          destRef,
           recName,
           payloadJson,
           maxAttempts,
@@ -383,11 +398,14 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           expiresAt,
         ] = params as [
           string,
+          WhatsAppOutboundJobRow['channel'],
+          WhatsAppOutboundJobRow['recipient_role'],
           WhatsAppOutboundJobRow['workflow'],
           number | null,
           number | null,
           string,
           string,
+          string | null,
           string,
           string,
           number,
@@ -413,6 +431,8 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         const created: WhatsAppOutboundJobRow = {
           id: nextJobId++,
           job_key: jobKey,
+          channel,
+          recipient_role: recipientRole,
           workflow,
           lead_id: leadId,
           webinar_registration_id: regId,
@@ -680,32 +700,50 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     const webhookSecret = 'whsec_reg_e2e_123456';
 
     const wanotifierDispatches: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const telegramDispatches: TelegramSendRequest[] = [];
+    const sendTelegramMock = async (req: TelegramSendRequest) => {
+      telegramDispatches.push(req);
+      return {
+        ok: true,
+        accepted: true,
+        deliveryConfirmed: false,
+        reconciliationRequired: false,
+        state: 'accepted' as const,
+        retryable: false,
+        provider: 'telegram',
+        workflow: req.workflow,
+        recipientPhone: null,
+        httpStatus: 200,
+        providerMessageId: `tg_e2e_${telegramDispatches.length}`,
+        providerResponse: null,
+        errorCategory: null,
+        errorCode: null,
+        errorMessage: null,
+        attempts: 1,
+      };
+    };
+    const checkDlTelegramEligible = async (dl: DownlineRecord) => {
+      const match = db.downlines.find((d) => d.id === dl.id && d.is_active);
+      return match
+        ? { allowed: true, reasonCode: null, reasonMessage: null }
+        : { allowed: false, reasonCode: 'TELEGRAM_NOT_CONFIGURED', reasonMessage: 'DL inactive' };
+    };
+
     const whatsappSvc = createWhatsAppService({
       getEnv: () => ({
-        WHATSAPP_PROVIDER: 'wanotifier',
         WANOTIFIER_PAYLOAD_MODE: 'custom',
         WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/funnel',
-        WANOTIFIER_ALERT_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/alert',
         WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge1',
         WANOTIFIER_NUDGE_02_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge2',
         WANOTIFIER_NUDGE_03_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge3',
         WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking-lead',
-        WANOTIFIER_BOOKING_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking-dl',
         WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-booking',
         WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-event-day',
         WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-final-lead',
-        WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-final-dl',
       }),
       maxAttempts: 1,
-      checkConsent: async (phoneKey, requireExplicit, recipientRole) => {
+      checkConsent: async (phoneKey, requireExplicit) => {
         if (!requireExplicit) return { allowed: true, reasonCode: null, reasonMessage: null };
-        if (recipientRole === 'downline') {
-          const dl = db.downlines.find((d) => normalizePhoneKey(d.whatsapp_phone) === phoneKey);
-          if (!dl || dl.whatsapp_opt_out || dl.whatsapp_opt_in !== true) {
-            return { allowed: false, reasonCode: 'MISSING_WHATSAPP_CONSENT', reasonMessage: 'DL consent required' };
-          }
-          return { allowed: true, reasonCode: null, reasonMessage: null };
-        }
         const lead = db.leads.find((l) => normalizePhoneKey(l.phone) === phoneKey);
         if (!lead || lead.whatsapp_opt_in !== true || lead.whatsapp_opt_out || lead.whatsapp_suppressed) {
           return { allowed: false, reasonCode: 'MISSING_WHATSAPP_CONSENT', reasonMessage: 'Consent required' };
@@ -751,11 +789,23 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
         recordConsent: (input, client) => recordLeadConsentAtCapture(input, client),
         withTransaction: async (fn) => fn(db.runner),
         dispatchJob: async (input) => {
+          if (input.channel === 'telegram' || isDownlineTelegramWorkflowId(input.workflow)) {
+            const res = await sendTelegramMock({
+              workflow: input.workflow,
+              downlineId: input.downlineId ?? null,
+              destinationRef: input.destinationRef ?? null,
+              recipientName: input.recipientName || '',
+              variables: input.variables as Record<string, unknown>,
+              leadId: input.leadId ?? null,
+              jobKey: input.jobKey,
+            });
+            return { claimed: true, finalStatus: 'accepted', result: res };
+          }
           const res = await whatsappSvc.sendNotification({
-            workflow: input.workflow,
-            destinationPhone: input.destinationPhone,
+            workflow: input.workflow as LeadWhatsAppWorkflowId,
+            destinationPhone: input.destinationPhone || '',
             recipientName: input.recipientName,
-            variables: input.variables,
+            variables: input.variables as LeadWhatsAppWorkflowVariablesMap[LeadWhatsAppWorkflowId],
             leadId: input.leadId,
             jobKey: input.jobKey,
           });
@@ -797,6 +847,8 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
         {
           runner: db.runner,
           sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p),
+          sendTelegramNotification: sendTelegramMock,
+          checkDownlineTelegramEligible: checkDlTelegramEligible,
           getNowMs: db.getNowMs,
         }
       );
@@ -834,7 +886,7 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     assert.equal(inboundRes.status, 200);
     assert.equal(wanotifierDispatches[0].body.workflow, 'funnel_link_reply');
 
-    // 2. New lead + Downline Lead Alert via WANotifier
+    // 2. New lead + Downline Lead Alert routed exclusively to Telegram
     const sponsorLeadRes = await fetch(`${baseUrl}/api/lead`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -854,10 +906,11 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     const sponsorLeadJson = (await sponsorLeadRes.json()) as Record<string, unknown>;
     assert.equal(sponsorLeadJson.ref, '910000847301');
     assert.equal(sponsorLeadJson.assignment_source, 'sponsor_lock');
-    for (let i = 0; i < 40 && !wanotifierDispatches.some((d) => d.body.workflow === 'downline_lead_alert'); i += 1) {
+    for (let i = 0; i < 40 && !telegramDispatches.some((d) => d.workflow === 'downline_lead_alert'); i += 1) {
       await new Promise((r) => setTimeout(r, 15));
     }
-    assert.ok(wanotifierDispatches.some((d) => d.body.workflow === 'downline_lead_alert'));
+    assert.ok(telegramDispatches.some((d) => d.workflow === 'downline_lead_alert' && d.downlineId === 1));
+    assert.equal(wanotifierDispatches.some((d) => d.body.workflow === 'downline_lead_alert'), false);
 
     // Direct lead without referral -> Mumbai city_match fallback upon booking
     const directLeadRes = await fetch(`${baseUrl}/api/lead`, {
@@ -898,11 +951,12 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     const calLeadConfirm = wanotifierDispatches.find(
       (d) => d.body.workflow === 'crestline_booking_confirmation_lead'
     )!;
-    const calDlConfirm = wanotifierDispatches.find(
-      (d) => d.body.workflow === 'crestline_booking_confirmation_dl'
+    const calDlConfirm = telegramDispatches.find(
+      (d) => d.workflow === 'crestline_booking_confirmation_dl'
     )!;
     assert.equal((calLeadConfirm.body.variables as Record<string, string>).joinUrl, calJoinUrl);
-    assert.equal((calDlConfirm.body.recipient as Record<string, string>).phone, '919900000002');
+    assert.equal(calDlConfirm.downlineId, 2);
+    assert.equal(wanotifierDispatches.some((d) => d.body.workflow === 'crestline_booking_confirmation_dl'), false);
 
     // 4. Webinar.gg registration persistence & confirmation (Lead + DL)
     const webinarJoinUrl = 'https://webinar.gg/join/reg-token-999?token=secret_tok';
@@ -930,7 +984,13 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
         webinarRegistrationId: regInsertRes.rows[0].id,
         webinarId: 'web_occ_999',
       },
-      { runner: db.runner, sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p), getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p),
+        sendTelegramNotification: sendTelegramMock,
+        checkDownlineTelegramEligible: checkDlTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
     const webinarLeadConfirm = wanotifierDispatches.filter(
       (d) => d.body.workflow === 'crestline_booking_confirmation_lead'
@@ -991,10 +1051,20 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     const finalCron = await runWhatsAppCronCycle({
       runner: db.runner,
       sendWhatsAppNotification: (p) => whatsappSvc.sendNotification(p),
+      sendTelegramNotification: sendTelegramMock,
+      checkDownlineTelegramEligible: checkDlTelegramEligible,
       getNowMs: db.getNowMs,
     });
     assert.equal(finalCron.reminderBreakdown.finalLead, 2);
     assert.equal(finalCron.reminderBreakdown.finalDl, 2);
+    assert.equal(
+      telegramDispatches.filter((d) => d.workflow === 'crestline_reminder_final_dl').length,
+      2
+    );
+    assert.equal(
+      wanotifierDispatches.some((d) => d.body.workflow === 'crestline_reminder_final_dl'),
+      false
+    );
 
     // Past/expired session -> 0 reminders
     db.setNowMs(Date.parse('2026-12-19T16:30:00.000Z'));

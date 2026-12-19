@@ -175,7 +175,7 @@ CREATE TABLE IF NOT EXISTS whatsapp_consents (
 
 CREATE TABLE IF NOT EXISTS whatsapp_webhook_dedup (
   dedup_key TEXT PRIMARY KEY,
-  provider TEXT NOT NULL DEFAULT 'aisensy',
+  provider TEXT NOT NULL DEFAULT 'wanotifier',
   ref_id TEXT NOT NULL DEFAULT 'DIRECT',
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -184,12 +184,15 @@ CREATE TABLE IF NOT EXISTS whatsapp_webhook_dedup (
 CREATE TABLE IF NOT EXISTS whatsapp_outbound_jobs (
   id SERIAL PRIMARY KEY,
   job_key TEXT NOT NULL UNIQUE,
+  channel TEXT NOT NULL DEFAULT 'whatsapp',
+  recipient_role TEXT NOT NULL DEFAULT 'lead',
   workflow TEXT NOT NULL,
   lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
   webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
   downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
   phone_key TEXT NOT NULL,
   destination_phone TEXT NOT NULL,
+  destination_ref TEXT DEFAULT NULL,
   recipient_name TEXT NOT NULL DEFAULT '',
   payload JSONB NOT NULL DEFAULT '{}'::jsonb,
   status TEXT NOT NULL DEFAULT 'pending',
@@ -216,9 +219,12 @@ CREATE TABLE IF NOT EXISTS whatsapp_message_logs (
   id SERIAL PRIMARY KEY,
   job_id INTEGER REFERENCES whatsapp_outbound_jobs(id) ON DELETE SET NULL,
   job_key TEXT DEFAULT NULL,
+  channel TEXT NOT NULL DEFAULT 'whatsapp',
+  recipient_role TEXT NOT NULL DEFAULT 'lead',
   workflow TEXT NOT NULL,
   provider TEXT NOT NULL,
   phone_key TEXT NOT NULL,
+  destination_ref TEXT DEFAULT NULL,
   lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
   webinar_registration_id INTEGER REFERENCES webinar_registrations(id) ON DELETE SET NULL,
   downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
@@ -279,6 +285,7 @@ CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_lead ON whatsapp_message_lo
 CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_status ON whatsapp_message_logs(status);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_job_id ON whatsapp_message_logs(job_id);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_status_due ON whatsapp_outbound_jobs(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_channel_status_due ON whatsapp_outbound_jobs(channel, status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead ON whatsapp_outbound_jobs(lead_id);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_webinar ON whatsapp_outbound_jobs(webinar_registration_id);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_outbound_jobs_lead_workflow_status ON whatsapp_outbound_jobs(lead_id, workflow, status);

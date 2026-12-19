@@ -24,7 +24,13 @@ import {
 import { createLeadCaptureHandler } from '../leadCapture.ts';
 import { createWaNotifierWebhookHandler } from '../wanotifierWebhook.ts';
 import { createWhatsAppService } from '../whatsapp.ts';
-import { parseJobPayload, type WhatsAppOutboundJobRow } from '../whatsappJobs.ts';
+import {
+  ALL_NOTIFICATION_WORKFLOWS,
+  getNotificationChannelForWorkflow,
+  parseJobPayload,
+  type TelegramSendRequest,
+  type WhatsAppOutboundJobRow,
+} from '../notificationJobs.ts';
 import {
   cancelCalIdBookingAndReminders,
   cancelWebinarRegistrationAndReminders,
@@ -35,12 +41,15 @@ import {
   rescheduleWebinarRegistrationAndReminders,
   scheduleLeadNudgeSequence,
   suppressPendingJobsForPhone,
-} from '../whatsappScheduler.ts';
+} from '../notificationScheduler.ts';
 import {
-  ALL_WHATSAPP_WORKFLOWS,
-  getRequiredFieldCount,
-  getWorkflowTemplateConfig,
-} from '../whatsappTemplates.ts';
+  DOWNLINE_TELEGRAM_WORKFLOWS,
+  isDownlineTelegramWorkflowId,
+} from '../dlTelegramWorkflows.ts';
+import {
+  isLeadWhatsAppWorkflowId,
+  REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
+} from '../leadWhatsAppWorkflows.ts';
 
 interface MockLead {
   id: number;
@@ -421,12 +430,15 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           return { rows: cancelled as unknown as T[], rowCount: cancelled.length };
         }
 
-        if (/WHERE phone_key = \$1\s+AND status IN \('pending', 'failed_retryable'\)/i.test(text)) {
+        if (/WHERE phone_key = \$1[\s\S]*AND status IN \('pending', 'failed_retryable'\)/i.test(text)) {
           const phoneKey = String(params[0]);
           const reason = String(params[1] || 'suppressed');
+          const whatsappOnly = /channel = 'whatsapp'/i.test(text);
           for (const j of jobs) {
             if (
               j.phone_key === phoneKey &&
+              (!whatsappOnly || (j.channel ?? 'whatsapp') === 'whatsapp') &&
+              (j.recipient_role ?? 'lead') !== 'downline' &&
               (j.status === 'pending' || j.status === 'failed_retryable')
             ) {
               j.status = fixedStatus;
@@ -441,31 +453,78 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         }
       }
 
-      // 5. Schedule pending outbound job (ON CONFLICT DO NOTHING)
+      // 5a. Record blocked_provider_unavailable Telegram job (ON CONFLICT DO NOTHING)
+      if (/INSERT INTO whatsapp_outbound_jobs[\s\S]*'blocked_provider_unavailable'/i.test(text)) {
+        const jobKey = String(params[0]);
+        if (jobs.some((j) => j.job_key === jobKey)) {
+          return { rows: [], rowCount: 0 };
+        }
+        const schedIso = params[9] ? new Date(String(params[9])).toISOString() : isoNow();
+        const job: WhatsAppOutboundJobRow = {
+          id: nextJobId++,
+          job_key: jobKey,
+          channel: 'telegram',
+          recipient_role: 'downline',
+          workflow: String(params[1]) as WhatsAppOutboundJobRow['workflow'],
+          lead_id: params[2] === null ? null : Number(params[2]),
+          webinar_registration_id: params[3] === null ? null : Number(params[3]),
+          downline_id: params[4] === null ? null : Number(params[4]),
+          phone_key: '',
+          destination_phone: '',
+          destination_ref: params[5] === null ? null : String(params[5]),
+          recipient_name: String(params[6]),
+          payload: JSON.parse(String(params[7])),
+          status: 'blocked_provider_unavailable',
+          provider: 'telegram',
+          provider_message_id: null,
+          attempts: 0,
+          max_attempts: Number(params[8] || 5),
+          scheduled_for: schedIso,
+          expires_at: params[10] ? new Date(String(params[10])).toISOString() : null,
+          next_attempt_at: schedIso,
+          locked_at: null,
+          last_http_status: null,
+          last_error_code: params[11] === null ? null : String(params[11]),
+          last_error_message: params[12] === null ? null : String(params[12]),
+          accepted_at: null,
+          reconciled_at: null,
+          cancelled_at: null,
+          cancel_reason: null,
+          created_at: isoNow(),
+          updated_at: isoNow(),
+        };
+        jobs.push(job);
+        return { rows: [job] as unknown as T[], rowCount: 1 };
+      }
+
+      // 5. Schedule pending outbound job (ON CONFLICT DO NOTHING, 15 params)
       if (/INSERT INTO whatsapp_outbound_jobs[\s\S]*ON CONFLICT \(job_key\) DO NOTHING/i.test(text)) {
         const jobKey = String(params[0]);
         if (jobs.some((j) => j.job_key === jobKey)) {
           return { rows: [], rowCount: 0 };
         }
-        const schedIso = params[10] ? new Date(String(params[10])).toISOString() : isoNow();
+        const schedIso = params[13] ? new Date(String(params[13])).toISOString() : isoNow();
         const job: WhatsAppOutboundJobRow = {
           id: nextJobId++,
           job_key: jobKey,
-          workflow: String(params[1]) as WhatsAppOutboundJobRow['workflow'],
-          lead_id: params[2] === null ? null : Number(params[2]),
-          webinar_registration_id: params[3] === null ? null : Number(params[3]),
-          downline_id: params[4] === null ? null : Number(params[4]),
-          phone_key: String(params[5]),
-          destination_phone: String(params[6]),
-          recipient_name: String(params[7]),
-          payload: JSON.parse(String(params[8])),
+          channel: String(params[1]) as WhatsAppOutboundJobRow['channel'],
+          recipient_role: String(params[2]) as WhatsAppOutboundJobRow['recipient_role'],
+          workflow: String(params[3]) as WhatsAppOutboundJobRow['workflow'],
+          lead_id: params[4] === null ? null : Number(params[4]),
+          webinar_registration_id: params[5] === null ? null : Number(params[5]),
+          downline_id: params[6] === null ? null : Number(params[6]),
+          phone_key: String(params[7]),
+          destination_phone: String(params[8]),
+          destination_ref: params[9] === null ? null : String(params[9]),
+          recipient_name: String(params[10]),
+          payload: JSON.parse(String(params[11])),
           status: 'pending',
           provider: null,
           provider_message_id: null,
           attempts: 0,
-          max_attempts: Number(params[9] || 3),
+          max_attempts: Number(params[12] || 3),
           scheduled_for: schedIso,
-          expires_at: params[11] ? new Date(String(params[11])).toISOString() : null,
+          expires_at: params[14] ? new Date(String(params[14])).toISOString() : null,
           next_attempt_at: schedIso,
           locked_at: null,
           last_http_status: null,
@@ -503,30 +562,33 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         return { rows: [job] as unknown as T[], rowCount: 1 };
       }
 
-      // 7. Claim-or-create job (enqueueAndDispatchWhatsAppJob)
+      // 7. Claim-or-create job (enqueueAndDispatchWhatsAppJob, 15 params)
       if (/INSERT INTO whatsapp_outbound_jobs[\s\S]*ON CONFLICT \(job_key\) DO UPDATE/i.test(text)) {
         const jobKey = String(params[0]);
         let job = jobs.find((j) => j.job_key === jobKey);
         if (!job) {
-          const schedIso = params[10] ? new Date(String(params[10])).toISOString() : isoNow();
+          const schedIso = params[13] ? new Date(String(params[13])).toISOString() : isoNow();
           job = {
             id: nextJobId++,
             job_key: jobKey,
-            workflow: String(params[1]) as WhatsAppOutboundJobRow['workflow'],
-            lead_id: params[2] === null ? null : Number(params[2]),
-            webinar_registration_id: params[3] === null ? null : Number(params[3]),
-            downline_id: params[9] === null ? null : Number(params[9]),
-            phone_key: String(params[4]),
-            destination_phone: String(params[5]),
-            recipient_name: String(params[6]),
-            payload: JSON.parse(String(params[7])),
+            channel: String(params[1]) as WhatsAppOutboundJobRow['channel'],
+            recipient_role: String(params[2]) as WhatsAppOutboundJobRow['recipient_role'],
+            workflow: String(params[3]) as WhatsAppOutboundJobRow['workflow'],
+            lead_id: params[4] === null ? null : Number(params[4]),
+            webinar_registration_id: params[5] === null ? null : Number(params[5]),
+            downline_id: params[12] === null ? null : Number(params[12]),
+            phone_key: String(params[6]),
+            destination_phone: String(params[7]),
+            destination_ref: params[8] === null ? null : String(params[8]),
+            recipient_name: String(params[9]),
+            payload: JSON.parse(String(params[10])),
             status: 'processing',
             provider: null,
             provider_message_id: null,
             attempts: 1,
-            max_attempts: Number(params[8] || 5),
+            max_attempts: Number(params[11] || 5),
             scheduled_for: schedIso,
-            expires_at: params[11] ? new Date(String(params[11])).toISOString() : null,
+            expires_at: params[14] ? new Date(String(params[14])).toISOString() : null,
             next_attempt_at: isoNow(),
             locked_at: isoNow(),
             last_http_status: null,
@@ -807,14 +869,15 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       if (/UPDATE downlines\s+SET whatsapp_opt_in = TRUE/i.test(text)) {
         const id = Number(params[0]);
         const d = downlines.find((item) => item.id === id);
-        if (d) {
+        if (d && !d.whatsapp_opt_out) {
           d.whatsapp_opt_in = true;
           d.whatsapp_opt_out = false;
           d.whatsapp_opt_in_at = d.whatsapp_opt_in_at || String(params[1] || isoNow());
           d.whatsapp_consent_source = String(params[2] || 'admin_verified_dl_opt_in');
           d.whatsapp_consent_version = String(params[3] || 'dl-v1-2026-12');
+          return { rows: [], rowCount: 1 };
         }
-        return { rows: [], rowCount: d ? 1 : 0 };
+        return { rows: [], rowCount: 0 };
       }
       if (/UPDATE downlines\s+SET whatsapp_opt_in = FALSE/i.test(text)) {
         const id = Number(params[0]);
@@ -860,6 +923,13 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       }
 
       // 14. Downlines & Lead reads/updates
+      if (/SELECT id, COALESCE\(whatsapp_opt_out, FALSE\) AS whatsapp_opt_out FROM downlines WHERE id = \$1/i.test(text)) {
+        const dl = downlines.find((d) => d.id === Number(params[0]));
+        return {
+          rows: (dl ? [{ id: dl.id, whatsapp_opt_out: Boolean(dl.whatsapp_opt_out) }] : []) as unknown as T[],
+          rowCount: dl ? 1 : 0,
+        };
+      }
       if (/SELECT \* FROM downlines WHERE id = \$1 AND is_active = TRUE LIMIT 1/i.test(text)) {
         const dl = downlines.find((d) => d.id === Number(params[0]) && d.is_active);
         return { rows: dl ? ([dl] as unknown as T[]) : [], rowCount: dl ? 1 : 0 };
@@ -1176,22 +1246,15 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
 
 function createPhase1WhatsAppEnv(extra: Record<string, string> = {}): Record<string, string | undefined> {
   return {
-    WHATSAPP_PROVIDER: 'wanotifier',
     WANOTIFIER_PAYLOAD_MODE: 'custom',
     WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://wn.example/funnel',
-    WANOTIFIER_ALERT_WEBHOOK_URL: 'https://wn.example/alert',
     WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://wn.example/nudge1',
     WANOTIFIER_NUDGE_02_WEBHOOK_URL: 'https://wn.example/nudge2',
     WANOTIFIER_NUDGE_03_WEBHOOK_URL: 'https://wn.example/nudge3',
     WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL: 'https://wn.example/booking-lead',
-    WANOTIFIER_BOOKING_DL_WEBHOOK_URL: 'https://wn.example/booking-dl',
     WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL: 'https://wn.example/rem-booking',
     WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL: 'https://wn.example/rem-event-day',
     WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://wn.example/rem-final-lead',
-    WANOTIFIER_REMINDER_FINAL_DL_WEBHOOK_URL: 'https://wn.example/rem-final-dl',
-    WANOTIFIER_BOOKING_WEBHOOK_URL: 'https://wn.example/legacy-booking',
-    WANOTIFIER_NUDGE_WEBHOOK_URL: 'https://wn.example/legacy-nudge',
-    WANOTIFIER_REMINDER_WEBHOOK_URL: 'https://wn.example/legacy-reminder',
     ...extra,
   };
 }
@@ -1201,8 +1264,47 @@ function createCapturingService(
   options: { timeoutNext?: boolean; failOnce?: boolean } = {}
 ) {
   const sentCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const telegramCalls: TelegramSendRequest[] = [];
   let remainingFailures = options.failOnce ? 2 : 0;
   let forceTimeout = Boolean(options.timeoutNext);
+
+  const sendTelegramNotification = async (req: TelegramSendRequest) => {
+    telegramCalls.push(req);
+    return {
+      ok: true,
+      accepted: true,
+      deliveryConfirmed: false,
+      reconciliationRequired: false,
+      state: 'accepted' as const,
+      retryable: false,
+      provider: 'telegram',
+      workflow: req.workflow,
+      recipientPhone: null,
+      httpStatus: 200,
+      providerMessageId: `tg_${telegramCalls.length}`,
+      providerResponse: null,
+      errorCategory: null,
+      errorCode: null,
+      errorMessage: null,
+      attempts: 1,
+    };
+  };
+
+  const checkDownlineTelegramEligible = async (dl: DownlineRecord) => {
+    const match = db.downlines.find((d) => d.id === dl.id && d.is_active);
+    if (!match || match.whatsapp_opt_out || match.whatsapp_opt_in !== true) {
+      return {
+        allowed: false,
+        reasonCode: match?.whatsapp_opt_out ? 'TELEGRAM_OPTED_OUT' : 'TELEGRAM_NOT_ACTIVATED',
+        reasonMessage: 'DL Telegram not active or opted out',
+      };
+    }
+    return {
+      allowed: true,
+      reasonCode: null,
+      reasonMessage: null,
+    };
+  };
 
   const service = createWhatsAppService({
     getEnv: () => createPhase1WhatsAppEnv(),
@@ -1210,8 +1312,8 @@ function createCapturingService(
     retryDelayMs: 1,
     maxAttempts: 2,
     checkOptOut: (phoneKey) => isWhatsAppPhoneOptedOut(phoneKey, db.runner),
-    checkConsent: (phoneKey, reqExplicit, recipientRole) =>
-      checkWhatsAppConsentAndSuppression(phoneKey, reqExplicit, db.runner, recipientRole),
+    checkConsent: (phoneKey, reqExplicit) =>
+      checkWhatsAppConsentAndSuppression(phoneKey, reqExplicit, db.runner, 'lead'),
     logAttempt: (entry) => logWhatsAppMessageAttempt(entry, db.runner),
     fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
       if (forceTimeout) {
@@ -1239,6 +1341,9 @@ function createCapturingService(
   return {
     service,
     sentCalls,
+    telegramCalls,
+    sendTelegramNotification,
+    checkDownlineTelegramEligible,
     setTimeoutNext: (val: boolean) => {
       forceTimeout = val;
     },
@@ -1353,7 +1458,8 @@ describe('Phase 1 Section A: 3-stage Nudge sequence', () => {
       assigned_downline_id: dl.id,
       nudge_anchor_at: '2026-12-18T10:00:00.000Z',
     });
-    const { service, sentCalls } = createCapturingService(db);
+    const { service, sentCalls, sendTelegramNotification, checkDownlineTelegramEligible } =
+      createCapturingService(db);
 
     await scheduleLeadNudgeSequence(
       {
@@ -1382,6 +1488,8 @@ describe('Phase 1 Section A: 3-stage Nudge sequence', () => {
       {
         runner: db.runner,
         sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
         getNowMs: db.getNowMs,
       }
     );
@@ -1418,7 +1526,6 @@ describe('Phase 1 Section A: 3-stage Nudge sequence', () => {
         findMatchingSponsorDownline: async () => null,
         recordConsent: (input, runner) => recordLeadConsentAtCapture(input, runner ?? db.runner),
         withTransaction: async (fn) => fn(db.runner),
-        sendWhatsAppNotification: service.sendNotification,
         lookupExistingNudgeAnchor: async (pk) => {
           const hit = db.leads.find(
             (l) =>
@@ -1473,7 +1580,7 @@ describe('Phase 1 Section A: 3-stage Nudge sequence', () => {
     assert.equal(expired75h.kind, 'expired');
   });
 
-  it('STOP immediately cancels pending Marketing Nudges and aligns video_dropoff_nudge to 2 params', async () => {
+  it('STOP immediately cancels pending Marketing Nudges and enforces Lead-only 8-workflow WhatsApp registry', async () => {
     const db = createPhase1MockDb(Date.parse('2026-12-18T10:00:00.000Z'));
     const lead = db.addLead({
       name: 'Nikhil Rao',
@@ -1543,13 +1650,17 @@ describe('Phase 1 Section A: 3-stage Nudge sequence', () => {
     });
     assert.equal(sentCalls.length, 0);
 
-    // Alignment check for video_dropoff_nudge
-    assert.equal(getRequiredFieldCount('video_dropoff_nudge'), 2);
-    const legacyNudgeCfg = getWorkflowTemplateConfig('video_dropoff_nudge');
-    assert.deepEqual(
-      legacyNudgeCfg.toOrderedValues({ leadName: 'Rohan', resumeUrl: 'https://example.com' }),
-      ['Rohan', 'https://example.com']
-    );
+    // Lead WhatsApp registry contains strictly 8 workflows; DL workflows belong to Telegram only
+    assert.equal(REQUIRED_LEAD_WHATSAPP_WORKFLOWS.length, 8);
+    assert.equal(DOWNLINE_TELEGRAM_WORKFLOWS.length, 3);
+    assert.equal(ALL_NOTIFICATION_WORKFLOWS.length, 11);
+    for (const wf of REQUIRED_LEAD_WHATSAPP_WORKFLOWS) {
+      assert.equal(getNotificationChannelForWorkflow(wf), 'whatsapp');
+    }
+    for (const wf of DOWNLINE_TELEGRAM_WORKFLOWS) {
+      assert.equal(getNotificationChannelForWorkflow(wf), 'telegram');
+      assert.equal(isDownlineTelegramWorkflowId(wf), true);
+    }
   });
 });
 
@@ -1567,7 +1678,8 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       email: 'meera@example.com',
       assigned_downline_id: dl1.id,
     });
-    const { service, sentCalls } = createCapturingService(db);
+    const { service, sentCalls, telegramCalls, sendTelegramNotification, checkDownlineTelegramEligible } =
+      createCapturingService(db);
 
     const calOut = await handlePostBookingNotifications(
       {
@@ -1580,15 +1692,22 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
         bookingRef: 'CAL-abc',
         bookingKeySuffix: 'cal:abc',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
 
     assert.equal(calOut.leadConfirmed, true);
     assert.equal(calOut.dlConfirmed, true);
-    assert.equal(sentCalls.length, 2);
+    assert.equal(sentCalls.length, 1);
+    assert.equal(telegramCalls.length, 1);
 
     const leadCall = sentCalls.find((c) => c.url === 'https://wn.example/booking-lead')!;
-    const dlCall = sentCalls.find((c) => c.url === 'https://wn.example/booking-dl')!;
+    const dlCall = telegramCalls.find((c) => c.workflow === 'crestline_booking_confirmation_dl')!;
     assert.equal((leadCall.body.recipient as Record<string, unknown>).whatsapp_number, '+919812345678');
     assert.equal(
       (leadCall.body.variables as Record<string, unknown>).venueOrMode,
@@ -1598,17 +1717,11 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       (leadCall.body.variables as Record<string, unknown>).joinUrl,
       'https://cal.id/priya/session-abc'
     );
-    assert.equal((dlCall.body.recipient as Record<string, unknown>).whatsapp_number, '+919800001111');
+    assert.equal(dlCall.downlineId, dl1.id);
+    assert.equal(dlCall.variables.participantEmail, 'meera@example.com');
+    assert.equal(dlCall.variables.bookingRef, 'CAL-abc');
     assert.equal(
-      (dlCall.body.variables as Record<string, unknown>).participantEmail,
-      'meera@example.com'
-    );
-    assert.equal((dlCall.body.variables as Record<string, unknown>).bookingRef, 'CAL-abc');
-    assert.equal(
-      sentCalls.some((c) => {
-        const recip = c.body.recipient as Record<string, unknown> | undefined;
-        return recip?.whatsapp_number === '+919800009999' || recip?.phone === dl2.whatsapp_phone;
-      }),
+      telegramCalls.some((c) => c.downlineId === dl2.id),
       false
     );
 
@@ -1624,11 +1737,18 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
         bookingRef: 'CAL-abc',
         bookingKeySuffix: 'cal:abc',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
     assert.equal(dupOut.leadConfirmed, false);
     assert.equal(dupOut.dlConfirmed, false);
-    assert.equal(sentCalls.length, 2);
+    assert.equal(sentCalls.length, 1);
+    assert.equal(telegramCalls.length, 1);
 
     // Webinar.gg registration confirmation strips one-time token from DL 60-min reminder URL
     const webOut = await handlePostBookingNotifications(
@@ -1644,7 +1764,13 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
         webinarRegistrationId: 99,
         webinarId: 'w1',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
     assert.equal(webOut.leadConfirmed, true);
     const webLeadCall = sentCalls.find(
@@ -1726,7 +1852,8 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       email: uncheckedLead.email,
       full_name: uncheckedLead.name,
     });
-    const { service, sentCalls } = createCapturingService(db);
+    const { service, sentCalls, telegramCalls, sendTelegramNotification, checkDownlineTelegramEligible } =
+      createCapturingService(db);
 
     const outLeadNoConsent = await handlePostBookingNotifications(
       {
@@ -1741,15 +1868,21 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
         webinarRegistrationId: reg.id,
         webinarId: 'occ-1',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
     assert.equal(outLeadNoConsent.leadConfirmed, false);
     assert.equal(outLeadNoConsent.dlConfirmed, true);
     assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-lead'), false);
-    assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-dl'), true);
+    assert.equal(telegramCalls.some((c) => c.workflow === 'crestline_booking_confirmation_dl'), true);
 
     // Conversely, if DL opted out via STOP, consented Lead still gets confirmation while DL is suppressed
-    await recordWhatsAppOptOut(dl.whatsapp_phone, 'keyword_stop', 'STOP', db.runner);
+    dl.whatsapp_opt_out = true;
     const consentedLead = db.addLead({
       name: 'Consented Lead',
       phone: '9844446666',
@@ -1768,6 +1901,7 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       full_name: consentedLead.name,
     });
     sentCalls.length = 0;
+    telegramCalls.length = 0;
     const outDlOptedOut = await handlePostBookingNotifications(
       {
         bookingType: 'webinar_gg',
@@ -1781,12 +1915,18 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
         webinarRegistrationId: reg2.id,
         webinarId: 'occ-1',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
     assert.equal(outDlOptedOut.leadConfirmed, true);
     assert.equal(outDlOptedOut.dlConfirmed, false);
     assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-lead'), true);
-    assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-dl'), false);
+    assert.equal(telegramCalls.length, 0);
   });
 
   it('requires independent DL consent: active DL without DL opt-in stays suppressed and never borrows Lead consent', async () => {
@@ -1805,7 +1945,8 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       assigned_downline_id: unconsentedDl.id,
       whatsapp_opt_in: true,
     });
-    const { service, sentCalls } = createCapturingService(db);
+    const { service, sentCalls, telegramCalls, sendTelegramNotification, checkDownlineTelegramEligible } =
+      createCapturingService(db);
 
     // 1. Booking with active but unconsented DL -> Lead confirmed, DL suppressed!
     const bookingOut = await handlePostBookingNotifications(
@@ -1819,36 +1960,44 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
         bookingRef: 'CAL-DLC-1',
         bookingKeySuffix: 'cal:dlc-1',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
     assert.equal(bookingOut.leadConfirmed, true);
     assert.equal(bookingOut.dlConfirmed, false);
     assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-lead'), true);
-    assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-dl'), false);
+    assert.equal(telegramCalls.length, 0);
 
-    // Direct DL notification checks (confirmation, final reminder, downline lead alert) all block with MISSING_WHATSAPP_CONSENT
+    // Direct DL notification attempts via WhatsApp service are structurally rejected with CHANNEL_MISMATCH
     const directDlAlert = await service.sendNotification({
-      workflow: 'downline_lead_alert',
+      workflow: 'downline_lead_alert' as unknown as Parameters<typeof service.sendNotification>[0]['workflow'],
       destinationPhone: unconsentedDl.whatsapp_phone,
-      variables: { leadName: 'Test', age: '28', location: 'Mumbai' },
+      variables: { leadName: 'Test', age: '28', location: 'Mumbai' } as unknown as Parameters<
+        typeof service.sendNotification
+      >[0]['variables'],
     });
     assert.equal(directDlAlert.accepted, false);
-    assert.equal(directDlAlert.state, 'suppressed_no_consent');
+    assert.equal(directDlAlert.errorCode, 'CHANNEL_MISMATCH');
 
     const directDlFinal = await service.sendNotification({
-      workflow: 'crestline_reminder_final_dl',
+      workflow: 'crestline_reminder_final_dl' as unknown as Parameters<typeof service.sendNotification>[0]['workflow'],
       destinationPhone: unconsentedDl.whatsapp_phone,
       variables: {
         eventDate: '18 Dec 2026',
         eventTime: '7:00 PM IST',
         participantCount: '1',
         joinUrl: 'https://cal.id/priya/dl-consent-test',
-      },
+      } as unknown as Parameters<typeof service.sendNotification>[0]['variables'],
     });
     assert.equal(directDlFinal.accepted, false);
-    assert.equal(directDlFinal.state, 'suppressed_no_consent');
+    assert.equal(directDlFinal.errorCode, 'CHANNEL_MISMATCH');
 
-    // 2. Even if someone enters the DL's phone in web_lead_form, Lead web form consent NEVER substitutes for DL consent
+    // 2. Even if someone enters the DL's phone in web_lead_form, Lead web form consent NEVER substitutes for DL WhatsApp consent
     const samePhoneLead = db.addLead({
       name: 'Self Form Test',
       phone: '9833338888',
@@ -1877,7 +2026,7 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
     );
     assert.equal(ownLeadCheck.allowed, true);
 
-    // 3. Explicit DL opt-in recorded -> DL notifications succeed independently even if Lead subsequently sends STOP!
+    // 3. Lead STOP never touches DL WhatsApp/Telegram state, and deprecated recordDownlineConsent does not write WhatsApp consent tables
     const dlConsentRes = await recordDownlineConsent(
       {
         downlineId: unconsentedDl.id,
@@ -1888,10 +2037,12 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       db.runner
     );
     assert.equal(dlConsentRes.effectiveOptIn, true);
-    assert.equal(unconsentedDl.whatsapp_opt_in, true);
+    assert.equal(dlConsentRes.suppressed, false);
+    assert.equal(db.consents.has(normalizePhoneKey(unconsentedDl.whatsapp_phone)), false);
 
     await recordWhatsAppOptOut(consentedLead.phone, 'inbound_keyword', 'STOP', db.runner);
     sentCalls.length = 0;
+    telegramCalls.length = 0;
     const postLeadStopOut = await handlePostBookingNotifications(
       {
         bookingType: 'cal_id',
@@ -1903,15 +2054,23 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
         bookingRef: 'CAL-DLC-2',
         bookingKeySuffix: 'cal:dlc-2',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
     assert.equal(postLeadStopOut.leadConfirmed, false);
     assert.equal(postLeadStopOut.dlConfirmed, true);
     assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-lead'), false);
-    assert.equal(sentCalls.some((c) => c.url === 'https://wn.example/booking-dl'), true);
+    assert.equal(telegramCalls.some((c) => c.workflow === 'crestline_booking_confirmation_dl'), true);
 
-    // 4. recordDownlineConsent preserves active STOP and refuses to override DL STOP
-    await recordWhatsAppOptOut(unconsentedDl.whatsapp_phone, 'inbound_keyword', 'STOP', db.runner);
+    // 4. Lead STOP sharing the same phone number never sets downlines.whatsapp_opt_out; explicit DL opt-out blocks override
+    await recordWhatsAppOptOut(samePhoneDl.whatsapp_phone, 'inbound_keyword', 'STOP', db.runner);
+    assert.equal(samePhoneDl.whatsapp_opt_out, false);
+    unconsentedDl.whatsapp_opt_out = true;
     const blockedOverride = await recordDownlineConsent(
       {
         downlineId: unconsentedDl.id,
@@ -1936,7 +2095,7 @@ describe('Phase 1 Section C: Morning, alternate-day, event-day & 60-min reminder
     });
     assert.equal(planD4.calendarDaysBefore, 4);
     assert.deepEqual(
-      planD4.morningReminders.map((r) => [r.workflow, r.istDateKey]),
+      planD4.morningReminders.map((r: { workflow: string; istDateKey: string }) => [r.workflow, r.istDateKey]),
       [
         ['crestline_reminder_booking', '2026-12-19'],
         ['crestline_reminder_booking', '2026-12-21'],
@@ -1949,7 +2108,7 @@ describe('Phase 1 Section C: Morning, alternate-day, event-day & 60-min reminder
       eventStartUtc: '2026-12-23T13:30:00.000Z',
     });
     assert.deepEqual(
-      planD5.morningReminders.map((r) => [r.workflow, r.istDateKey]),
+      planD5.morningReminders.map((r: { workflow: string; istDateKey: string }) => [r.workflow, r.istDateKey]),
       [
         ['crestline_reminder_booking', '2026-12-19'],
         ['crestline_reminder_booking', '2026-12-21'],
@@ -1964,7 +2123,7 @@ describe('Phase 1 Section C: Morning, alternate-day, event-day & 60-min reminder
     assert.equal(planMidnight.bookingDateKey, '2026-12-18');
     assert.equal(planMidnight.eventDateKey, '2026-12-21');
     assert.deepEqual(
-      planMidnight.morningReminders.map((r) => [r.workflow, r.istDateKey]),
+      planMidnight.morningReminders.map((r: { workflow: string; istDateKey: string }) => [r.workflow, r.istDateKey]),
       [['crestline_reminder_booking', '2026-12-19']]
     );
 
@@ -2055,7 +2214,8 @@ describe('Phase 1 Section C: Morning, alternate-day, event-day & 60-min reminder
       phone: lead2.phone,
       full_name: lead2.name,
     });
-    const { service, sentCalls } = createCapturingService(db);
+    const { service, sentCalls, telegramCalls, sendTelegramNotification, checkDownlineTelegramEligible } =
+      createCapturingService(db);
 
     await handlePostBookingNotifications(
       {
@@ -2070,7 +2230,13 @@ describe('Phase 1 Section C: Morning, alternate-day, event-day & 60-min reminder
         webinarRegistrationId: reg1.id,
         webinarId: 'web-dl-count',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
     await handlePostBookingNotifications(
       {
@@ -2085,22 +2251,31 @@ describe('Phase 1 Section C: Morning, alternate-day, event-day & 60-min reminder
         webinarRegistrationId: reg2.id,
         webinarId: 'web-dl-count',
       },
-      { runner: db.runner, sendWhatsAppNotification: service.sendNotification, getNowMs: db.getNowMs }
+      {
+        runner: db.runner,
+        sendWhatsAppNotification: service.sendNotification,
+        sendTelegramNotification,
+        checkDownlineTelegramEligible,
+        getNowMs: db.getNowMs,
+      }
     );
 
     sentCalls.length = 0;
+    telegramCalls.length = 0;
     db.setNowMs(Date.parse('2026-12-18T12:35:00.000Z'));
     const cronRes = await runWhatsAppCronCycle({
       runner: db.runner,
       sendWhatsAppNotification: service.sendNotification,
+      sendTelegramNotification,
+      checkDownlineTelegramEligible,
       getNowMs: db.getNowMs,
     });
 
     assert.equal(cronRes.reminderBreakdown.finalLead, 2);
     assert.equal(cronRes.reminderBreakdown.finalDl, 1);
 
-    const dlFinalCall = sentCalls.find((c) => c.url === 'https://wn.example/rem-final-dl')!;
-    const dlData = dlFinalCall.body.variables as Record<string, unknown>;
+    const dlFinalCall = telegramCalls.find((c) => c.workflow === 'crestline_reminder_final_dl')!;
+    const dlData = dlFinalCall.variables;
     assert.deepEqual(Object.keys(dlData), ['eventDate', 'eventTime', 'participantCount', 'joinUrl']);
     assert.equal(dlData.participantCount, '2');
     assert.equal(dlData.joinUrl, 'https://webinar.gg/room/web-dl-count');
@@ -2299,7 +2474,7 @@ describe('Phase 1 Section D: Concurrency, restart recovery, timeout safety & ret
 // =========================================================================
 describe('Phase 1 Section E: Scope protection (no REPLAY or JOIN workflows)', () => {
   it('contains zero replay or join keyword templates/notifications in the workflow registry and webhook ignores them', async () => {
-    for (const wf of ALL_WHATSAPP_WORKFLOWS) {
+    for (const wf of ALL_NOTIFICATION_WORKFLOWS) {
       assert.doesNotMatch(wf, /replay|join/i);
     }
 
