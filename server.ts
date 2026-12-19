@@ -48,6 +48,16 @@ import {
 } from './server/wanotifierWebhook.ts';
 import { createLeadCaptureHandler } from './server/leadCapture.ts';
 import {
+  getTelegramConfigSummary,
+  logTelegramConfigStatus,
+} from './server/telegramConfig.ts';
+import {
+  issueVerificationToken,
+  reactivateTelegramAccount,
+  unlinkTelegramAccount,
+} from './server/telegramVerification.ts';
+import {
+  extractBearerToken,
   getAdminAuthStatus,
   issueAdminToken,
   requireAdminAuth,
@@ -250,6 +260,7 @@ const VALID_TELEMETRY_EVENTS = new Set([
 
 async function startServer() {
   await initDb();
+  logTelegramConfigStatus();
 
   const app = express();
   app.disable('x-powered-by');
@@ -2276,6 +2287,201 @@ async function startServer() {
       }
 
       res.json({ ok: true });
+    })
+  );
+
+  // Admin-only DL Telegram Bot Foundation endpoints (Phase 3 Stage 1)
+  // Outbound delivery and live webhook registration remain intentionally disabled.
+  const parseStrictPositiveId = (raw: string | undefined): number | null => {
+    const trimmed = String(raw || '').trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  };
+  const getAdminSessionRef = (req: Request): string => {
+    const bearer = extractBearerToken(req);
+    if (!bearer) return 'unknown';
+    return crypto.createHash('sha256').update(bearer, 'utf8').digest('hex').slice(0, 12);
+  };
+  const normalizeAdminReasonCode = (raw: unknown, fallback: string): string => {
+    if (typeof raw !== 'string') return fallback;
+    const cleaned = raw
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 64);
+    return cleaned.length >= 2 ? cleaned : fallback;
+  };
+
+  app.get(
+    '/api/admin/telegram/status',
+    requireAdminAuth,
+    asyncHandler(async (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        stage: 'phase_3_stage_1',
+        webhookRegistered: false,
+        outboundDeliveryActivated: false,
+        ...getTelegramConfigSummary(),
+      });
+    })
+  );
+
+  app.get(
+    '/api/admin/downlines/:id/telegram',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const id = parseStrictPositiveId(req.params.id);
+      if (id === null) {
+        res.status(400).json({ error: 'Invalid downline ID.' });
+        return;
+      }
+
+      const [accountRes, auditRes] = await Promise.all([
+        query(
+          `SELECT id, downline_id, telegram_user_id, telegram_chat_id, telegram_username,
+                  status, notifications_enabled, opted_out, opted_out_at, opt_out_reason,
+                  verified_at, reactivated_at, unbound_at, created_at, updated_at
+           FROM dl_telegram_accounts
+           WHERE downline_id = $1 AND status <> 'unbound'
+           LIMIT 1`,
+          [id]
+        ),
+        query(
+          `SELECT id, downline_id, telegram_account_id, verification_token_id,
+                  telegram_user_id, telegram_chat_id, event_type, actor,
+                  reason_code, telegram_update_id, details, created_at
+           FROM dl_telegram_audit_events
+           WHERE downline_id = $1
+           ORDER BY id DESC
+           LIMIT 50`,
+          [id]
+        ),
+      ]);
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        downlineId: id,
+        account: accountRes.rows[0] ?? null,
+        auditEvents: auditRes.rows,
+      });
+    })
+  );
+
+  app.post(
+    '/api/admin/downlines/:id/telegram/verification-token',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const id = parseStrictPositiveId(req.params.id);
+      if (id === null) {
+        res.status(400).json({ error: 'Invalid downline ID.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        ttlMinutes?: number;
+        deliveryChannel?: string;
+      };
+      const adminSessionRef = getAdminSessionRef(req);
+      const result = await issueVerificationToken({
+        downlineId: id,
+        // `requireAdminAuth` above is the real authentication boundary.
+        authorized: true,
+        actor: 'admin',
+        createdBy: `admin:${adminSessionRef}`,
+        deliveryChannel:
+          typeof body.deliveryChannel === 'string' ? body.deliveryChannel : 'out_of_band',
+        ttlMinutes: typeof body.ttlMinutes === 'number' ? body.ttlMinutes : undefined,
+        metadata: { adminSessionRef },
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      if (!result.ok) {
+        const status =
+          result.code === 'DOWNLINE_NOT_FOUND'
+            ? 404
+            : result.code === 'DL_ALREADY_LINKED'
+              ? 409
+              : result.code === 'UNAUTHORIZED'
+                ? 403
+                : 400;
+        res.status(status).json({ error: result.error, code: result.code });
+        return;
+      }
+
+      res.status(201).json({
+        ok: true,
+        tokenId: result.tokenId,
+        downlineId: result.downlineId,
+        token: result.token,
+        codeHint: result.codeHint,
+        expiresAt: result.expiresAt,
+        deepLink: result.deepLink,
+        revokedPreviousCount: result.revokedPreviousCount,
+      });
+    })
+  );
+
+  app.post(
+    '/api/admin/downlines/:id/telegram/unlink',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const id = parseStrictPositiveId(req.params.id);
+      if (id === null) {
+        res.status(400).json({ error: 'Invalid downline ID.' });
+        return;
+      }
+
+      const body = (req.body || {}) as { reasonCode?: string };
+      const adminSessionRef = getAdminSessionRef(req);
+      const result = await unlinkTelegramAccount({
+        downlineId: id,
+        // `requireAdminAuth` above is the real authentication boundary.
+        authorized: true,
+        actor: 'admin',
+        reasonCode: normalizeAdminReasonCode(body.reasonCode, 'ADMIN_UNLINKED'),
+        details: { adminSessionRef },
+      });
+
+      if (!result.ok) {
+        res.status(result.code === 'ACCOUNT_NOT_FOUND' ? 404 : 400).json({
+          error: result.error,
+          code: result.code,
+        });
+        return;
+      }
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/admin/downlines/:id/telegram/reactivate',
+    requireAdminAuth,
+    asyncHandler(async (req, res) => {
+      const id = parseStrictPositiveId(req.params.id);
+      if (id === null) {
+        res.status(400).json({ error: 'Invalid downline ID.' });
+        return;
+      }
+
+      const adminSessionRef = getAdminSessionRef(req);
+      const result = await reactivateTelegramAccount({
+        downlineId: id,
+        // `requireAdminAuth` above is the real authentication boundary.
+        authorized: true,
+        actor: 'admin',
+        reasonCode: 'ADMIN_REACTIVATED',
+        details: { adminSessionRef },
+      });
+
+      if (!result.ok) {
+        const status =
+          result.code === 'ACCOUNT_NOT_FOUND' ? 404 : result.code === 'INVALID_STATE' ? 409 : 400;
+        res.status(status).json({ error: result.error, code: result.code });
+        return;
+      }
+      res.json(result);
     })
   );
 

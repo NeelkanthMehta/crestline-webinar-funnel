@@ -20,6 +20,10 @@
     "db:migrate:consent": "tsx scripts/migrate-consent-compliance.ts",
     "db:migrate:jobs": "tsx scripts/migrate-whatsapp-jobs.ts",
     "db:migrate:phase1": "tsx scripts/migrate-whatsapp-phase1.ts",
+    "db:migrate:telegram": "tsx scripts/migrate-telegram-phase3-stage1.ts",
+    "db:telegram:staging:inspect": "tsx scripts/validate-telegram-staging.ts --mode=inspect",
+    "db:telegram:staging:migrate": "tsx scripts/validate-telegram-staging.ts --mode=migrate",
+    "db:telegram:staging:integrity": "tsx scripts/test-telegram-staging-integrity.ts",
     "db:reconcile:consent": "tsx scripts/reconcile-aisensy-consents.ts",
     "config:validate:wanotifier": "tsx scripts/validate-wanotifier-config.ts"
   },

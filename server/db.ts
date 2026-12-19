@@ -1,8 +1,12 @@
 import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from 'pg';
+import {
+  TELEGRAM_STAGE1_CONSTRAINTS_AND_TRIGGER_SQL,
+  TELEGRAM_STAGE1_TABLES_SQL,
+} from './telegramMigration.ts';
 
 let poolInstance: Pool | null = null;
 
-function buildPoolConfig(rawUrl: string) {
+export function buildPoolConfig(rawUrl: string) {
   const trimmed = rawUrl.trim();
   const parsed = new URL(trimmed);
   const host = parsed.hostname.toLowerCase();
@@ -340,6 +344,8 @@ export async function initDb(): Promise<void> {
         processed_at TIMESTAMPTZ DEFAULT NULL,
         UNIQUE(provider, delivery_id)
       );
+
+${TELEGRAM_STAGE1_TABLES_SQL}
     `);
 
     // Safe idempotent column migrations for pre-existing tables
@@ -462,6 +468,7 @@ export async function initDb(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_leads_nudge_eligible ON leads(booking_status, nudge_stage_sent, nudge_cancelled_at);
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_status_start ON webinar_registrations(status, webinar_start_utc);
       CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received ON webhook_events(status, received_at);
+${TELEGRAM_STAGE1_CONSTRAINTS_AND_TRIGGER_SQL}
     `);
 
     // Attach a serial sequence on pre-existing downlines tables.
