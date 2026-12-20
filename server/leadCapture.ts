@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import type { Request, Response } from 'express';
 import {
   enqueueAndDispatchWhatsAppJob,
+  isTelegramUnavailableReason,
+  recordBlockedOutboundJob,
   type TelegramSendRequest,
 } from './notificationJobs.ts';
 import {
@@ -10,6 +12,7 @@ import {
   type DownlineRecord,
   findMatchingSponsorDownline,
   findWhatsAppReferralByPhone,
+  getPool,
   normalizePhoneKey,
   normalizeRefId,
   parseBrowserEnv,
@@ -22,9 +25,13 @@ import {
   WHATSAPP_CONSENT_VERSION,
   withTransaction,
 } from './db.ts';
-import { scheduleLeadNudgeSequence } from './notificationScheduler.ts';
+import {
+  isDownlineTelegramEligible,
+  scheduleLeadNudgeSequence,
+} from './notificationScheduler.ts';
 
 export interface LeadCaptureDeps {
+  runner?: QueryRunner;
   findWhatsAppReferralByPhone?: (rawPhone: string) => Promise<string | null>;
   findMatchingSponsorDownline?: (
     sponsorId: string | null,
@@ -33,6 +40,10 @@ export interface LeadCaptureDeps {
   recordConsent?: typeof recordLeadConsentAtCapture;
   withTransaction?: <T>(fn: (client: QueryRunner) => Promise<T>) => Promise<T>;
   dispatchJob?: typeof enqueueAndDispatchWhatsAppJob;
+  checkDownlineTelegramEligible?: (
+    dl: DownlineRecord,
+    runner: QueryRunner
+  ) => Promise<{ allowed: boolean; reasonCode: string | null; reasonMessage: string | null }>;
   sendTelegramNotification?: (req: TelegramSendRequest) => Promise<import('./whatsapp.ts').WhatsAppSendResult>;
   scheduleNudges?: typeof scheduleLeadNudgeSequence;
   lookupExistingNudgeAnchor?: (phoneKey: string) => Promise<string | Date | null>;
@@ -307,14 +318,17 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
 
     // DL lead alerts belong exclusively to Telegram (never gated on whatsapp_phone; never sent via WhatsApp).
     if (matchedSponsor?.is_active) {
-      if (dispatchJob || deps.sendTelegramNotification || (!hasExplicitTxMock && (process.env.DATABASE_URL || '').trim())) {
-        const jobRunner = dispatchJob ?? enqueueAndDispatchWhatsAppJob;
-        void jobRunner(
-          {
+      const shouldRunGuard =
+        Boolean(deps.checkDownlineTelegramEligible || deps.runner) ||
+        (!dispatchJob && !hasExplicitTxMock && Boolean((process.env.DATABASE_URL || '').trim()));
+
+      if (shouldRunGuard || dispatchJob || deps.sendTelegramNotification) {
+        void (async () => {
+          const dlJobInput = {
             jobKey: `downline_lead_alert:lead:${leadId}`,
-            channel: 'telegram',
-            recipientRole: 'downline',
-            workflow: 'downline_lead_alert',
+            channel: 'telegram' as const,
+            recipientRole: 'downline' as const,
+            workflow: 'downline_lead_alert' as const,
             destinationPhone: '',
             recipientName: matchedSponsor.member_name,
             leadId,
@@ -324,11 +338,37 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
               age,
               location,
             },
-          },
-          {
-            sendTelegramNotification: deps.sendTelegramNotification,
+          };
+
+          if (shouldRunGuard) {
+            const eligibilityRunner = deps.runner ?? getPool();
+            const checkDlTelegram = deps.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
+            const dlEligibility = await checkDlTelegram(matchedSponsor, eligibilityRunner);
+
+            if (!dlEligibility.allowed && isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+              await recordBlockedOutboundJob(
+                {
+                  ...dlJobInput,
+                  reasonCode: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+                  reasonMessage:
+                    dlEligibility.reasonMessage ||
+                    'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+                },
+                eligibilityRunner
+              );
+              console.info(
+                `[LeadCapture] Responsible DL id=${matchedSponsor.id} (${matchedSponsor.sponsor_code}) blocked (${dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED'}); no WhatsApp fallback.`
+              );
+              return;
+            }
           }
-        ).catch((err) => {
+
+          const jobRunner = dispatchJob ?? enqueueAndDispatchWhatsAppJob;
+          await jobRunner(dlJobInput, {
+            runner: deps.runner,
+            sendTelegramNotification: deps.sendTelegramNotification,
+          });
+        })().catch((err) => {
           console.warn(
             '[LeadCapture] Durable downline Telegram alert enqueue/dispatch failed:',
             (err as Error).message

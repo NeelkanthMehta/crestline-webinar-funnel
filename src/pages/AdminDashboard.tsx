@@ -2986,8 +2986,9 @@ export default function AdminDashboard({
                     {whatsappJobs.filter((j) => j.status === 'blocked_provider_unavailable').length}{' '}
                     private DL Telegram notification(s) are currently retained in{' '}
                     <span className="font-mono font-semibold">blocked_provider_unavailable</span>{' '}
-                    state pending Phase 3 Telegram Bot API setup. They have not been delivered and
-                    never fall back to WhatsApp.
+                    state because Telegram outbound delivery is currently unavailable. Blocked jobs
+                    have not been delivered, never fall back to WhatsApp, and require administrator
+                    review before requeueing.
                   </div>
                 )}
 

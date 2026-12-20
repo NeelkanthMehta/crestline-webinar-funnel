@@ -6,6 +6,7 @@ import type { Request, Response } from 'express';
 import type { DownlineRecord, QueryRunner, WhatsAppMessageLogEntry } from '../db.ts';
 import { DOWNLINE_TELEGRAM_WORKFLOWS } from '../dlTelegramWorkflows.ts';
 import { REQUIRED_LEAD_WHATSAPP_WORKFLOWS } from '../leadWhatsAppWorkflows.ts';
+import { createLeadCaptureHandler } from '../leadCapture.ts';
 import {
   executeClaimedOutboundJob,
   finalizeOutboundJobFromResult,
@@ -1295,5 +1296,353 @@ describe('Telegram Phase 3 Stage 3: Dispatch Eligibility, Outbox Integration & B
     assert.equal(adminSrc.includes('DL opted out via WhatsApp STOP'), false);
     assert.equal(adminSrc.includes('Explicit DL WhatsApp opt-in verified'), false);
     assert.match(adminSrc, /DownlineTelegramDialog/);
+    assert.equal(adminSrc.includes('pending Phase 3 Telegram Bot API setup'), false);
+    assert.match(adminSrc, /Telegram outbound delivery is currently unavailable/);
+  });
+
+  it('blocks lead-capture DL alerts pre-dispatch without processing/API/logs when global kill switch is false, and sends when true', async () => {
+    const dl = makeDownline({ id: 10, slot_number: 10, sponsor_code: '10', member_name: 'DL Ten' });
+
+    function createLeadCaptureIntegrationDb() {
+      let nextLeadId = 100;
+      let nextJobId = 1;
+      const leads: Array<Record<string, unknown>> = [];
+      const jobs: Array<WhatsAppOutboundJobRow> = [];
+      const jobStatusHistory: Array<{ jobKey: string; op: 'insert' | 'update'; status: string; attempts: number }> = [];
+      const account: DlTelegramAccountRecord = {
+        id: 4,
+        downline_id: dl.id,
+        telegram_user_id: '555010',
+        telegram_chat_id: '555010',
+        telegram_username: 'dl_ten',
+        status: 'active',
+        notifications_enabled: true,
+        opted_out: false,
+        opted_out_at: null,
+        opt_out_reason: null,
+        verified_at: '2026-12-20T10:00:00.000Z',
+        verification_token_id: null,
+        reactivated_at: null,
+        unbound_at: null,
+        created_at: '2026-12-20T10:00:00.000Z',
+        updated_at: '2026-12-20T10:00:00.000Z',
+      };
+
+      const runner: QueryRunner = {
+        async query<T = Record<string, unknown>>(text: string, params: unknown[] = []) {
+          const sql = text.replace(/\s+/g, ' ').trim();
+
+          if (/^SELECT \* FROM downlines WHERE id = \$1/i.test(sql)) {
+            return {
+              rows: (Number(params[0]) === dl.id ? [{ ...dl }] : []) as T[],
+              rowCount: Number(params[0]) === dl.id ? 1 : 0,
+            };
+          }
+
+          if (/^SELECT \* FROM dl_telegram_accounts WHERE downline_id = \$1 AND status <> 'unbound'/i.test(sql)) {
+            return {
+              rows: (Number(params[0]) === dl.id ? [{ ...account }] : []) as T[],
+              rowCount: Number(params[0]) === dl.id ? 1 : 0,
+            };
+          }
+
+          if (/^INSERT INTO funnel_sessions/i.test(sql) || /^INSERT INTO telemetry_events/i.test(sql)) {
+            return { rows: [] as T[], rowCount: 1 };
+          }
+
+          if (/^INSERT INTO leads/i.test(sql)) {
+            const id = nextLeadId++;
+            leads.push({ id, name: params[1], assigned_downline_id: params[12] });
+            return { rows: [{ id }] as T[], rowCount: 1 };
+          }
+
+          if (/^INSERT INTO whatsapp_outbound_jobs/i.test(sql) && sql.includes("'blocked_provider_unavailable'")) {
+            const jobKey = String(params[0]);
+            if (jobs.some((j) => j.job_key === jobKey)) {
+              return { rows: [] as T[], rowCount: 0 };
+            }
+            const nowIso = new Date().toISOString();
+            const row: WhatsAppOutboundJobRow = {
+              id: nextJobId++,
+              job_key: jobKey,
+              channel: 'telegram',
+              recipient_role: 'downline',
+              workflow: params[1] as WhatsAppOutboundJobRow['workflow'],
+              lead_id: (params[2] as number | null) ?? null,
+              webinar_registration_id: (params[3] as number | null) ?? null,
+              downline_id: (params[4] as number | null) ?? null,
+              phone_key: '',
+              destination_phone: '',
+              destination_ref: (params[5] as string | null) ?? null,
+              recipient_name: String(params[6] || ''),
+              payload: JSON.parse(String(params[7])),
+              status: 'blocked_provider_unavailable',
+              provider: 'telegram',
+              provider_message_id: null,
+              attempts: 0,
+              max_attempts: Number(params[8] ?? 5),
+              scheduled_for: String(params[9] || nowIso),
+              expires_at: (params[10] as string | null) ?? null,
+              next_attempt_at: String(params[9] || nowIso),
+              locked_at: null,
+              last_http_status: null,
+              last_error_code: String(params[11] || ''),
+              last_error_message: String(params[12] || ''),
+              accepted_at: null,
+              reconciled_at: null,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+            jobs.push(row);
+            jobStatusHistory.push({ jobKey, op: 'insert', status: row.status, attempts: row.attempts });
+            return { rows: [{ ...row }] as T[], rowCount: 1 };
+          }
+
+          if (/^INSERT INTO whatsapp_outbound_jobs/i.test(sql) && sql.includes("'processing'")) {
+            const jobKey = String(params[0]);
+            if (jobs.some((j) => j.job_key === jobKey)) {
+              return { rows: [] as T[], rowCount: 0 };
+            }
+            const nowIso = new Date().toISOString();
+            const row: WhatsAppOutboundJobRow = {
+              id: nextJobId++,
+              job_key: jobKey,
+              channel: params[1] as WhatsAppOutboundJobRow['channel'],
+              recipient_role: params[2] as WhatsAppOutboundJobRow['recipient_role'],
+              workflow: params[3] as WhatsAppOutboundJobRow['workflow'],
+              lead_id: (params[4] as number | null) ?? null,
+              webinar_registration_id: (params[5] as number | null) ?? null,
+              downline_id: (params[12] as number | null) ?? null,
+              phone_key: String(params[6] || ''),
+              destination_phone: String(params[7] || ''),
+              destination_ref: (params[8] as string | null) ?? null,
+              recipient_name: String(params[9] || ''),
+              payload: JSON.parse(String(params[10])),
+              status: 'processing',
+              provider: null,
+              provider_message_id: null,
+              attempts: 1,
+              max_attempts: Number(params[11] ?? 5),
+              scheduled_for: (params[13] as string | null) ?? null,
+              expires_at: (params[14] as string | null) ?? null,
+              next_attempt_at: nowIso,
+              locked_at: nowIso,
+              last_http_status: null,
+              last_error_code: null,
+              last_error_message: null,
+              accepted_at: null,
+              reconciled_at: null,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+            jobs.push(row);
+            jobStatusHistory.push({ jobKey, op: 'insert', status: row.status, attempts: row.attempts });
+            return { rows: [{ ...row }] as T[], rowCount: 1 };
+          }
+
+          if (/^UPDATE whatsapp_outbound_jobs SET status = 'accepted'/i.test(sql)) {
+            const job = jobs.find((j) => j.id === Number(params[0]));
+            if (!job) return { rows: [] as T[], rowCount: 0 };
+            job.status = 'accepted';
+            job.provider = String(params[1]);
+            job.provider_message_id = (params[2] as string | null) ?? null;
+            job.last_http_status = (params[3] as number | null) ?? null;
+            job.last_error_code = null;
+            job.last_error_message = null;
+            job.accepted_at = String(params[4]);
+            job.locked_at = null;
+            jobStatusHistory.push({ jobKey: job.job_key, op: 'update', status: job.status, attempts: job.attempts });
+            return { rows: [] as T[], rowCount: 1 };
+          }
+
+          if (/^UPDATE whatsapp_outbound_jobs SET status = \$2/i.test(sql)) {
+            const job = jobs.find((j) => j.id === Number(params[0]));
+            if (!job) return { rows: [] as T[], rowCount: 0 };
+            job.status = params[1] as WhatsAppOutboundJobRow['status'];
+            job.provider = String(params[2]);
+            job.attempts = Boolean(params[7]) ? Math.max(0, job.attempts - 1) : job.attempts;
+            job.last_http_status = (params[3] as number | null) ?? null;
+            job.last_error_code = (params[4] as string | null) ?? null;
+            job.last_error_message = (params[5] as string | null) ?? null;
+            job.locked_at = null;
+            jobStatusHistory.push({ jobKey: job.job_key, op: 'update', status: job.status, attempts: job.attempts });
+            return { rows: [] as T[], rowCount: 1 };
+          }
+
+          throw new Error(`Unexpected SQL in lead capture kill-switch test: ${sql}`);
+        },
+      };
+
+      return { runner, leads, jobs, jobStatusHistory };
+    }
+
+    async function waitFor<T>(predicate: () => T | undefined): Promise<T> {
+      for (let i = 0; i < 40; i += 1) {
+        const val = predicate();
+        if (val !== undefined) return val;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error('Timed out waiting for async lead capture notification job.');
+    }
+
+    const envKeys = [
+      'TELEGRAM_BOT_TOKEN',
+      'TELEGRAM_WEBHOOK_SECRET',
+      'TELEGRAM_BOT_USERNAME',
+      'TELEGRAM_VERIFICATION_TTL_MINUTES',
+      'TELEGRAM_DL_NOTIFICATIONS_ENABLED',
+    ] as const;
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const key of envKeys) {
+      savedEnv[key] = process.env[key];
+    }
+    const originalFetch = globalThis.fetch;
+    let unexpectedFetchCalls = 0;
+    globalThis.fetch = (async () => {
+      unexpectedFetchCalls += 1;
+      throw new Error('Unexpected live HTTP call (no WhatsApp/Telegram network fallback allowed).');
+    }) as typeof fetch;
+
+    try {
+      // Case 1: Global kill switch OFF -> blocked directly, zero processing/attempts/API/logs
+      for (const key of envKeys) {
+        process.env[key] = TEST_ENV_DISABLED[key];
+      }
+      const disabledDb = createLeadCaptureIntegrationDb();
+      const disabledClient = createFakeTelegramClient();
+      const disabledLogs: WhatsAppMessageLogEntry[] = [];
+      const disabledHandler = createLeadCaptureHandler({
+        runner: disabledDb.runner,
+        findWhatsAppReferralByPhone: async () => null,
+        findMatchingSponsorDownline: async () => dl,
+        recordConsent: async (input) => ({
+          phoneKey: '9800000010',
+          effectiveOptIn: input.optInRequested,
+          effectiveOptInAt: null,
+          effectiveOptOut: false,
+          effectiveOptOutAt: null,
+          suppressed: false,
+          consentSource: input.consentSource ?? null,
+          consentVersion: input.consentVersion ?? null,
+          consentText: input.consentText ?? null,
+          blockedByOptOut: false,
+          preservedPriorOptOut: false,
+        }),
+        withTransaction: async (fn) => fn(disabledDb.runner),
+        sendTelegramNotification: createTelegramNotificationService({
+          runner: disabledDb.runner,
+          client: disabledClient,
+          logAttempt: async (entry) => {
+            disabledLogs.push(entry);
+            return disabledLogs.length;
+          },
+        }),
+      });
+
+      const disabledRes = makeMockRes();
+      await disabledHandler(
+        makeMockReq({
+          body: {
+            full_name: 'Kill Switch Disabled Test',
+            age: 28,
+            gender: 'Male',
+            city: 'Mumbai',
+            whatsapp_phone: '9800000010',
+            sponsor_id: '10',
+            whatsapp_opt_in: false,
+          },
+        }),
+        disabledRes.res
+      );
+
+      assert.equal(disabledRes.getStatus(), 201);
+      assert.equal(disabledRes.getBody().ok, true);
+      assert.equal(disabledRes.getBody().assigned_downline_id, 10);
+
+      const blockedJob = await waitFor(() => disabledDb.jobs[0]);
+      assert.equal(disabledDb.jobs.length, 1);
+      assert.equal(blockedJob.job_key, `downline_lead_alert:lead:${disabledRes.getBody().lead_id}`);
+      assert.equal(blockedJob.channel, 'telegram');
+      assert.equal(blockedJob.status, 'blocked_provider_unavailable');
+      assert.equal(blockedJob.last_error_code, 'TELEGRAM_NOT_ACTIVATED');
+      assert.equal(blockedJob.attempts, 0);
+      assert.equal(disabledDb.jobStatusHistory.some((h) => h.status === 'processing'), false);
+      assert.equal(disabledClient.sentMessages.length, 0);
+      assert.equal(disabledLogs.length, 0);
+      assert.equal(unexpectedFetchCalls, 0);
+
+      // Case 2: Global kill switch ON -> existing dispatch path accepted once with message log
+      process.env.TELEGRAM_DL_NOTIFICATIONS_ENABLED = 'true';
+      const enabledDb = createLeadCaptureIntegrationDb();
+      const enabledClient = createFakeTelegramClient();
+      const enabledLogs: WhatsAppMessageLogEntry[] = [];
+      const enabledHandler = createLeadCaptureHandler({
+        runner: enabledDb.runner,
+        findWhatsAppReferralByPhone: async () => null,
+        findMatchingSponsorDownline: async () => dl,
+        recordConsent: async (input) => ({
+          phoneKey: '9800000011',
+          effectiveOptIn: input.optInRequested,
+          effectiveOptInAt: null,
+          effectiveOptOut: false,
+          effectiveOptOutAt: null,
+          suppressed: false,
+          consentSource: input.consentSource ?? null,
+          consentVersion: input.consentVersion ?? null,
+          consentText: input.consentText ?? null,
+          blockedByOptOut: false,
+          preservedPriorOptOut: false,
+        }),
+        withTransaction: async (fn) => fn(enabledDb.runner),
+        sendTelegramNotification: createTelegramNotificationService({
+          runner: enabledDb.runner,
+          client: enabledClient,
+          logAttempt: async (entry) => {
+            enabledLogs.push(entry);
+            return enabledLogs.length;
+          },
+        }),
+      });
+
+      const enabledRes = makeMockRes();
+      await enabledHandler(
+        makeMockReq({
+          body: {
+            full_name: 'Kill Switch Enabled Test',
+            age: 29,
+            gender: 'Female',
+            city: 'Pune',
+            whatsapp_phone: '9800000011',
+            sponsor_id: '10',
+            whatsapp_opt_in: false,
+          },
+        }),
+        enabledRes.res
+      );
+
+      assert.equal(enabledRes.getStatus(), 201);
+      assert.equal(enabledRes.getBody().ok, true);
+      assert.equal(enabledRes.getBody().assigned_downline_id, 10);
+
+      const acceptedJob = await waitFor(() => enabledDb.jobs.find((j) => j.status === 'accepted'));
+      assert.equal(enabledDb.jobs.length, 1);
+      assert.equal(acceptedJob.job_key, `downline_lead_alert:lead:${enabledRes.getBody().lead_id}`);
+      assert.equal(acceptedJob.status, 'accepted');
+      assert.equal(acceptedJob.attempts, 1);
+      assert.ok(acceptedJob.provider_message_id);
+      assert.equal(acceptedJob.last_error_code, null);
+      assert.equal(enabledClient.sentMessages.length, 1);
+      assert.equal(enabledClient.sentMessages[0].chatId, '555010');
+      assert.equal(enabledLogs.length, 1);
+      assert.equal(enabledLogs[0].channel, 'telegram');
+      assert.equal(enabledLogs[0].accepted, true);
+      assert.equal(unexpectedFetchCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    }
   });
 });
