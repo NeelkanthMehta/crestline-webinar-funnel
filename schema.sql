@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS webinar_registrations (
   session_id TEXT,
   webinar_id TEXT NOT NULL,
   webinar_title TEXT NOT NULL,
-  webinar_start_utc TIMESTAMPTZ NOT NULL,
+  webinar_start_utc TIMESTAMPTZ DEFAULT NULL,
   webinar_url TEXT NOT NULL,
   email TEXT NOT NULL,
   phone TEXT NOT NULL,
@@ -349,6 +349,9 @@ CREATE INDEX IF NOT EXISTS idx_spend_date ON ad_spend_logs(spend_date);
 CREATE INDEX IF NOT EXISTS idx_spend_utm ON ad_spend_logs(utm_source, utm_campaign, utm_content);
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_lead_id ON webinar_registrations(lead_id);
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_webinar_id ON webinar_registrations(webinar_id);
+CREATE INDEX IF NOT EXISTS idx_webinar_registrations_pending_schedule
+  ON webinar_registrations(webinar_id)
+  WHERE webinar_start_utc IS NULL AND cancelled_at IS NULL AND status = 'pending_schedule';
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_referrals_updated ON whatsapp_referrals(updated_at);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_opt_outs_active ON whatsapp_opt_outs(is_opted_out);

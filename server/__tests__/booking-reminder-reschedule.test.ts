@@ -1,12 +1,33 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { normalizePhoneKey, type DownlineRecord, type QueryRunner } from '../db.ts';
+import {
+  normalizePhoneKey,
+  WHATSAPP_CONSENT_TEXT as DB_CONSENT_TEXT,
+  WHATSAPP_CONSENT_VERSION as DB_CONSENT_VERSION,
+  type DownlineRecord,
+  type QueryRunner,
+} from '../db.ts';
+import {
+  WHATSAPP_CONSENT_TEXT as UI_CONSENT_TEXT,
+  WHATSAPP_CONSENT_VERSION as UI_CONSENT_VERSION,
+} from '../../src/lib/funnel.ts';
+import { reconcilePendingWebinarSchedules } from '../cronJobs.ts';
+import { detectInboundOptAction } from '../webhookUtils.ts';
+import {
+  classifyProviderError,
+  isPermanentProviderFailure,
+  postProviderJson,
+} from '../whatsappHttp.ts';
 import {
   handlePostBookingNotifications,
   rescheduleWebinarRegistrationAndReminders,
   resolveBookingDateTimeLabels,
 } from '../notificationScheduler.ts';
-import { parseJobPayload, type WhatsAppOutboundJobRow } from '../notificationJobs.ts';
+import {
+  deriveWhatsAppDeliveryStages,
+  parseJobPayload,
+  type WhatsAppOutboundJobRow,
+} from '../notificationJobs.ts';
 import { extractWebinarStartUtc, fetchWebinarOccurrenceMetadata } from '../webinarGg.ts';
 import type { WhatsAppSendResult } from '../whatsapp.ts';
 import type { LeadWhatsAppWorkflowId } from '../leadWhatsAppWorkflows.ts';
@@ -905,5 +926,246 @@ describe('Objective 3: Webinar.gg rescheduling confirmation and idempotency', ()
     );
     assert.equal(dlT1?.status, 'blocked_provider_unavailable');
     assert.equal(dlT2?.status, 'blocked_provider_unavailable');
+  });
+});
+
+describe('Pending schedule recovery, consent sync, and Meta 131049 error classification', () => {
+  it('reconciles pending_schedule registrations idempotently, caches per webinar_id, skips expired events, and never invents timestamps', async () => {
+    const nowMs = Date.parse('2026-12-21T06:00:00.000Z');
+    const createdJobs: Array<{ jobKey: string; workflow: string }> = [];
+    const pendingRegs = [
+      {
+        id: 1,
+        lead_id: 101,
+        webinar_id: 'w-future',
+        webinar_title: 'Live Training Webinar',
+        webinar_url: 'https://webinar.gg/room/w-future',
+        email: 'a@example.com',
+        phone: '9876543210',
+        full_name: 'Lead A',
+        created_at: '2026-12-21T05:00:00.000Z',
+        assigned_downline_id: null,
+        whatsapp_opt_in: true,
+        whatsapp_opt_out: false,
+        whatsapp_suppressed: false,
+        webinar_start_utc: null as string | null,
+        status: 'pending_schedule',
+        cancelled_at: null as string | null,
+      },
+      {
+        id: 2,
+        lead_id: 102,
+        webinar_id: 'w-still-null',
+        webinar_title: 'Live Training Webinar',
+        webinar_url: 'https://webinar.gg/room/w-still-null',
+        email: 'b@example.com',
+        phone: '9876543211',
+        full_name: 'Lead B',
+        created_at: '2026-12-21T05:00:00.000Z',
+        assigned_downline_id: null,
+        whatsapp_opt_in: true,
+        whatsapp_opt_out: false,
+        whatsapp_suppressed: false,
+        webinar_start_utc: null as string | null,
+        status: 'pending_schedule',
+        cancelled_at: null as string | null,
+      },
+      {
+        id: 3,
+        lead_id: 103,
+        webinar_id: 'w-expired',
+        webinar_title: 'Live Training Webinar',
+        webinar_url: 'https://webinar.gg/room/w-expired',
+        email: 'c@example.com',
+        phone: '9876543212',
+        full_name: 'Lead C',
+        created_at: '2026-12-19T05:00:00.000Z',
+        assigned_downline_id: null,
+        whatsapp_opt_in: true,
+        whatsapp_opt_out: false,
+        whatsapp_suppressed: false,
+        webinar_start_utc: null as string | null,
+        status: 'pending_schedule',
+        cancelled_at: null as string | null,
+      },
+      {
+        id: 4,
+        lead_id: 104,
+        webinar_id: 'w-future',
+        webinar_title: 'Live Training Webinar',
+        webinar_url: 'https://webinar.gg/room/w-future',
+        email: 'd@example.com',
+        phone: '9876543213',
+        full_name: 'Lead D',
+        created_at: '2026-12-21T05:10:00.000Z',
+        assigned_downline_id: null,
+        whatsapp_opt_in: true,
+        whatsapp_opt_out: false,
+        whatsapp_suppressed: false,
+        webinar_start_utc: null as string | null,
+        status: 'pending_schedule',
+        cancelled_at: null as string | null,
+      },
+    ];
+
+    const runner: QueryRunner = {
+      async query<T extends Record<string, unknown>>(text: string, params: unknown[] = []) {
+        if (/FROM webinar_registrations wr[\s\S]*status = 'pending_schedule'/i.test(text)) {
+          const rows = pendingRegs.filter(
+            (r) => r.webinar_start_utc === null && r.status === 'pending_schedule' && !r.cancelled_at
+          );
+          return { rows: rows as unknown as T[], rowCount: rows.length };
+        }
+        if (/UPDATE webinar_registrations[\s\S]*status = 'confirmed'[\s\S]*WHERE id = \$1/i.test(text)) {
+          const reg = pendingRegs.find(
+            (r) => r.id === Number(params[0]) && r.webinar_start_utc === null && r.status === 'pending_schedule'
+          );
+          if (!reg) return { rows: [], rowCount: 0 };
+          reg.webinar_start_utc = String(params[1]);
+          reg.webinar_title = String(params[2]);
+          reg.status = 'confirmed';
+          return { rows: [{ id: reg.id }] as unknown as T[], rowCount: 1 };
+        }
+        if (/UPDATE leads\s+SET booking_event_name/i.test(text)) {
+          return { rows: [], rowCount: 1 };
+        }
+        if (/INSERT INTO whatsapp_outbound_jobs/i.test(text)) {
+          const jobKey = String(params[0]);
+          if (createdJobs.some((j) => j.jobKey === jobKey)) {
+            return { rows: [], rowCount: 0 };
+          }
+          createdJobs.push({ jobKey, workflow: String(params[3]) });
+          return { rows: [{ id: createdJobs.length }] as unknown as T[], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+
+    const metaCalls: string[] = [];
+    const fetchMeta = async (webinarId: string) => {
+      metaCalls.push(webinarId);
+      if (webinarId === 'w-future') {
+        return {
+          webinarId,
+          title: 'Future Live Session',
+          startUtc: '2026-12-26T13:30:00.000Z',
+          timezone: 'Asia/Kolkata',
+          url: 'https://webinar.gg/room/w-future',
+        };
+      }
+      if (webinarId === 'w-expired') {
+        return {
+          webinarId,
+          title: 'Past Session',
+          startUtc: '2026-12-20T13:30:00.000Z',
+          timezone: 'Asia/Kolkata',
+          url: 'https://webinar.gg/room/w-expired',
+        };
+      }
+      return {
+        webinarId,
+        title: 'Still Unscheduled',
+        startUtc: null,
+        timezone: null,
+        url: null,
+      };
+    };
+
+    const resolved = await reconcilePendingWebinarSchedules({
+      runner,
+      fetchWebinarOccurrenceMetadata: fetchMeta,
+      getNowMs: () => nowMs,
+    });
+    assert.equal(resolved, 3);
+    assert.deepEqual(metaCalls, ['w-future', 'w-still-null', 'w-expired']);
+    assert.equal(pendingRegs[1].status, 'pending_schedule');
+    assert.equal(pendingRegs[1].webinar_start_utc, null);
+    assert.equal(pendingRegs[2].status, 'confirmed');
+    assert.equal(createdJobs.some((j) => j.jobKey.includes('w-expired')), false);
+    assert.equal(createdJobs.some((j) => j.jobKey.includes('w-still-null')), false);
+    assert.ok(createdJobs.some((j) => j.jobKey.includes('w-future') && j.workflow === 'crestline_reminder_booking'));
+    assert.ok(createdJobs.some((j) => j.jobKey.includes('w-future') && j.workflow === 'crestline_reminder_final_lead'));
+    assert.equal(createdJobs.some((j) => j.workflow === 'crestline_booking_confirmation_lead'), false);
+
+    const resolvedAgain = await reconcilePendingWebinarSchedules({
+      runner,
+      fetchWebinarOccurrenceMetadata: fetchMeta,
+      getNowMs: () => nowMs,
+    });
+    assert.equal(resolvedAgain, 0);
+  });
+
+  it('keeps UI and DB consent text/version synchronized and recognizes STOP/UNSUBSCRIBE', () => {
+    assert.equal(UI_CONSENT_VERSION, DB_CONSENT_VERSION);
+    assert.equal(UI_CONSENT_TEXT, DB_CONSENT_TEXT);
+    assert.match(UI_CONSENT_TEXT, /60-minute reminder/i);
+    assert.match(UI_CONSENT_TEXT, /up to 3 follow-up/i);
+    assert.equal(detectInboundOptAction(['STOP']), 'opt_out');
+    assert.equal(detectInboundOptAction(['UNSUBSCRIBE']), 'opt_out');
+    assert.equal(detectInboundOptAction(['START']), 'opt_in');
+  });
+
+  it('classifies Meta 131049 as non-retryable marketing restriction without conflating acceptance with delivery', async () => {
+    const acceptedRes = await postProviderJson({
+      provider: 'wanotifier',
+      workflow: 'crestline_nudge_01_gentle',
+      recipientPhone: '919876543210',
+      url: 'https://example.test/webhook',
+      body: { test: true },
+      timeoutMs: 2_000,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ok: true, message_id: 'wamid.test123' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    assert.equal(acceptedRes.accepted, true);
+    assert.equal(acceptedRes.deliveryConfirmed, false);
+    const acceptedStages = deriveWhatsAppDeliveryStages({
+      status: acceptedRes.state,
+      provider: 'wanotifier',
+      attempts: 1,
+      accepted: true,
+    });
+    assert.equal(acceptedStages.providerAccepted, true);
+    assert.equal(acceptedStages.messageDelivered, null);
+
+    assert.equal(isPermanentProviderFailure('131049', 500), true);
+    assert.equal(classifyProviderError('131049', 'Healthy ecosystem engagement', 500), 'marketing_delivery_restricted');
+    assert.equal(classifyProviderError('131026', 'Message undeliverable', 400), 'invalid_recipient');
+    assert.equal(classifyProviderError('131050', 'User opted out', 400), 'opt_out_suppressed');
+
+    const res131049 = await postProviderJson({
+      provider: 'wanotifier',
+      workflow: 'crestline_nudge_01_gentle',
+      recipientPhone: '919876543210',
+      url: 'https://example.test/webhook',
+      body: { test: true },
+      timeoutMs: 2_000,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 131049,
+              message: 'This message was not delivered to maintain healthy ecosystem engagement.',
+            },
+          }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    assert.equal(res131049.accepted, false);
+    assert.equal(res131049.retryable, false);
+    assert.equal(res131049.deliveryConfirmed, false);
+    assert.equal(res131049.state, 'rejected_permanent');
+    assert.equal(res131049.errorCategory, 'marketing_delivery_restricted');
+
+    const restrictedStages = deriveWhatsAppDeliveryStages({
+      status: 'dead_letter',
+      provider: 'wanotifier',
+      attempts: 1,
+      last_error_code: '131049',
+    });
+    assert.match(restrictedStages.honestSummary, /131049/);
+    assert.match(restrictedStages.honestSummary, /consent unchanged/i);
   });
 });

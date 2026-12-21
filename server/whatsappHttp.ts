@@ -2,7 +2,11 @@ import type { WhatsAppErrorCategory, WhatsAppSendResult } from './whatsapp.ts';
 import type { LeadWhatsAppWorkflowId } from './leadWhatsAppWorkflows.ts';
 
 const TEMPLATE_META_ERROR_CODES = new Set(['131047', '132000', '132001']);
-const OTHER_PERMANENT_META_ERROR_CODES = new Set(['131026', '131050']);
+// Recipient-level marketing ecosystem frequency cap (Meta 131049): do not immediately retry,
+// do not treat as permanent consent withdrawal, and do not suppress unrelated eligible messages.
+const MARKETING_RESTRICTION_META_ERROR_CODES = new Set(['131049']);
+const INVALID_RECIPIENT_META_ERROR_CODES = new Set(['131026']);
+const OPT_OUT_META_ERROR_CODES = new Set(['131050']);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -128,7 +132,10 @@ export function isPermanentProviderFailure(
 ): boolean {
   if (
     errorCode &&
-    (TEMPLATE_META_ERROR_CODES.has(errorCode) || OTHER_PERMANENT_META_ERROR_CODES.has(errorCode))
+    (TEMPLATE_META_ERROR_CODES.has(errorCode) ||
+      MARKETING_RESTRICTION_META_ERROR_CODES.has(errorCode) ||
+      INVALID_RECIPIENT_META_ERROR_CODES.has(errorCode) ||
+      OPT_OUT_META_ERROR_CODES.has(errorCode))
   ) {
     return true;
   }
@@ -148,6 +155,15 @@ export function classifyProviderError(
   }
   if (errorCode && /^(UNAUTHORIZED|FORBIDDEN|INVALID_API_KEY|AUTH)/i.test(errorCode)) {
     return 'authentication_error';
+  }
+  if (errorCode && MARKETING_RESTRICTION_META_ERROR_CODES.has(errorCode)) {
+    return 'marketing_delivery_restricted';
+  }
+  if (errorCode && INVALID_RECIPIENT_META_ERROR_CODES.has(errorCode)) {
+    return 'invalid_recipient';
+  }
+  if (errorCode && OPT_OUT_META_ERROR_CODES.has(errorCode)) {
+    return 'opt_out_suppressed';
   }
   if (
     (errorCode && TEMPLATE_META_ERROR_CODES.has(errorCode)) ||

@@ -209,7 +209,7 @@ export async function initDb(): Promise<void> {
         session_id TEXT,
         webinar_id TEXT NOT NULL,
         webinar_title TEXT NOT NULL,
-        webinar_start_utc TIMESTAMPTZ NOT NULL,
+        webinar_start_utc TIMESTAMPTZ DEFAULT NULL,
         webinar_url TEXT NOT NULL,
         email TEXT NOT NULL,
         phone TEXT NOT NULL,
@@ -392,6 +392,7 @@ ${TELEGRAM_STAGE1_TABLES_SQL}
       ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'confirmed';
       ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ DEFAULT NULL;
       ALTER TABLE webinar_registrations ADD COLUMN IF NOT EXISTS last_morning_reminder_date TEXT DEFAULT NULL;
+      ALTER TABLE webinar_registrations ALTER COLUMN webinar_start_utc DROP NOT NULL;
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS recipient_role TEXT NOT NULL DEFAULT 'lead';
       ALTER TABLE whatsapp_outbound_jobs ADD COLUMN IF NOT EXISTS destination_ref TEXT DEFAULT NULL;
@@ -448,6 +449,9 @@ ${TELEGRAM_STAGE1_TABLES_SQL}
       CREATE INDEX IF NOT EXISTS idx_spend_utm ON ad_spend_logs(utm_source, utm_campaign, utm_content);
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_lead_id ON webinar_registrations(lead_id);
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_webinar_id ON webinar_registrations(webinar_id);
+      CREATE INDEX IF NOT EXISTS idx_webinar_registrations_pending_schedule
+        ON webinar_registrations(webinar_id)
+        WHERE webinar_start_utc IS NULL AND cancelled_at IS NULL AND status = 'pending_schedule';
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_start_utc ON webinar_registrations(webinar_start_utc);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_referrals_updated ON whatsapp_referrals(updated_at);
       CREATE INDEX IF NOT EXISTS idx_whatsapp_opt_outs_active ON whatsapp_opt_outs(is_opted_out);
@@ -965,10 +969,10 @@ export async function recordDownlineConsent(
   return { effectiveOptIn: null, effectiveOptInAt: null, suppressed: false };
 }
 
-export const WHATSAPP_CONSENT_VERSION = 'v2-2026-12';
+export const WHATSAPP_CONSENT_VERSION = 'v3-2026-12';
 export const WHATSAPP_CONSENT_SOURCE = 'web_lead_form';
 export const WHATSAPP_CONSENT_TEXT =
-  'Yes, send me WhatsApp messages with webinar-related information, my booking confirmation, session reminders, and relevant webinar follow-ups. I understand I can reply STOP anytime to opt out.';
+  'Yes, send me WhatsApp messages with webinar-related information, my booking confirmation, session reminders (morning reminders ahead of the session and a final 60-minute reminder), and up to 3 follow-up messages if I have not booked yet. I understand I can reply STOP anytime to opt out.';
 
 export interface WhatsAppConsentRecord {
   phone_key: string;

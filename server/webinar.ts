@@ -563,7 +563,7 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
 
   if (!webinarStartUtc) {
     console.warn(
-      `[Webinar.gg Option A Register] No authoritative start time available for webinarId=${cleanWebinarId}; skipping webinar_registrations upsert and reminder scheduling.`
+      `[Webinar.gg Option A Register] No authoritative start time available for webinarId=${cleanWebinarId}; persisting pending_schedule registration and skipping reminder scheduling.`
     );
   }
 
@@ -600,53 +600,53 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
       ]
     );
 
-    let registrationId: number | null = null;
-    let previousStartIso: string | null = null;
+    const existingRegRes = await client.query<{
+      id: number;
+      webinar_start_utc: Date | string | null;
+    }>(
+      `SELECT id, webinar_start_utc FROM webinar_registrations
+       WHERE webinar_id = $1 AND email = $2
+       LIMIT 1`,
+      [cleanWebinarId, normalizedEmail]
+    );
+    const previousStartIso = existingRegRes.rows[0]?.webinar_start_utc
+      ? new Date(existingRegRes.rows[0].webinar_start_utc).toISOString()
+      : null;
 
-    if (webinarStartUtc) {
-      const existingRegRes = await client.query<{
-        id: number;
-        webinar_start_utc: Date | string;
-      }>(
-        `SELECT id, webinar_start_utc FROM webinar_registrations
-         WHERE webinar_id = $1 AND email = $2
-         LIMIT 1`,
-        [cleanWebinarId, normalizedEmail]
-      );
-      previousStartIso = existingRegRes.rows[0]?.webinar_start_utc
-        ? new Date(existingRegRes.rows[0].webinar_start_utc).toISOString()
-        : null;
-
-      const regRes = await client.query<{ id: number }>(
-        `INSERT INTO webinar_registrations (
-          lead_id, session_id, webinar_id, webinar_title, webinar_start_utc, webinar_url,
-          email, phone, full_name, status, cancelled_at
-        ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9, 'confirmed', NULL)
-        ON CONFLICT (webinar_id, email) DO UPDATE SET
-          lead_id = COALESCE(EXCLUDED.lead_id, webinar_registrations.lead_id),
-          session_id = COALESCE(NULLIF(EXCLUDED.session_id, ''), webinar_registrations.session_id),
-          webinar_title = EXCLUDED.webinar_title,
-          webinar_start_utc = EXCLUDED.webinar_start_utc,
-          webinar_url = EXCLUDED.webinar_url,
-          phone = EXCLUDED.phone,
-          full_name = EXCLUDED.full_name,
-          status = 'confirmed',
-          cancelled_at = NULL
-        RETURNING id`,
-        [
-          matchedLead!.id,
-          effectiveSessionId,
-          cleanWebinarId,
-          webinarTitle,
-          webinarStartUtc,
-          finalWebinarUrl,
-          normalizedEmail,
-          matchedLead!.phone,
-          matchedLead!.name,
-        ]
-      );
-      registrationId = regRes.rows[0]?.id ?? null;
-    }
+    const regStatus = webinarStartUtc ? 'confirmed' : 'pending_schedule';
+    const regRes = await client.query<{ id: number }>(
+      `INSERT INTO webinar_registrations (
+        lead_id, session_id, webinar_id, webinar_title, webinar_start_utc, webinar_url,
+        email, phone, full_name, status, cancelled_at
+      ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9, $10, NULL)
+      ON CONFLICT (webinar_id, email) DO UPDATE SET
+        lead_id = COALESCE(EXCLUDED.lead_id, webinar_registrations.lead_id),
+        session_id = COALESCE(NULLIF(EXCLUDED.session_id, ''), webinar_registrations.session_id),
+        webinar_title = EXCLUDED.webinar_title,
+        webinar_start_utc = COALESCE(EXCLUDED.webinar_start_utc, webinar_registrations.webinar_start_utc),
+        webinar_url = CASE WHEN EXCLUDED.webinar_url <> '' THEN EXCLUDED.webinar_url ELSE webinar_registrations.webinar_url END,
+        phone = EXCLUDED.phone,
+        full_name = EXCLUDED.full_name,
+        status = CASE
+          WHEN COALESCE(EXCLUDED.webinar_start_utc, webinar_registrations.webinar_start_utc) IS NOT NULL THEN 'confirmed'
+          ELSE 'pending_schedule'
+        END,
+        cancelled_at = NULL
+      RETURNING id`,
+      [
+        matchedLead!.id,
+        effectiveSessionId,
+        cleanWebinarId,
+        webinarTitle,
+        webinarStartUtc,
+        finalWebinarUrl,
+        normalizedEmail,
+        matchedLead!.phone,
+        matchedLead!.name,
+        regStatus,
+      ]
+    );
+    const registrationId: number | null = regRes.rows[0]?.id ?? null;
 
     if (effectiveSessionId) {
       await client.query(
@@ -833,7 +833,7 @@ export async function handleWebinarWebhook(req: Request, res: Response): Promise
   if (isCancelled) {
     const regs = await query<{ id: number }>(
       `SELECT id FROM webinar_registrations
-       WHERE webinar_id = $1 AND COALESCE(status, 'confirmed') = 'confirmed' AND cancelled_at IS NULL`,
+       WHERE webinar_id = $1 AND COALESCE(status, 'confirmed') IN ('confirmed', 'pending_schedule') AND cancelled_at IS NULL`,
       [cleanWebinarId]
     );
     let totalCancelledJobs = 0;
@@ -885,7 +885,7 @@ export async function handleWebinarWebhook(req: Request, res: Response): Promise
               COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed
        FROM webinar_registrations wr
        LEFT JOIN leads l ON l.id = wr.lead_id
-       WHERE wr.webinar_id = $1 AND COALESCE(wr.status, 'confirmed') = 'confirmed' AND wr.cancelled_at IS NULL`,
+       WHERE wr.webinar_id = $1 AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule') AND wr.cancelled_at IS NULL`,
       [cleanWebinarId]
     );
     let reconciled = 0;

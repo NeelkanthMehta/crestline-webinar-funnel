@@ -1159,10 +1159,10 @@ async function startServer() {
         );
       }
 
-      if (matchedLead && matchedDateTime && storedWebinarId) {
+      if (matchedLead && storedWebinarId) {
         const existingRegRes = await client.query<{
           id: number;
-          webinar_start_utc: Date | string;
+          webinar_start_utc: Date | string | null;
         }>(
           `SELECT id, webinar_start_utc FROM webinar_registrations
            WHERE webinar_id = $1 AND email = $2
@@ -1173,20 +1173,24 @@ async function startServer() {
           previousStartIso = new Date(existingRegRes.rows[0].webinar_start_utc).toISOString();
         }
 
+        const regStatus = matchedDateTime ? 'confirmed' : 'pending_schedule';
         const regRes = await client.query<{ id: number }>(
           `INSERT INTO webinar_registrations (
             lead_id, session_id, webinar_id, webinar_title, webinar_start_utc,
             webinar_url, email, phone, full_name, status, cancelled_at
-          ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9, 'confirmed', NULL)
+          ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9, $10, NULL)
           ON CONFLICT (webinar_id, email) DO UPDATE SET
             lead_id = EXCLUDED.lead_id,
             session_id = EXCLUDED.session_id,
             webinar_title = EXCLUDED.webinar_title,
-            webinar_start_utc = EXCLUDED.webinar_start_utc,
-            webinar_url = EXCLUDED.webinar_url,
+            webinar_start_utc = COALESCE(EXCLUDED.webinar_start_utc, webinar_registrations.webinar_start_utc),
+            webinar_url = CASE WHEN EXCLUDED.webinar_url <> '' THEN EXCLUDED.webinar_url ELSE webinar_registrations.webinar_url END,
             phone = EXCLUDED.phone,
             full_name = EXCLUDED.full_name,
-            status = 'confirmed',
+            status = CASE
+              WHEN COALESCE(EXCLUDED.webinar_start_utc, webinar_registrations.webinar_start_utc) IS NOT NULL THEN 'confirmed'
+              ELSE 'pending_schedule'
+            END,
             cancelled_at = NULL
           RETURNING id`,
           [
@@ -1199,6 +1203,7 @@ async function startServer() {
             resolvedEmail.toLowerCase(),
             phoneDigits || matchedLead.phone,
             effectiveName,
+            regStatus,
           ]
         );
         registrationId = regRes.rows[0]?.id ?? null;
@@ -1770,6 +1775,7 @@ async function startServer() {
           attempts: row.attempts,
           accepted_at: row.accepted_at,
           reconciled_at: row.reconciled_at,
+          last_error_code: (row as { last_error_code?: string | null }).last_error_code ?? null,
         }),
       }));
 
@@ -1781,6 +1787,7 @@ async function startServer() {
           attempts: row.attempts,
           accepted: row.accepted,
           reconciled_at: row.reconciled_at,
+          last_error_code: (row as { error_code?: string | null }).error_code ?? null,
         }),
       }));
 
@@ -1856,11 +1863,21 @@ async function startServer() {
                 s.browser_env,
                 s.browser_group,
                 te.time_to_unlock_sec,
-                te.is_scrubber
+                te.is_scrubber,
+                wr_latest.status AS webinar_registration_status,
+                wr_latest.webinar_start_utc AS webinar_registration_start_utc,
+                COALESCE(wr_latest.status = 'pending_schedule' AND wr_latest.cancelled_at IS NULL, FALSE) AS webinar_schedule_pending
          FROM leads l
          LEFT JOIN downlines d ON d.id = COALESCE(l.assigned_downline_id, l.downline_slot)
          LEFT JOIN funnel_sessions s ON s.session_id = l.session_id
          LEFT JOIN telemetry_events te ON te.session_id = l.session_id AND te.event_type = 'cta_unlock'
+         LEFT JOIN LATERAL (
+           SELECT status, webinar_start_utc, cancelled_at
+           FROM webinar_registrations wr
+           WHERE wr.lead_id = l.id
+           ORDER BY wr.id DESC
+           LIMIT 1
+         ) wr_latest ON TRUE
          ORDER BY l.id DESC
          LIMIT $1`,
         [limit]

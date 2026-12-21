@@ -100,6 +100,9 @@ interface LeadListRow {
   utm_campaign: string;
   utm_content: string;
   booking_status: 'lead' | 'booked' | 'attended' | 'closed';
+  webinar_registration_status?: string | null;
+  webinar_registration_start_utc?: string | null;
+  webinar_schedule_pending?: boolean;
   browser_env: string | null;
   time_to_unlock_sec: number | null;
   is_scrubber: number | null;
@@ -2159,6 +2162,11 @@ export default function AdminDashboard({
                                   <option value="attended">Webinar Attended</option>
                                   <option value="closed">Closed / Converted</option>
                                 </select>
+                                {lead.webinar_schedule_pending && (
+                                  <div className="mt-1 inline-block border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-amber-800">
+                                    Schedule pending
+                                  </div>
+                                )}
                               </td>
                             </tr>
                           );

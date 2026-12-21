@@ -33,7 +33,9 @@ export type WhatsAppDeliveryState =
 export type WhatsAppErrorCategory =
   | 'authentication_error'
   | 'invalid_request_error'
+  | 'invalid_recipient'
   | 'template_error'
+  | 'marketing_delivery_restricted'
   | 'rate_limit_error'
   | 'network_timeout'
   | 'server_error'

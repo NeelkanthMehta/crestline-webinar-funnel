@@ -1,5 +1,9 @@
 import { getPool, normalizePhoneKey, type QueryRunner } from './db.ts';
 import { isDownlineTelegramWorkflowId } from './dlTelegramWorkflows.ts';
+import {
+  fetchWebinarOccurrenceMetadata,
+  getWebinarGgToken,
+} from './webinarGg.ts';
 import { normalizeWhatsAppRecipient, sendWhatsAppNotification } from './whatsapp.ts';
 import {
   cancelOutboundJobById,
@@ -35,6 +39,7 @@ import {
   loadActiveDownlineForNotification,
   NUDGE_WORKFLOWS,
   sanitizeDlWebinarJoinUrl,
+  scheduleBookingReminders,
 } from './notificationScheduler.ts';
 
 export interface CronCycleSummary {
@@ -59,6 +64,7 @@ export interface CronCycleSummary {
   blockedUnavailable: number;
   staleRecoveredToUncertain: number;
   acceptedFlagsSynced: number;
+  pendingSchedulesResolved?: number;
 }
 
 export interface WhatsAppCronDeps {
@@ -66,6 +72,7 @@ export interface WhatsAppCronDeps {
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
   sendTelegramNotification?: (req: TelegramSendRequest) => Promise<import('./whatsapp.ts').WhatsAppSendResult>;
   checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
+  fetchWebinarOccurrenceMetadata?: typeof fetchWebinarOccurrenceMetadata;
   getNowMs?: () => number;
   getAppUrl?: () => string | undefined;
   getCalIdUrl?: () => string;
@@ -216,7 +223,7 @@ async function checkCandidateBeforeDispatch(
 
     const regCheck = await runner.query<{ id: number }>(
       `SELECT id FROM webinar_registrations
-       WHERE lead_id = $1 AND COALESCE(status, 'confirmed') = 'confirmed' AND cancelled_at IS NULL
+       WHERE lead_id = $1 AND COALESCE(status, 'confirmed') IN ('confirmed', 'pending_schedule') AND cancelled_at IS NULL
        LIMIT 1`,
       [candidate.lead_id]
     );
@@ -401,6 +408,141 @@ async function checkCandidateBeforeDispatch(
   return { action: 'dispatch' };
 }
 
+/**
+ * Reconciles `pending_schedule` webinar registrations (created when upstream Webinar.gg
+ * omitted an authoritative start time). Never invents timestamps, skips already-expired
+ * events without sending notifications, and idempotently schedules reminders via UNIQUE(job_key)
+ * without sending duplicate confirmations.
+ */
+export async function reconcilePendingWebinarSchedules(
+  deps: {
+    runner?: QueryRunner;
+    fetchWebinarOccurrenceMetadata?: typeof fetchWebinarOccurrenceMetadata;
+    checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
+    getNowMs?: () => number;
+    limit?: number;
+  } = {}
+): Promise<number> {
+  const fetchMeta = deps.fetchWebinarOccurrenceMetadata ?? fetchWebinarOccurrenceMetadata;
+  if (!deps.fetchWebinarOccurrenceMetadata && !getWebinarGgToken()) {
+    return 0;
+  }
+
+  const runner = deps.runner ?? getPool();
+  const nowMs = deps.getNowMs ? deps.getNowMs() : Date.now();
+  const limit = Math.max(1, Math.min(200, Math.trunc(deps.limit ?? 50)));
+
+  const pendingRes = await runner.query<{
+    id: number;
+    lead_id: number | null;
+    webinar_id: string;
+    webinar_title: string;
+    webinar_url: string;
+    email: string;
+    phone: string;
+    full_name: string;
+    created_at: Date | string | null;
+    assigned_downline_id: number | null;
+    whatsapp_opt_in: boolean | null;
+    whatsapp_opt_out: boolean | null;
+    whatsapp_suppressed: boolean | null;
+  }>(
+    `SELECT wr.id, wr.lead_id, wr.webinar_id, wr.webinar_title, wr.webinar_url,
+            wr.email, wr.phone, wr.full_name, wr.created_at,
+            l.assigned_downline_id, l.whatsapp_opt_in, l.whatsapp_opt_out,
+            COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+     FROM webinar_registrations wr
+     LEFT JOIN leads l ON l.id = wr.lead_id
+     WHERE wr.webinar_start_utc IS NULL
+       AND wr.status = 'pending_schedule'
+       AND wr.cancelled_at IS NULL
+       AND COALESCE(l.booking_cancelled_at IS NULL, TRUE)
+     ORDER BY wr.id ASC
+     LIMIT $1`,
+    [limit]
+  );
+
+  if (pendingRes.rows.length === 0) return 0;
+
+  const metaCache = new Map<string, Awaited<ReturnType<typeof fetchWebinarOccurrenceMetadata>>>();
+  let resolvedCount = 0;
+
+  for (const reg of pendingRes.rows) {
+    let meta = metaCache.get(reg.webinar_id);
+    if (meta === undefined && !metaCache.has(reg.webinar_id)) {
+      meta = await fetchMeta(reg.webinar_id);
+      metaCache.set(reg.webinar_id, meta);
+    }
+    if (!meta?.startUtc) continue;
+
+    const startMs = Date.parse(meta.startUtc);
+    if (!Number.isFinite(startMs)) continue;
+
+    const updatedTitle = meta.title || reg.webinar_title || 'Live Training Webinar';
+    const updatedUrl = reg.webinar_url || meta.url || '';
+
+    const updateRes = await runner.query<{ id: number }>(
+      `UPDATE webinar_registrations
+       SET webinar_start_utc = $2::timestamptz,
+           webinar_title = $3,
+           webinar_url = CASE WHEN $4 <> '' THEN $4 ELSE webinar_url END,
+           status = 'confirmed'
+       WHERE id = $1
+         AND webinar_start_utc IS NULL
+         AND cancelled_at IS NULL
+         AND status = 'pending_schedule'
+       RETURNING id`,
+      [reg.id, meta.startUtc, updatedTitle, updatedUrl]
+    );
+    if ((updateRes.rowCount ?? updateRes.rows.length) === 0) {
+      continue;
+    }
+
+    resolvedCount += 1;
+    // Never schedule reminders for an already-started or expired webinar.
+    if (startMs <= nowMs) {
+      continue;
+    }
+
+    if (reg.lead_id) {
+      await runner.query(
+        `UPDATE leads
+         SET booking_event_name = COALESCE(NULLIF($2::text, ''), booking_event_name)
+         WHERE id = $1`,
+        [reg.lead_id, updatedTitle]
+      );
+
+      const dl = await loadActiveDownlineForNotification(reg.assigned_downline_id, runner);
+      const bookedAtUtc = reg.created_at ? new Date(reg.created_at) : new Date(nowMs);
+      await scheduleBookingReminders(
+        {
+          bookingType: 'webinar_gg',
+          lead: {
+            id: reg.lead_id,
+            name: reg.full_name,
+            phone: reg.phone,
+            email: reg.email,
+            whatsapp_opt_in: reg.whatsapp_opt_in,
+            whatsapp_opt_out: Boolean(reg.whatsapp_opt_out),
+            whatsapp_suppressed: Boolean(reg.whatsapp_suppressed),
+          },
+          downline: dl,
+          eventStartUtc: meta.startUtc,
+          bookedAtUtc,
+          leadJoinUrl: updatedUrl,
+          dlJoinUrl: sanitizeDlWebinarJoinUrl(updatedUrl),
+          webinarRegistrationId: reg.id,
+          webinarId: reg.webinar_id,
+        },
+        runner,
+        { checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible }
+      );
+    }
+  }
+
+  return resolvedCount;
+}
+
 export async function runWhatsAppCronCycle(
   deps: WhatsAppCronDeps = {}
 ): Promise<CronCycleSummary> {
@@ -432,6 +574,7 @@ export async function runWhatsAppCronCycle(
     blockedUnavailable: 0,
     staleRecoveredToUncertain: 0,
     acceptedFlagsSynced: 0,
+    pendingSchedulesResolved: 0,
   };
 
   const sentMorningPhonesToday = new Set<string>();
@@ -534,7 +677,7 @@ export async function runWhatsAppCronCycle(
        AND NOT EXISTS (
          SELECT 1 FROM webinar_registrations wr
          WHERE wr.lead_id = leads.id
-           AND COALESCE(wr.status, 'confirmed') = 'confirmed'
+           AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule')
            AND wr.cancelled_at IS NULL
        )
        AND NOT EXISTS (
@@ -551,7 +694,10 @@ export async function runWhatsAppCronCycle(
          SELECT 1 FROM whatsapp_outbound_jobs j
          WHERE j.lead_id = leads.id
            AND j.workflow = ANY($1::text[])
-           AND j.status IN ('suppressed', 'dead_letter')
+           AND (
+             j.status = 'suppressed'
+             OR (j.status = 'dead_letter' AND COALESCE(j.last_error_code, '') <> '131049')
+           )
        )
        AND NOT EXISTS (
          SELECT 1 FROM whatsapp_message_logs wml
@@ -843,6 +989,16 @@ export async function runWhatsAppCronCycle(
         }
       }
     }
+  }
+
+  // 5b. Reconcile any pending_schedule webinar registrations whose timestamp is now available
+  if (deps.fetchWebinarOccurrenceMetadata || getWebinarGgToken()) {
+    summary.pendingSchedulesResolved = await reconcilePendingWebinarSchedules({
+      runner,
+      fetchWebinarOccurrenceMetadata: deps.fetchWebinarOccurrenceMetadata,
+      checkDownlineTelegramEligible: checkDlTelegram,
+      getNowMs: deps.getNowMs,
+    });
   }
 
   // 6. Webinar.gg Registration Reminders (Next-day / Alternate-day / Event-day / Final 60-min Lead & DL)

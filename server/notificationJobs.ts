@@ -922,9 +922,11 @@ export function deriveWhatsAppDeliveryStages(input: {
   accepted?: boolean | null;
   accepted_at?: string | Date | null;
   reconciled_at?: string | Date | null;
+  last_error_code?: string | null;
 }): HonestDeliveryStages {
   const status = String(input.status || '').trim().toLowerCase();
   const provider = String(input.provider || '').trim().toLowerCase();
+  const lastErrorCode = String(input.last_error_code || '').trim();
   const attempts = Number(input.attempts ?? 0);
   const isBlockedUnavailable =
     status === 'blocked_provider_unavailable' || status === 'provider_unavailable';
@@ -981,7 +983,18 @@ export function deriveWhatsAppDeliveryStages(input: {
         ? 'Telegram Bot API accepted request (message_id recorded); read status unverified'
         : 'Provider accepted HTTP request; WhatsApp sent/delivered/read status requires WANotifier dashboard check';
   } else if (isFailed) {
-    honestSummary = 'Request failed at provider or validation';
+    if (lastErrorCode === '131049') {
+      honestSummary =
+        'Not delivered (Meta 131049): recipient-level marketing ecosystem restriction — no immediate retry, consent unchanged, unrelated messages unaffected';
+    } else if (lastErrorCode === '131026') {
+      honestSummary =
+        'Failed (Meta 131026): recipient number is invalid or undeliverable on WhatsApp';
+    } else if (lastErrorCode === '131050') {
+      honestSummary =
+        'Not delivered (Meta 131050): recipient opted out of marketing messages on WhatsApp';
+    } else {
+      honestSummary = 'Request failed at provider or validation';
+    }
   }
 
   return {

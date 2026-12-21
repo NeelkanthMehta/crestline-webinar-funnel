@@ -1030,13 +1030,16 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
 
       // 15. Webinar registrations queries
       if (
-        /SELECT id FROM webinar_registrations\s+WHERE lead_id = \$1 AND COALESCE\(status, 'confirmed'\) = 'confirmed'/i.test(
+        /SELECT id FROM webinar_registrations\s+WHERE lead_id = \$1 AND COALESCE\(status, 'confirmed'\) (?:= 'confirmed'|IN \('confirmed', 'pending_schedule'\))/i.test(
           text
         )
       ) {
         const lid = Number(params[0]);
         const hit = webinarRegs.find(
-          (r) => r.lead_id === lid && r.status === 'confirmed' && !r.cancelled_at
+          (r) =>
+            r.lead_id === lid &&
+            r.status !== 'cancelled' &&
+            !r.cancelled_at
         );
         return { rows: hit ? ([{ id: hit.id }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
       }
