@@ -2,11 +2,11 @@
 
 **Architecture:** PostgreSQL + `GET /api/cron/run` own all reminder and follow-up schedules (`whatsapp_outbound_jobs`, `whatsapp_message_logs`, `leads`, `webinar_registrations`). Zero scheduled jobs live inside WANotifier or Telegram. All calendar-day logic evaluates in `Asia/Kolkata` (IST) and stores UTC `TIMESTAMPTZ`.  
 **AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER` selector, no AiSensy rollback).  
-**Revision Date:** 2026-12-19 — The shared durable outbox includes additive `channel` (`'whatsapp' | 'telegram'`), `recipient_role`, and `destination_ref` columns so Lead WhatsApp jobs (WANotifier) and DL Telegram jobs share retry, backoff, expiry, `uncertain_timeout`, and cancellation infrastructure **without** cross-role phone-keyed suppression. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).  
+**Revision Date:** 2026-12-21 — The shared durable outbox includes additive `channel` (`'whatsapp' | 'telegram'`), `recipient_role`, and `destination_ref` columns so the 8 Lead WhatsApp workflows (WANotifier) and 3 DL Telegram workflows share retry, backoff, expiry, `uncertain_timeout`, and cancellation infrastructure **without** cross-role phone-keyed suppression. Telegram staging verification is complete. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).  
 **Related Migration Scripts:**
 - [`scripts/migrate-whatsapp-jobs.ts`](../scripts/migrate-whatsapp-jobs.ts) (`npm run db:migrate:jobs`)
 - [`scripts/migrate-whatsapp-phase1.ts`](../scripts/migrate-whatsapp-phase1.ts) (`npm run db:migrate:phase1`)
-- *(Future — not yet created)* `scripts/migrate-telegram-and-channels.ts` (additive `dl_telegram_*` tables + outbox `channel`/`recipient_role`/`destination_ref` columns)
+- [`scripts/migrate-telegram-phase3-stage1.ts`](../scripts/migrate-telegram-phase3-stage1.ts) (additive `dl_telegram_*` tables & outbox channel columns)
 
 ---
 
@@ -16,8 +16,8 @@
    - Enforces `UNIQUE(job_key)` per logical communication:
      - `downline_lead_alert:lead:<leadId>`
      - `crestline_nudge_01_gentle:lead:<leadId>`, `crestline_nudge_02_interest:lead:<leadId>`, `crestline_nudge_03_action:lead:<leadId>`
-     - `crestline_booking_confirmation_lead:lead:<leadId>:<bookingKeySuffix>`
-     - `crestline_booking_confirmation_dl:dl:<dlId>:lead:<leadId>:<bookingKeySuffix>`
+     - `crestline_booking_confirmation_lead:lead:<leadId>:<bookingKeySuffix>` *(reschedules use `:resched:<startEpochSec>` for fresh idempotent confirmations)*
+     - `crestline_booking_confirmation_dl:dl:<dlId>:lead:<leadId>:<bookingKeySuffix>` *(reschedules use `:resched:<startEpochSec>`)*
      - `crestline_reminder_booking:<scopePrefix>:<istDateKey>`
      - `crestline_reminder_event_day:<scopePrefix>:<istDateKey>`
      - `crestline_reminder_final_lead:<scopePrefix>`
@@ -31,7 +31,7 @@
      1. Converts stale `processing` locks (`> 5 minutes`) into `uncertain_timeout` (`PROCESSING_INTERRUPTED`) so interrupted sends are reconciled instead of blindly resent.
      2. Reconciles any legacy sent flags that are still `FALSE` for already-`accepted` jobs (`reconcileAcceptedJobFlags()`).
      3. Evaluates due pending/`failed_retryable` outbox jobs with live expiry, booking confirmation, same-day/preceding-day IST morning reminder suppression, and DL participant count refresh.
-     4. Discovers eligible unbooked 3-stage nudge leads (`30m`, `24h`, `48h`) and Cal ID / Webinar.gg bookings cleanly.
+     4. Discovers eligible unbooked 3-stage nudge leads (`30m`, `24h`, `48h`) and Cal ID / Webinar.gg bookings with authoritative start timestamps (alternate-day 9:00 AM IST early reminders when booked >2 calendar days ahead, event-day 9:00 AM IST, and final 60-minute reminders).
 
 ---
 

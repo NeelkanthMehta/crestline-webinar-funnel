@@ -32,6 +32,7 @@ import {
   cancelBookingRemindersForLead,
   cancelCalIdBookingAndReminders,
   cancelPendingLeadNudges,
+  formatIstEventDateTime,
   handlePostBookingNotifications,
   rescheduleCalIdBookingAndReminders,
   rescheduleWebinarRegistrationAndReminders,
@@ -72,7 +73,9 @@ import { getCampaignAnalytics } from './server/analytics.ts';
 import {
   buildWebinarJoinUrl,
   createWebinarJoinToken,
+  extractWebinarStartUtc,
   fetchSeriesFutureOccurrences,
+  fetchWebinarOccurrenceMetadata,
   getWebinarGgToken,
   inviteWebinarAttendee,
   isValidWebinarOccurrenceId,
@@ -958,8 +961,10 @@ async function startServer() {
     let slotLabel = '';
     let storedSlotValue = slot || 'series';
     let storedWebinarId = '';
+    let matchedTitle = 'Live Training Webinar';
     let matchedDateTime: string | null = null;
     let matchedTimezone: string | null = null;
+    let hasConfiguredStaticLabel = false;
 
     if (isDynamicMode) {
       if (!config.WEBINAR_GG_SERIES_ID) {
@@ -1051,6 +1056,12 @@ async function startServer() {
         slot === 'slot_1' ? config.WEBINAR_GG_SLOT_1_ID : config.WEBINAR_GG_SLOT_2_ID;
       slotLabel =
         slot === 'slot_1' ? config.WEBINAR_GG_SLOT_1_LABEL : config.WEBINAR_GG_SLOT_2_LABEL;
+      const savedSettings = await getSavedFunnelSettings();
+      hasConfiguredStaticLabel = Boolean(
+        slot === 'slot_1'
+          ? (savedSettings.webinar_gg_slot_1_label || process.env.WEBINAR_GG_SLOT_1_LABEL || '').trim()
+          : (savedSettings.webinar_gg_slot_2_label || process.env.WEBINAR_GG_SLOT_2_LABEL || '').trim()
+      );
 
       const webinarPath = normalizeWebinarGgSlotId(rawWebinarId);
       if (!webinarPath) {
@@ -1084,6 +1095,28 @@ async function startServer() {
 
       joinUrl = extractWebinarGgJoinUrl(invitePayload);
       storedWebinarId = webinarId;
+
+      // Resolve authoritative start time from Webinar.gg (never invent a timestamp)
+      const inviteStartUtc = extractWebinarStartUtc(invitePayload);
+      const occMeta = inviteStartUtc ? null : await fetchWebinarOccurrenceMetadata(webinarId);
+      const resolvedStartUtc = inviteStartUtc || occMeta?.startUtc || null;
+
+      if (occMeta?.title) {
+        matchedTitle = occMeta.title;
+      }
+      if (!joinUrl && occMeta?.url) {
+        joinUrl = occMeta.url;
+      }
+
+      if (resolvedStartUtc) {
+        matchedDateTime = resolvedStartUtc;
+        matchedTimezone = occMeta?.timezone || 'Asia/Kolkata';
+        slotLabel = formatIstEventDateTime(resolvedStartUtc);
+      } else {
+        console.warn(
+          `[WebinarRegister] No authoritative start time available for static webinarId=${webinarId}; skipping reminder scheduling.`
+        );
+      }
     }
 
     const now = new Date().toISOString();
@@ -1104,7 +1137,7 @@ async function startServer() {
            SET booking_status = CASE WHEN booking_status = 'lead' THEN 'booked' ELSE booking_status END,
                booked_at = COALESCE(booked_at, $1::text),
                booking_cancelled_at = NULL,
-               booking_event_name = 'Live Training Webinar',
+               booking_event_name = $9,
                webinar_slot = $2,
                webinar_id = $3,
                assigned_downline_id = $4,
@@ -1121,6 +1154,7 @@ async function startServer() {
             routing.finalSource,
             routing.shouldIncrementCount,
             matchedLead.id,
+            matchedTitle,
           ]
         );
       }
@@ -1159,7 +1193,7 @@ async function startServer() {
             matchedLead.id,
             effectiveSessionId || null,
             storedWebinarId,
-            'Live Training Webinar',
+            matchedTitle,
             matchedDateTime,
             joinUrl || '',
             resolvedEmail.toLowerCase(),
@@ -1218,30 +1252,33 @@ async function startServer() {
           lead: leadWithEmail,
           downlineId: txBookingResult.finalDownlineId,
           webinarId: storedWebinarId,
-          webinarTitle: 'Live Training Webinar',
+          webinarTitle: matchedTitle,
           newStartUtc: matchedDateTime,
           newLeadJoinUrl: effectiveJoinUrl,
+          previousStartIso: txBookingResult.previousStartIso,
+          bookingRef: `WEB-${storedWebinarId || 'slot'}-${txBookingResult.registrationId}`,
         }).catch((err) => {
           console.warn('[WebinarRegister] Reschedule reconciliation failed:', (err as Error).message);
         });
+      } else {
+        void handlePostBookingNotifications({
+          bookingType: 'webinar_gg',
+          lead: leadWithEmail,
+          downlineId: txBookingResult.finalDownlineId,
+          eventName: matchedTitle,
+          eventStartUtc: matchedDateTime,
+          fallbackTimeLabel:
+            matchedDateTime || hasConfiguredStaticLabel ? slotLabel : undefined,
+          leadJoinUrl: effectiveJoinUrl,
+          dlJoinUrl: sanitizeDlWebinarJoinUrl(effectiveJoinUrl),
+          bookingRef: `WEB-${storedWebinarId || 'slot'}-${txBookingResult.registrationId || matchedLead.id}`,
+          bookingKeySuffix: `webinar:${storedWebinarId || 'slot'}`,
+          webinarRegistrationId: txBookingResult.registrationId,
+          webinarId: storedWebinarId || null,
+        }).catch((err) => {
+          console.warn('[WebinarRegister] Durable booking confirmation/reminder failed:', (err as Error).message);
+        });
       }
-
-      void handlePostBookingNotifications({
-        bookingType: 'webinar_gg',
-        lead: leadWithEmail,
-        downlineId: txBookingResult.finalDownlineId,
-        eventName: 'Live Training Webinar',
-        eventStartUtc: matchedDateTime,
-        fallbackTimeLabel: slotLabel || 'Confirmed',
-        leadJoinUrl: effectiveJoinUrl,
-        dlJoinUrl: sanitizeDlWebinarJoinUrl(effectiveJoinUrl),
-        bookingRef: `WEB-${storedWebinarId || 'slot'}-${txBookingResult.registrationId || matchedLead.id}`,
-        bookingKeySuffix: `webinar:${storedWebinarId || 'slot'}`,
-        webinarRegistrationId: txBookingResult.registrationId,
-        webinarId: storedWebinarId || null,
-      }).catch((err) => {
-        console.warn('[WebinarRegister] Durable booking confirmation/reminder failed:', (err as Error).message);
-      });
     }
 
     res.json({

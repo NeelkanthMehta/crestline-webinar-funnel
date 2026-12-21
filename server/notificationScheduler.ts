@@ -561,6 +561,115 @@ export async function isDownlineTelegramEligible(
   };
 }
 
+export interface BookingDateTimeLabels {
+  hasTimestamp: boolean;
+  eventDate: string;
+  eventTime: string;
+  eventDateTime: string;
+}
+
+const GENERIC_TIME_LABELS = new Set([
+  '',
+  'confirmed',
+  'upcoming session',
+  'to be confirmed',
+  'tbd',
+  'see details',
+  'date to be confirmed',
+  'time to be confirmed',
+  'date and time to be confirmed',
+]);
+
+function isGenericTimeLabel(value: string): boolean {
+  return GENERIC_TIME_LABELS.has(value.trim().toLowerCase());
+}
+
+/**
+ * Resolves separate IST date and time labels for booking notifications.
+ * - Uses authoritative `eventStartUtc` formatted separately in IST whenever available.
+ * - Never invents a timestamp and never duplicates a single fallback label into both fields.
+ */
+export function resolveBookingDateTimeLabels(input: {
+  eventStartUtc: string | null | undefined;
+  fallbackDateLabel?: string | null;
+  fallbackTimeLabel?: string | null;
+}): BookingDateTimeLabels {
+  const rawStart = (input.eventStartUtc || '').trim();
+  const hasTimestamp = Boolean(rawStart && Number.isFinite(Date.parse(rawStart)));
+  if (hasTimestamp) {
+    return {
+      hasTimestamp: true,
+      eventDate: formatIstEventDate(rawStart),
+      eventTime: formatIstEventTime(rawStart),
+      eventDateTime: formatIstEventDateTime(rawStart),
+    };
+  }
+
+  const cleanDate = (input.fallbackDateLabel || '').trim();
+  const cleanTime = (input.fallbackTimeLabel || '').trim();
+  if (
+    cleanDate &&
+    cleanTime &&
+    !isGenericTimeLabel(cleanDate) &&
+    !isGenericTimeLabel(cleanTime) &&
+    cleanDate.toLowerCase() !== cleanTime.toLowerCase()
+  ) {
+    return {
+      hasTimestamp: false,
+      eventDate: cleanDate,
+      eventTime: cleanTime,
+      eventDateTime: `${cleanDate}, ${cleanTime}`,
+    };
+  }
+
+  if (!cleanTime || isGenericTimeLabel(cleanTime)) {
+    return {
+      hasTimestamp: false,
+      eventDate: 'Date to be confirmed',
+      eventTime: 'Time to be confirmed',
+      eventDateTime: 'Date and time to be confirmed',
+    };
+  }
+
+  const atMatch = cleanTime.match(/^(.+?)\s+at\s+(.+)$/i);
+  if (atMatch) {
+    const datePart = atMatch[1].trim();
+    const timePart = atMatch[2].trim();
+    if (
+      datePart &&
+      timePart &&
+      !isGenericTimeLabel(datePart) &&
+      !isGenericTimeLabel(timePart) &&
+      datePart.toLowerCase() !== timePart.toLowerCase()
+    ) {
+      return {
+        hasTimestamp: false,
+        eventDate: datePart,
+        eventTime: timePart,
+        eventDateTime: `${datePart}, ${timePart}`,
+      };
+    }
+  }
+
+  const looksLikeTimeOnly =
+    /\b(?:am|pm|ist|utc)\b/i.test(cleanTime) || /\b\d{1,2}:\d{2}\b/.test(cleanTime);
+  if (looksLikeTimeOnly) {
+    return {
+      hasTimestamp: false,
+      eventDate: 'Date to be confirmed',
+      eventTime: cleanTime,
+      eventDateTime: cleanTime,
+    };
+  }
+
+  return {
+    hasTimestamp: false,
+    eventDate: cleanTime,
+    eventTime: 'Time to be confirmed',
+    eventDateTime: cleanTime,
+  };
+}
+
 export async function handlePostBookingNotifications(
   input: {
     bookingType: 'cal_id' | 'webinar_gg';
@@ -568,6 +677,7 @@ export async function handlePostBookingNotifications(
     downlineId: number | null;
     eventName: string;
     eventStartUtc: string | null;
+    fallbackDateLabel?: string;
     fallbackTimeLabel?: string;
     leadJoinUrl: string;
     dlJoinUrl?: string;
@@ -599,16 +709,11 @@ export async function handlePostBookingNotifications(
     leadPhoneKey
   );
 
-  const hasTimestamp = Boolean(input.eventStartUtc && Number.isFinite(Date.parse(input.eventStartUtc)));
-  const eventDate = hasTimestamp
-    ? formatIstEventDate(input.eventStartUtc!)
-    : (input.fallbackTimeLabel || 'Confirmed').trim();
-  const eventTime = hasTimestamp
-    ? formatIstEventTime(input.eventStartUtc!)
-    : (input.fallbackTimeLabel || 'Confirmed').trim();
-  const eventDateTime = hasTimestamp
-    ? formatIstEventDateTime(input.eventStartUtc!)
-    : (input.fallbackTimeLabel || 'Confirmed').trim();
+  const { hasTimestamp, eventDate, eventTime, eventDateTime } = resolveBookingDateTimeLabels({
+    eventStartUtc: input.eventStartUtc,
+    fallbackDateLabel: input.fallbackDateLabel,
+    fallbackTimeLabel: input.fallbackTimeLabel,
+  });
   const venueOrMode =
     input.bookingType === 'cal_id'
       ? 'Personal 1-on-1 Call (Cal ID)'
@@ -1255,16 +1360,68 @@ export async function rescheduleWebinarRegistrationAndReminders(
     webinarTitle: string;
     newStartUtc: string;
     newLeadJoinUrl: string;
+    previousStartIso?: string | null;
+    bookingRef?: string;
+    skipIfUnchanged?: boolean;
   },
   deps: BookingNotificationDeps = {}
 ): Promise<{
+  skipped: boolean;
   cancelledJobs: number;
   scheduledJobs: number;
+  leadConfirmed: boolean;
+  dlConfirmed: boolean;
 }> {
+  const parsedNewStartMs = Date.parse(input.newStartUtc);
+  if (!Number.isFinite(parsedNewStartMs)) {
+    return {
+      skipped: true,
+      cancelledJobs: 0,
+      scheduledJobs: 0,
+      leadConfirmed: false,
+      dlConfirmed: false,
+    };
+  }
+  const normalizedNewStartUtc = new Date(parsedNewStartMs).toISOString();
+  const newEpochSec = Math.floor(parsedNewStartMs / 1000);
+
   const runner = deps.runner ?? getPool();
+  let previousStartIso: string | null = null;
+  if (input.previousStartIso !== undefined) {
+    const parsedPrevMs = input.previousStartIso ? Date.parse(input.previousStartIso) : NaN;
+    previousStartIso = Number.isFinite(parsedPrevMs) ? new Date(parsedPrevMs).toISOString() : null;
+  } else {
+    const existingRegRes = await runner.query<{
+      status: string;
+      cancelled_at: string | Date | null;
+      webinar_start_utc: string | Date | null;
+    }>(
+      `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at, webinar_start_utc
+       FROM webinar_registrations WHERE id = $1 LIMIT 1`,
+      [input.registrationId]
+    );
+    const existingStart = existingRegRes.rows[0]?.webinar_start_utc;
+    const parsedPrevMs = existingStart ? new Date(existingStart).getTime() : NaN;
+    previousStartIso = Number.isFinite(parsedPrevMs) ? new Date(parsedPrevMs).toISOString() : null;
+  }
+
+  if (
+    input.skipIfUnchanged !== false &&
+    previousStartIso &&
+    previousStartIso === normalizedNewStartUtc
+  ) {
+    return {
+      skipped: true,
+      cancelledJobs: 0,
+      scheduledJobs: 0,
+      leadConfirmed: false,
+      dlConfirmed: false,
+    };
+  }
+
   const dl = await loadActiveDownlineForNotification(input.downlineId, runner);
 
-  const cancelledJobs = await cancelBookingRemindersForLead(
+  let cancelledJobs = await cancelBookingRemindersForLead(
     input.lead.id,
     'webinar_rescheduled',
     {
@@ -1285,26 +1442,70 @@ export async function rescheduleWebinarRegistrationAndReminders(
          reminder_24h_sent = FALSE,
          reminder_1h_sent = FALSE
      WHERE id = $1`,
-    [input.registrationId, input.webinarTitle, input.newStartUtc, input.newLeadJoinUrl]
+    [input.registrationId, input.webinarTitle, normalizedNewStartUtc, input.newLeadJoinUrl]
   );
 
-  const scheduledJobs = await scheduleBookingReminders(
+  // If the DL had a T-60m reminder for the previous start time and zero confirmed
+  // registrations remain at that old start time, cancel the superseded DL reminder.
+  const prevEpochSec = previousStartIso ? Math.floor(Date.parse(previousStartIso) / 1000) : 0;
+  if (dl && prevEpochSec > 0 && prevEpochSec !== newEpochSec) {
+    const remainingAtOldStartRes = await runner.query<{ remaining_at_start: string | number }>(
+      `SELECT COUNT(DISTINCT wr.id)::int AS remaining_at_start
+       FROM webinar_registrations wr
+       INNER JOIN leads l ON l.id = wr.lead_id
+       WHERE wr.webinar_id = $1
+         AND COALESCE(wr.status, 'confirmed') = 'confirmed'
+         AND wr.cancelled_at IS NULL
+         AND wr.webinar_start_utc = $3::timestamptz
+         AND l.assigned_downline_id = $2
+         AND l.booking_cancelled_at IS NULL`,
+      [input.webinarId, dl.id, previousStartIso]
+    );
+    const remainingRow = remainingAtOldStartRes.rows[0];
+    if (remainingRow !== undefined && Number(remainingRow.remaining_at_start) === 0) {
+      const oldDlRes = await runner.query<{ id: number }>(
+        `UPDATE whatsapp_outbound_jobs
+         SET status = 'cancelled',
+             cancelled_at = COALESCE(cancelled_at, NOW()),
+             cancel_reason = COALESCE(cancel_reason, 'webinar_rescheduled'),
+             locked_at = NULL,
+             updated_at = NOW()
+         WHERE downline_id = $1
+           AND workflow = 'crestline_reminder_final_dl'
+           AND job_key = $2
+           AND status IN ('pending', 'failed_retryable', 'blocked_provider_unavailable')
+         RETURNING id`,
+        [dl.id, `crestline_reminder_final_dl:dl:${dl.id}:webinar:${input.webinarId}:${prevEpochSec}`]
+      );
+      cancelledJobs += oldDlRes.rowCount ?? oldDlRes.rows.length;
+    }
+  }
+
+  const outcome = await handlePostBookingNotifications(
     {
       bookingType: 'webinar_gg',
       lead: input.lead,
-      downline: dl,
-      eventStartUtc: input.newStartUtc,
-      bookedAtUtc: new Date(deps.getNowMs ? deps.getNowMs() : Date.now()),
+      downlineId: input.downlineId,
+      eventName: input.webinarTitle,
+      eventStartUtc: normalizedNewStartUtc,
       leadJoinUrl: input.newLeadJoinUrl,
       dlJoinUrl: sanitizeDlWebinarJoinUrl(input.newLeadJoinUrl),
+      bookingRef: input.bookingRef || `WEB-${input.webinarId}-${input.registrationId}`,
+      bookingKeySuffix: `webinar:${input.webinarId}:resched:${newEpochSec}`,
       webinarRegistrationId: input.registrationId,
       webinarId: input.webinarId,
+      isReschedule: true,
     },
-    runner,
-    { checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible }
+    deps
   );
 
-  return { cancelledJobs, scheduledJobs };
+  return {
+    skipped: false,
+    cancelledJobs,
+    scheduledJobs: outcome.remindersScheduled,
+    leadConfirmed: outcome.leadConfirmed,
+    dlConfirmed: outcome.dlConfirmed,
+  };
 }
 
 export async function hasMorningReminderSentOnIstDate(

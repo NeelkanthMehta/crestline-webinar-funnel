@@ -2,15 +2,15 @@
 
 **Repository:** `NeelkanthMehta/crestline-webinar-funnel`  
 **Branch:** `feature/wanotifier-migration` (post-`669ec45` refactor)  
-**Revision Date:** 2026-12-19  
+**Revision Date:** 2026-12-21  
 **Timezone Standard:** `Asia/Kolkata` (IST, UTC+05:30 fixed offset) for calendar-day calculations & display; UTC stored persistently in PostgreSQL (`TIMESTAMPTZ`).  
 **AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER` selector, no AiSensy adapter/webhook/rollback).  
-**Status Classification:** **AiSensy retirement, consent isolation, security fixes, and channel-aware outbox refactoring are IMPLEMENTED on this branch.** Only **Phase 3 (Telegram Bot API adapter, verification tokens, webhook, and Admin UI controls)** and live account/PostgreSQL verification remain pending.
+**Status Classification:** **AiSensy retirement, consent isolation, security fixes, channel-aware outbox refactoring, Telegram Bot API staging verification, and booking/reminder/reschedule corrections are IMPLEMENTED on this branch.** Only live WANotifier incoming/outgoing support escalation and production cutover remain pending.
 
 > [!IMPORTANT]
 > **Status Legend Used Throughout This Specification**
-> - **Implemented on Branch (`feature/wanotifier-migration`):** WANotifier-only Lead WhatsApp (8 workflows in `server/leadWhatsAppWorkflows.ts`), separate DL Telegram workflow registry (`server/dlTelegramWorkflows.ts`, 3 workflows), `blocked_provider_unavailable` safe state for unconfigured Telegram jobs (never delivered or silently discarded, refused on `confirm_sent`), AiSensy retirement, consent isolation, fail-closed security fixes, regenerated `docs/wanotifier-template-migration.xlsx`, additive outbox columns (`channel`, `recipient_role`, `destination_ref`), and module renames (`leadWhatsAppWorkflows.ts`, `dlTelegramWorkflows.ts`, `notificationJobs.ts`, `notificationScheduler.ts`, `webhookUtils.ts`).
-> - **Pending Future Implementation (Phase 3):** Dedicated Crestline Telegram Bot API client, verification token flow, `POST /api/webhooks/telegram`, `dl_telegram_*` tables, and Admin UI Telegram activation controls.
+> - **Implemented on Branch (`feature/wanotifier-migration`):** WANotifier-only Lead WhatsApp (8 active Meta-approved workflows in `server/leadWhatsAppWorkflows.ts`), separate DL Telegram workflow registry (`server/dlTelegramWorkflows.ts`, 3 workflows), `blocked_provider_unavailable` safe state for unconfigured Telegram jobs (never delivered or silently discarded, refused on `confirm_sent`), AiSensy retirement, consent isolation, fail-closed security fixes, regenerated `docs/wanotifier-template-migration.xlsx`, additive outbox columns (`channel`, `recipient_role`, `destination_ref`), current modules (`leadWhatsAppWorkflows.ts`, `dlTelegramWorkflows.ts`, `notificationJobs.ts`, `notificationScheduler.ts`, `webhookUtils.ts`, `telegram*.ts`), Telegram staging verification, static Webinar.gg authoritative timestamp resolution (with safe non-duplicated TBD fallbacks and no guessed reminder timestamps), and idempotent fresh Lead confirmation on genuine Webinar.gg reschedules.
+> - **Historical Sections Note:** Lower sections of this document (Sections 3–13) contain the **2026-12-19 pre-Phase-3 planning snapshot** retained for migration history; where filenames or status differ from Sections 1–2, Sections 1–2 and the current codebase are authoritative.
 > - **Production Precaution:** Any currently live Render deployment running a pre-retirement commit may still depend on AiSensy until separate cutover verification completes.
 
 > [!WARNING]
@@ -26,38 +26,37 @@
 
 | Audience | Definitive Channel | Provider / Integration | Direction | Fallback Channel | Current Production State |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Leads / Prospects** (`lead`, `inbound_contact`) | **WhatsApp** | **WANotifier Advanced** (exclusive) | Outbound templates + inbound `[Ref:...]` / `STOP` / `START` webhook | **None** (AiSensy permanently retired) | Refactored on `feature/wanotifier-migration` (live deployment not yet cut over) |
-| **Downline Leaders (DLs)** (`downline`) | **Telegram** | **Dedicated Crestline Telegram Bot** (Bot API, HTTPS webhook) | Outbound operational alerts + inbound commands/messages/replies + automated responses | **None** (no WhatsApp fallback) | Routed to `channel = 'telegram'` in outbox; Bot API pending Phase 3 (`TELEGRAM_NOT_IMPLEMENTED`) |
+| **Leads / Prospects** (`lead`, `inbound_contact`) | **WhatsApp** | **WANotifier Advanced** (exclusive) | Outbound templates + inbound `[Ref:...]` / `STOP` / `START` webhook | **None** (AiSensy permanently retired) | Implemented on `feature/wanotifier-migration` (8 Meta-approved templates; live delivery issue escalated to WANotifier support) |
+| **Downline Leaders (DLs)** (`downline`) | **Telegram** | **Dedicated Crestline Telegram Bot** (Bot API, HTTPS webhook) | Outbound operational alerts + inbound commands/messages/replies + automated responses | **None** (no WhatsApp fallback) | Implemented on `feature/wanotifier-migration` (`channel = 'telegram'`, 3 workflows); staging verification complete |
 
 ---
 
 ## 2. Complete Inventory of Lead and DL Workflows
 
-Inspected across `server/whatsappTemplates.ts`, `server/leadCapture.ts`, `server/whatsappScheduler.ts`, `server/cronJobs.ts`, `server/aisensyWebhook.ts`, `server/wanotifierWebhook.ts`, `server/webinar.ts`, `server.ts`, `server/db.ts`, `src/pages/PartnerGenerator.tsx`, and `src/pages/AdminDashboard.tsx`.
+Current codebase modules: `server/leadWhatsAppWorkflows.ts`, `server/dlTelegramWorkflows.ts`, `server/leadCapture.ts`, `server/notificationScheduler.ts`, `server/notificationJobs.ts`, `server/cronJobs.ts`, `server/wanotifier.ts`, `server/wanotifierWebhook.ts`, `server/telegram.ts`, `server/telegramConfig.ts`, `server/telegramWebhook.ts`, `server/telegramVerification.ts`, `server/webinarGg.ts`, `server/webinar.ts`, `server.ts`, `server/db.ts`, `src/pages/PartnerGenerator.tsx`, and `src/pages/AdminDashboard.tsx`.
 
-### 2.1 Lead-Facing & Inbound Prospect Workflows (Target Channel: **WANotifier WhatsApp**)
+### 2.1 Lead-Facing & Inbound Prospect Workflows (**WANotifier WhatsApp** — 8 Active Workflows)
 
-| # | Workflow / Template ID | Category | Trigger / Source | Timing / Rule | Required Variables (`{{1}}..{{N}}`) | Consent Rule | Target Status |
+| # | Workflow / Template ID | Category | Trigger / Source | Timing / Rule | Required Variables (`{{1}}..{{N}}`) | Consent Rule | Status |
 | :---: | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | `funnel_link_reply` | Utility | Inbound WhatsApp (`POST /api/webhooks/wanotifier`; legacy `POST /api/webhooks/aisensy`) | Immediate reply within 24h user-initiated chat | `recipientName`, `trackedUrl` (2) | Opt-out / suppression check (no web form opt-in required) | **Keep on WANotifier** |
-| 2 | `crestline_nudge_01_gentle` | Marketing | `scheduleLeadNudgeSequence()` / `GET /api/cron/run` | `nudge_anchor_at + 30m` (expires `+24h`) | `firstName`, `resumeUrl` (2) | Explicit Lead WA opt-in + not opted out/suppressed | **Keep on WANotifier** |
-| 3 | `crestline_nudge_02_interest` | Marketing | `scheduleLeadNudgeSequence()` / `GET /api/cron/run` | `nudge_anchor_at + 24h` (expires `+48h`) | `firstName`, `resumeUrl` (2) | Explicit Lead WA opt-in + not opted out/suppressed | **Keep on WANotifier** |
-| 4 | `crestline_nudge_03_action` | Marketing | `scheduleLeadNudgeSequence()` / `GET /api/cron/run` | `nudge_anchor_at + 48h` (expires `+72h`) | `firstName`, `resumeUrl` (2) | Explicit Lead WA opt-in + not opted out/suppressed | **Keep on WANotifier** |
-| 5 | `crestline_booking_confirmation_lead` | Utility | `handlePostBookingNotifications()` (`/api/webhooks/cal-id`, `/api/webinar/register`, `/api/webinars/register`) | Immediate on Cal ID / Webinar.gg booking & reschedule | `leadName`, `eventDate`, `eventTime`, `venueOrMode`, `joinUrl` (5) | Explicit Lead WA opt-in + not opted out/suppressed | **Keep on WANotifier** |
-| 6 | `crestline_reminder_booking` | Utility | `scheduleBookingReminders()` / `GET /api/cron/run` | 09:00 AM IST on `D+1, D+3, D+5...` when `calendarDaysBefore > 2` (expires `min(eventStart, 12:00 IST)`) | `leadName`, `eventDate`, `eventTime`, `joinUrl` (4) | Explicit Lead WA opt-in + not opted out/suppressed | **Keep on WANotifier** |
-| 7 | `crestline_reminder_event_day` | Utility | `scheduleBookingReminders()` / `GET /api/cron/run` | 09:00 AM IST on event date (booked before 09:00 IST; skipped if preceding-day morning sent) | `leadName`, `eventDate`, `eventTime`, `joinUrl` (4) | Explicit Lead WA opt-in + not opted out/suppressed | **Keep on WANotifier** |
-| 8 | `crestline_reminder_final_lead` | Utility | `scheduleBookingReminders()` / `GET /api/cron/run` | `eventStartUtc - 60m` (expires `eventStartUtc`) | `leadName`, `eventDate`, `eventTime`, `joinUrl` (4) | Explicit Lead WA opt-in + not opted out/suppressed | **Keep on WANotifier** |
-| L1 | `booking_confirmed` *(legacy rollback)* | Utility | Legacy fallback | Manual/rollback only | `recipientName`, `sessionTimeLabel`, `actionUrl` (3) | Explicit Lead WA opt-in + not opted out/suppressed | Optional legacy Lead fallback |
-| L2 | `video_dropoff_nudge` *(legacy rollback)* | Marketing | Legacy fallback | Manual/rollback only | `leadName`, `resumeUrl` (2) | Explicit Lead WA opt-in + not opted out/suppressed | Optional legacy Lead fallback |
-| L3 | `session_reminder` *(legacy rollback)* | Utility | Legacy fallback | Manual/rollback only | `recipientName`, `sessionTimeLabel`, `joinUrl` (3) | Explicit Lead WA opt-in + not opted out/suppressed | Optional legacy Lead fallback |
+| 1 | `funnel_link_reply` | Utility | Inbound WhatsApp (`POST /api/webhooks/wanotifier`) | Immediate reply within 24h user-initiated chat | `recipientName`, `trackedUrl` (2) | Opt-out / suppression check (no web form opt-in required) | **Active (Meta-approved)** |
+| 2 | `crestline_nudge_01_gentle` | Marketing | `scheduleLeadNudgeSequence()` / `GET /api/cron/run` | `nudge_anchor_at + 30m` (expires `+24h`) | `firstName`, `resumeUrl` (2) | Explicit Lead WA opt-in + not opted out/suppressed | **Active (Meta-approved)** |
+| 3 | `crestline_nudge_02_interest` | Marketing | `scheduleLeadNudgeSequence()` / `GET /api/cron/run` | `nudge_anchor_at + 24h` (expires `+48h`) | `firstName`, `resumeUrl` (2) | Explicit Lead WA opt-in + not opted out/suppressed | **Active (Meta-approved)** |
+| 4 | `crestline_nudge_03_action` | Marketing | `scheduleLeadNudgeSequence()` / `GET /api/cron/run` | `nudge_anchor_at + 48h` (expires `+72h`) | `firstName`, `resumeUrl` (2) | Explicit Lead WA opt-in + not opted out/suppressed | **Active (Meta-approved)** |
+| 5 | `crestline_booking_confirmation_lead` | Utility | `handlePostBookingNotifications()` (`/api/webhooks/cal-id`, `/api/webinar/register`, `/api/webinar-register`, `/api/webinars/register`, `/api/webinar-webhook` reschedule) | Immediate on booking and on genuine reschedule (idempotent per `resched:<startEpochSec>`) | `leadName`, `eventDate`, `eventTime`, `venueOrMode`, `joinUrl` (5) | Explicit Lead WA opt-in + not opted out/suppressed | **Active (Meta-approved)** |
+| 6 | `crestline_reminder_booking` | Utility | `scheduleBookingReminders()` / `GET /api/cron/run` | 09:00 AM IST on `D+1, D+3, D+5...` when `calendarDaysBefore > 2` (expires `min(eventStart, 12:00 IST)`) | `leadName`, `eventDate`, `eventTime`, `joinUrl` (4) | Explicit Lead WA opt-in + not opted out/suppressed | **Active (Meta-approved)** |
+| 7 | `crestline_reminder_event_day` | Utility | `scheduleBookingReminders()` / `GET /api/cron/run` | 09:00 AM IST on event date (booked before 09:00 IST; skipped if preceding-day morning sent) | `leadName`, `eventDate`, `eventTime`, `joinUrl` (4) | Explicit Lead WA opt-in + not opted out/suppressed | **Active (Meta-approved)** |
+| 8 | `crestline_reminder_final_lead` | Utility | `scheduleBookingReminders()` / `GET /api/cron/run` | `eventStartUtc - 60m` (expires `eventStartUtc`) | `leadName`, `eventDate`, `eventTime`, `joinUrl` (4) | Explicit Lead WA opt-in + not opted out/suppressed | **Active (Meta-approved)** |
 
-**Existing Lead-facing business logic preserved unchanged:**
+> *Historical Note:* Retired legacy campaign names (`booking_confirmed`, `video_dropoff_nudge`, `session_reminder`) and `POST /api/webhooks/aisensy` are permanently removed from the active WANotifier contract (no rollback provider).
+
+**Current Lead-facing booking, reminder, and rescheduling behavior:**
 - `leads.nudge_anchor_at` preservation across duplicate submissions within 72h.
 - Immediate cancellation of pending nudges on booking (`cancelPendingLeadNudges()`).
 - Late-cron supersession (`superseded_by_later_stage`) & 72h expiry (`nudge_sequence_expired`).
 - IST `Asia/Kolkata` calendar-day rules (`D > 2` alternate-day 09:00 AM IST, event-day 09:00 AM IST, max 1 morning reminder per Lead per IST day, final 60-min reminder).
-- Reschedule and cancellation reconciliation for both Cal ID and Webinar.gg.
-- Static Webinar.gg slots (`slot_1` / `slot_2`) still lack timestamps / `webinar_registrations` rows and do not schedule cron reminders (unchanged existing limitation).
+- **Static Webinar.gg booking resolution (`POST /api/webinar/register` / `/api/webinar-register`):** Resolves authoritative `startUtc` from the Webinar.gg invite response or `GET /webinar/:id` (`fetchWebinarOccurrenceMetadata()` in `server/webinarGg.ts`). When resolved, formats `eventDate` and `eventTime` separately in IST, upserts `webinar_registrations`, and schedules the approved reminder cadence. When authoritative timestamp data is unavailable, never invents a timestamp, skips `webinar_registrations` upsert and reminder scheduling, and uses separate non-duplicated fallback/TBD labels (`resolveBookingDateTimeLabels()` in `server/notificationScheduler.ts`). Option A (`server/webinar.ts`) likewise never fabricates `new Date().toISOString()`.
+- **Reschedule & cancellation reconciliation (Cal ID & Webinar.gg):** Genuine Webinar.gg start-time changes (via `POST /api/webinar-webhook` `webinar.rescheduled`/`webinar.updated`, `POST /api/webinar/register`, or `POST /api/webinars/register`) cancel outdated Lead reminders (and superseded DL T-60m reminders when 0 confirmed registrations remain at the old start time), update `webinar_registrations`, trigger a fresh booking confirmation for eligible opted-in Leads (idempotent via `:resched:<startEpochSec>`), and schedule replacement reminders. Duplicate webhooks or duplicate registrations with an unchanged `webinar_start_utc` are ignored without cancelling reminders or sending duplicate confirmations.
 
 ### 2.2 Downline Leader (DL) Workflows (Target Channel: **Dedicated Telegram Bot — Exclusive**)
 
@@ -531,6 +530,6 @@ Follows existing uppercase `PREFIX_PURPOSE` convention (matching `WANOTIFIER_*`,
 5. **DL `downline_lead_alert` / booking PII on Telegram:** Confirm that sharing `participantName`, `participantMobile`, and `participantEmail` with the verified responsible DL in a private Telegram chat complies with your privacy notice / DPDP Act obligations (reminder `crestline_reminder_final_dl` remains zero-PII).
 6. **Legacy `video_dropoff_nudge` / `booking_confirmed` / `session_reminder`:** Should the 3 legacy Lead fallback workflows remain configured on WANotifier for rollback, or be removed once the 8 Phase 1 Lead workflows are live?
 7. **Unverified DL alert handling:** When a lead is assigned to an active DL who has **not yet verified Telegram**, should Crestline silently skip the DL alert (logging `suppressed_unverified_telegram`), or also surface an alert badge in `/admin`?
-8. **Static Webinar.gg slots (`slot_1` / `slot_2`):** Confirm whether static slots can remain without cron reminders or should be deprecated in favor of dynamic `WEBINAR_GG_SERIES_ID` occurrences.
+8. **Static Webinar.gg slots (`slot_1` / `slot_2`):** *(Resolved 2026-12-21)* Static registrations now resolve authoritative Webinar.gg `startUtc` metadata (`GET /webinar/:id`) whenever available to format IST date/time separately and schedule approved reminders; when unavailable, no timestamp is invented and no reminders are scheduled.
 9. **Database schema naming:** Prefer extending `whatsapp_outbound_jobs` & `whatsapp_message_logs` in place with a `channel` column (lowest migration risk) or creating new `notification_outbound_jobs` / `notification_message_logs` tables?
 10. **Non-prod WANotifier/Telegram webhook secret policy:** Confirm staging should also fail closed (`503`) if webhook secrets are unset, matching production.

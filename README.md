@@ -38,8 +38,11 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 │   ├── wanotifierWebhook.ts        # HMAC-verified WANotifier inbound webhook handler
 │   ├── webhookUtils.ts             # Shared webhook parsing, URL & opt-out keyword utilities
 │   ├── notificationJobs.ts         # Channel-aware durable outbound job queue (whatsapp | telegram)
-│   ├── notificationScheduler.ts    # IST reminder scheduling, nudge sequence & DL Telegram routing
+│   ├── notificationScheduler.ts    # IST reminder scheduling, nudge sequence, reschedule & DL Telegram routing
 │   ├── cronJobs.ts                 # Scheduled nudge, reminder & retry processor
+│   ├── telegram*.ts                # Dedicated DL Telegram Bot API client, config, verification & webhook
+│   ├── webinarGg.ts                # Webinar.gg REST API v1 client (series occurrences, metadata, join token, invite)
+│   ├── webinar.ts                  # Option A Webinar.gg routes & attendance/cancel/reschedule webhook handler
 │   ├── wanotifierConfigValidator.ts# Lead-only WANotifier env validator
 │   ├── auth.ts                     # Admin passcode setup/login (scrypt) & HMAC-SHA256 Bearer token middleware
 │   └── analytics.ts                # Campaign KPI aggregation, retention curve, ASL demographics, downline outcomes
@@ -90,7 +93,7 @@ cp .env.example .env
 | `ADMIN_PASSCODE` | Passcode for `/admin` and `/api/admin/*` | If unset, `/admin` offers a one-time first-run passcode setup stored in `admin_auth` |
 | `SESSION_SECRET` | HMAC secret for admin Bearer tokens | Ephemeral random key if unset (tokens reset on restart) |
 | `WANOTIFIER_*` | Exclusive Lead WhatsApp webhook URLs (8 workflows), `WANOTIFIER_PAYLOAD_MODE`, `WANOTIFIER_WEBHOOK_SECRET`, param counts | Server-only; AiSensy is permanently retired on this branch |
-| `TELEGRAM_*` | Reserved DL Telegram bot credentials (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED`) | Exclusive DL channel (Telegram bot implementation pending Phase 3) |
+| `TELEGRAM_*` | DL Telegram bot credentials (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED`) | Exclusive DL channel (3 workflows; staging verification complete) |
 | `CRON_SECRET` | Required shared secret for `GET /api/cron/run` | Send in `x-cron-secret` or `?secret=` |
 | `CAL_ID_WEBHOOK_SECRET` | Optional shared secret checked on `/api/webhooks/cal-id` | `x-cal-id-secret` or `x-webhook-secret` header |
 | `FUNNEL_VIDEO_URL` | Default Step 2 YouTube video URL | Overridden by `/admin` Settings |
@@ -135,10 +138,11 @@ After the first deploy, verify `https://<your-service>.onrender.com/api/health` 
 
 - `GET /api/config` — Returns effective public funnel settings (SQLite `app_meta` overrides env defaults).
 - `POST /api/telemetry` — Records `funnel_sessions` and idempotent `telemetry_events` (`lpv`, `form_submit`, `video_start`, `milestone_10`–`milestone_100`, `cta_unlock`, `booking_click`). Computes `is_scrubber`.
-- `POST /api/lead` (alias `POST /api/leads`) — Validates and saves the lead, resolves Priority 1 sponsor lock, and queues a DL alert exclusively on the Telegram channel (pending Phase 3 bot implementation; never routed over WhatsApp).
+- `POST /api/lead` (alias `POST /api/leads`) — Validates and saves the lead, resolves Priority 1 sponsor lock, and queues a DL alert (`downline_lead_alert`) exclusively on the Telegram channel (never routed over WhatsApp).
 - `POST /api/webhooks/wanotifier` — Signed (`WANOTIFIER_WEBHOOK_SECRET`, fails closed `503` when unset) inbound WhatsApp handler that parses `[Ref:...]` / `STOP` / `START` and replies with a tracked funnel link through WANotifier. (Legacy `POST /api/webhooks/aisensy` is permanently removed.)
-- `POST /api/webhooks/cal-id` — Matches a Cal ID booking to a lead, stores any supplied appointment start/join URL, and sends a booking template. Configure `CAL_ID_WEBHOOK_SECRET` when Cal ID can send a shared-secret header.
-- `GET /api/cron/run` — Secured by `CRON_SECRET`; sends one-time drop-off nudges and scheduled 24h/1h reminders. Invoke it from an external cron service every five minutes. Webinar reminders require a known scheduled start time.
+- `POST /api/webhooks/cal-id` — Matches a Cal ID booking to a lead, stores any supplied appointment start/join URL, and sends Lead WANotifier + DL Telegram confirmations (fresh idempotent confirmation on reschedule).
+- `POST /api/webinar-webhook` — Raw-body HMAC-verified Webinar.gg webhook handling `webinar.attendance.ready`, `webinar.cancelled`/`webinar.canceled`, and `webinar.rescheduled`/`webinar.updated` (skips unchanged start times; on genuine reschedule, replaces reminders and triggers a fresh idempotent confirmation).
+- `GET /api/cron/run` — Secured by `CRON_SECRET`; runs the 3-stage Lead nudge sequence (`30m`, `24h`, `48h`) and scheduled booking reminders (alternate-day 9:00 AM IST early reminders when booked >2 calendar days before the event, event-day 9:00 AM IST reminder, and final 60-minute Lead + DL Telegram reminders). Invoke every five minutes. Dynamic and static Webinar.gg bookings schedule reminders only when an authoritative start timestamp is resolved.
 - `GET /api/downlines/validate-member/:memberId` — Checks whether a 12-digit member ID belongs to an active downline without returning roster details.
 
 ### Protected Admin Endpoints (`Authorization: Bearer <token>`)

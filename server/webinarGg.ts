@@ -5,6 +5,126 @@ export interface WebinarSeriesOccurrence {
   url: string;
 }
 
+export interface WebinarOccurrenceMetadata {
+  webinarId: string;
+  title: string;
+  startUtc: string | null;
+  timezone: string | null;
+  url: string | null;
+}
+
+const WEBINAR_DATE_FIELD_KEYS = [
+  'dateTime',
+  'date',
+  'startTime',
+  'start_time',
+  'scheduledAt',
+  'scheduled_at',
+] as const;
+
+function readNonEmptyStringField(obj: Record<string, unknown>, keys: readonly string[]): string {
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Extracts an authoritative ISO UTC start timestamp from a Webinar.gg payload.
+ * Returns null when no valid timestamp is present — never invents a fallback time.
+ */
+export function extractWebinarStartUtc(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const root = payload as Record<string, unknown>;
+  const dataObj =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : null;
+  const rootWebinar =
+    root.webinar && typeof root.webinar === 'object' && !Array.isArray(root.webinar)
+      ? (root.webinar as Record<string, unknown>)
+      : null;
+  const dataWebinar =
+    dataObj?.webinar && typeof dataObj.webinar === 'object' && !Array.isArray(dataObj.webinar)
+      ? (dataObj.webinar as Record<string, unknown>)
+      : null;
+
+  for (const source of [dataWebinar, rootWebinar, dataObj, root]) {
+    if (!source) continue;
+    const rawDate = readNonEmptyStringField(source, WEBINAR_DATE_FIELD_KEYS);
+    if (!rawDate) continue;
+    const parsedMs = Date.parse(rawDate);
+    if (Number.isFinite(parsedMs)) {
+      return new Date(parsedMs).toISOString();
+    }
+  }
+  return null;
+}
+
+/**
+ * Fetches authoritative metadata for a single Webinar.gg occurrence (`GET /webinar/:id`).
+ * Never invents an event timestamp: `startUtc` is `null` if upstream omits or invalidates it.
+ */
+export async function fetchWebinarOccurrenceMetadata(
+  webinarId: string,
+  options: {
+    fetchImpl?: typeof fetch;
+    token?: string;
+    apiBase?: string;
+  } = {}
+): Promise<WebinarOccurrenceMetadata | null> {
+  const cleanId = webinarId.trim();
+  if (!isValidWebinarOccurrenceId(cleanId)) return null;
+
+  const token = (options.token ?? getWebinarGgToken()).trim();
+  if (!token) return null;
+
+  const apiBase = (
+    options.apiBase ||
+    process.env.WEBINAR_GG_API_BASE ||
+    WEBINAR_API_BASE
+  ).replace(/\/+$/, '');
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const res = await fetchFn(`${apiBase}/webinar/${encodeURIComponent(cleanId)}`, {
+      headers: buildHeaders(token),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+
+    const payload = (await res.json()) as Record<string, unknown>;
+    const dataObj =
+      payload?.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+        ? (payload.data as Record<string, unknown>)
+        : payload;
+    const sourceObj = dataObj && typeof dataObj === 'object' ? dataObj : {};
+
+    const title = readNonEmptyStringField(sourceObj, ['title', 'name']) || 'Live Training Webinar';
+    const startUtc = extractWebinarStartUtc(payload);
+    const timezone = readNonEmptyStringField(sourceObj, ['timezone']) || null;
+    const rawUrl = readNonEmptyStringField(sourceObj, ['url', 'registrationUrl', 'joinUrl']);
+    const url = rawUrl && /^https?:\/\//i.test(rawUrl) ? rawUrl : null;
+
+    return {
+      webinarId: cleanId,
+      title,
+      startUtc,
+      timezone,
+      url,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface RawSeriesResponse {
   success?: boolean;
   error?: unknown;

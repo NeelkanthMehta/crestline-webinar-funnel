@@ -1048,6 +1048,38 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         const reg = webinarRegs.find((r) => r.id === Number(params[0]));
         return { rows: reg ? ([reg] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
       }
+      if (/SELECT COUNT\(DISTINCT wr\.id\)::int AS remaining_at_start\s+FROM webinar_registrations wr/i.test(text)) {
+        const webinarId = String(params[0]);
+        const dlId = Number(params[1]);
+        const targetStartMs = Date.parse(String(params[2]));
+        const count = webinarRegs.filter((r) => {
+          if (r.webinar_id !== webinarId || r.status !== 'confirmed' || r.cancelled_at) return false;
+          if (Date.parse(r.webinar_start_utc) !== targetStartMs) return false;
+          const lead = leads.find((l) => l.id === r.lead_id);
+          return lead?.assigned_downline_id === dlId && !lead.booking_cancelled_at;
+        }).length;
+        return { rows: [{ remaining_at_start: count }] as unknown as T[], rowCount: 1 };
+      }
+      if (/WHERE downline_id = \$1\s+AND workflow = 'crestline_reminder_final_dl'\s+AND job_key = \$2/i.test(text)) {
+        const dlId = Number(params[0]);
+        const jobKey = String(params[1]);
+        const ids: Array<{ id: number }> = [];
+        for (const job of jobs) {
+          if (
+            job.downline_id === dlId &&
+            job.workflow === 'crestline_reminder_final_dl' &&
+            job.job_key === jobKey &&
+            ['pending', 'failed_retryable', 'blocked_provider_unavailable'].includes(job.status)
+          ) {
+            job.status = 'cancelled';
+            job.cancelled_at = isoNow();
+            job.cancel_reason = 'webinar_rescheduled';
+            job.locked_at = null;
+            ids.push({ id: job.id });
+          }
+        }
+        return { rows: ids as unknown as T[], rowCount: ids.length };
+      }
       if (/SELECT COUNT\(DISTINCT wr\.id\)::int AS count\s+FROM webinar_registrations wr/i.test(text)) {
         const webinarId = String(params[0]);
         const dlId = Number(params[1]);
