@@ -52,6 +52,7 @@ import {
   isSubstantiveTelemetryEngagement,
   updateLeadLastMeaningfulInteraction,
 } from './server/privacyInteraction.ts';
+import { verifyPrivacyStage3AReadiness } from './server/privacySchemaCheck.ts';
 import {
   getTelegramConfigSummary,
   logTelegramConfigStatus,
@@ -270,6 +271,8 @@ const VALID_TELEMETRY_EVENTS = new Set([
 ]);
 
 async function startServer() {
+  // Fail closed BEFORE any schema mutations or accepting requests (no env bypass).
+  await verifyPrivacyStage3AReadiness();
   await initDb();
   logTelegramConfigStatus();
 

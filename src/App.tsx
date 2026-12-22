@@ -11,7 +11,7 @@ import {
   resolvePersistedUrlContext,
 } from './lib/funnel';
 import ProspectFunnel from './pages/ProspectFunnel';
-import PrivacyNotice from './pages/PrivacyNotice';
+import PrivacyNotice, { PRIVACY_NOTICE_PUBLICATION_STATE } from './pages/PrivacyNotice';
 import AdminDashboard, { type AdminTab } from './pages/AdminDashboard';
 
 export default function App() {
@@ -174,6 +174,20 @@ export default function App() {
                 className="font-bold text-[var(--color-text-primary)] no-underline hover:underline hover:underline-offset-4 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-brand-black)] focus-visible:outline-offset-2 transition-colors duration-150"
               >
                 Campaign Analytics
+              </a>
+              <span aria-hidden="true" className="text-[var(--color-text-primary)]/45">·</span>
+              <a
+                href="/privacy"
+                aria-current={isPrivacyRoute ? 'page' : undefined}
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/privacy');
+                }}
+                className="font-bold text-[var(--color-text-primary)] no-underline hover:underline hover:underline-offset-4 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-brand-black)] focus-visible:outline-offset-2 transition-colors duration-150"
+              >
+                {PRIVACY_NOTICE_PUBLICATION_STATE === 'draft_pending_approval'
+                  ? 'Privacy Notice (Draft)'
+                  : 'Privacy Notice'}
               </a>
             </div>
           </div>

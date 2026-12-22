@@ -6,19 +6,20 @@ import {
 import {
   PRIVACY_STAGE3A_LOCK_TIMEOUT_MS,
   PRIVACY_STAGE3A_STATEMENT_TIMEOUT_MS,
-  inspectPrivacyStage3ASchema,
 } from '../server/privacyStagingRunner.ts';
+import { inspectPrivacyStage3ASchema } from '../server/privacySchemaCheck.ts';
 
 /**
- * Privacy Stage 3A additive PostgreSQL migration.
- * Shares DDL with `server/db.ts` (`initDb()`) and `scripts/validate-privacy-staging.ts`
- * via `server/privacyMigration.ts`.
+ * Explicit Privacy Stage 3A additive PostgreSQL migration.
+ * Shares DDL with `scripts/validate-privacy-staging.ts` via `server/privacyMigration.ts`.
+ * `server/db.ts` (`initDb()`) does NOT execute this DDL automatically on startup.
  *
  * WARNING: Targets `DATABASE_URL` directly. Do NOT use for staging.
  * For staging validation against `STAGING_DATABASE_URL`, use:
  *   npm run db:privacy:staging:inspect
  *   npm run db:privacy:staging:migrate   (requires ALLOW_PRIVACY_STAGE3A_STAGING_MIGRATION=true)
  *   npm run db:privacy:staging:verify
+ *   npm run db:privacy:staging:integrity (requires ALLOW_PRIVACY_STAGE3A_STAGING_INTEGRITY_TESTS=true)
  */
 async function main() {
   console.log('Running Crestline Privacy Stage 3A additive schema migration...');

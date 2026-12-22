@@ -5,6 +5,13 @@ interface PrivacyNoticeProps {
   onNavigate?: (targetUrl: string) => void;
 }
 
+export type PrivacyNoticePublicationState =
+  | 'draft_pending_approval'
+  | 'approved_for_production';
+
+export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =
+  'draft_pending_approval';
+
 const OPERATOR_NAME = 'Rajiv Arvind Mehta';
 const CONTACT_EMAIL = 'rajivmehta.forever@gmail.com';
 const POLICY_APPROVAL_DATE = '22 December 2026';
@@ -23,13 +30,45 @@ const SECTIONS = [
 ] as const;
 
 export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
+  const isDraft = PRIVACY_NOTICE_PUBLICATION_STATE !== 'approved_for_production';
+
   useEffect(() => {
     const previousTitle = document.title;
-    document.title = 'Privacy Notice — Crestline';
+    document.title = isDraft
+      ? 'Privacy Notice (Draft) — Crestline'
+      : 'Privacy Notice — Crestline';
+
+    // Search-engine directive only — NOT an access control.
+    let createdRobotsMeta: HTMLMetaElement | null = null;
+    let previousRobotsContent: string | null = null;
+    let existingRobotsMeta: HTMLMetaElement | null = null;
+
+    if (isDraft) {
+      existingRobotsMeta = document.querySelector<HTMLMetaElement>('meta[name="robots"]');
+      if (existingRobotsMeta) {
+        previousRobotsContent = existingRobotsMeta.getAttribute('content');
+        existingRobotsMeta.setAttribute('content', 'noindex, nofollow');
+      } else {
+        createdRobotsMeta = document.createElement('meta');
+        createdRobotsMeta.setAttribute('name', 'robots');
+        createdRobotsMeta.setAttribute('content', 'noindex, nofollow');
+        document.head.appendChild(createdRobotsMeta);
+      }
+    }
+
     return () => {
       document.title = previousTitle;
+      if (createdRobotsMeta && createdRobotsMeta.parentNode) {
+        createdRobotsMeta.parentNode.removeChild(createdRobotsMeta);
+      } else if (existingRobotsMeta) {
+        if (previousRobotsContent === null) {
+          existingRobotsMeta.removeAttribute('content');
+        } else {
+          existingRobotsMeta.setAttribute('content', previousRobotsContent);
+        }
+      }
     };
-  }, []);
+  }, [isDraft]);
 
   const handleBackClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (!onNavigate) return;
@@ -50,13 +89,50 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
         </a>
       </div>
 
+      {isDraft && (
+        <aside
+          role="status"
+          aria-live="polite"
+          aria-labelledby="privacy-draft-banner-heading"
+          className="mb-6 border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-gold)]/20 rounded-none p-4 sm:p-5 space-y-2 text-sm text-[var(--color-text-primary)]"
+        >
+          <p
+            id="privacy-draft-banner-heading"
+            className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-text-primary)]"
+          >
+            Draft Privacy Notice — Pending Final Publication Approval
+          </p>
+          <p className="leading-[1.5]">
+            This Privacy Notice is a draft preview and has <strong>not</strong> yet been approved as
+            a final effective notice. Do not treat the policy approval date below as a final
+            effective date.
+          </p>
+          <ul className="list-disc pl-5 space-y-1 leading-[1.5]">
+            <li>
+              <strong>Currently active controls:</strong> voluntary, unchecked-by-default WhatsApp
+              consent, immediate <code>STOP</code> opt-out suppression, non-reactivation on web
+              re-registration, and role-isolated messaging safeguards.
+            </li>
+            <li>
+              <strong>Planned but not yet operational:</strong> automated or manual retention
+              enforcement workflows, permanent hard-deletion execution, and keyed HMAC-SHA256
+              suppression migration are under staged development and are not live yet.
+            </li>
+          </ul>
+          <p className="text-xs text-[var(--color-text-secondary)]">
+            This page is marked <code>noindex, nofollow</code> while in draft status (a
+            search-engine indexing directive only, not an access control).
+          </p>
+        </aside>
+      )}
+
       <article
         className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-6 sm:p-10 space-y-8"
         aria-labelledby="privacy-notice-heading"
       >
         <header className="border-b border-[var(--color-border-hairline)] pb-6 space-y-4">
           <p className="text-xs font-bold uppercase tracking-[0.1em] text-[var(--color-accent-teal)]">
-            Privacy &amp; Data Notice
+            {isDraft ? 'Privacy & Data Notice — Draft Preview' : 'Privacy & Data Notice'}
           </p>
           <h1
             id="privacy-notice-heading"
@@ -76,7 +152,9 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             </div>
             <div>
               <dt className="text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
-                Policy approval date
+                {isDraft
+                  ? 'Policy approval date (draft — not final effective date)'
+                  : 'Policy approval date'}
               </dt>
               <dd className="mt-0.5 font-semibold text-[var(--color-text-primary)]">
                 {POLICY_APPROVAL_DATE}

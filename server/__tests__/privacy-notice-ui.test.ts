@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { evaluatePrivacyNoticeReleaseReadiness } from '../../scripts/check-privacy-notice-release.ts';
 
 const ROOT = process.cwd();
 
@@ -9,8 +11,11 @@ function readProjectFile(relativePath: string): string {
   return fs.readFileSync(path.join(ROOT, relativePath), 'utf8');
 }
 
-describe('Privacy Notice Stage 1 UI & consent interface', () => {
-  it('renders approved operator details and all 10 sections on the public /privacy page without invented claims', () => {
+describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and release-gate checks', () => {
+  // NOTE: These are source-level and CLI script checks only — they do NOT verify
+  // rendered browser DOM focus order, visual contrast, or live tab navigation.
+
+  it('preserves approved Stage 1 operator details and all 10 sections without invented or misleading claims', () => {
     const source = readProjectFile('src/pages/PrivacyNotice.tsx');
 
     // Approved operator details
@@ -40,20 +45,138 @@ describe('Privacy Notice Stage 1 UI & consent interface', () => {
     assert.ok(source.includes('Your name, age, gender, mobile number, email address and location information'));
     assert.ok(source.includes('video playback, application hosting and database services'));
 
-    // No retired providers or unverified automation/legal claims
+    // No retired providers or unverified automation/legal/operational claims
     assert.equal(/aisensy/i.test(source), false, 'Must not reference retired AiSensy');
     assert.equal(/automatic(?:ally)?\s+(?:delete|deleted|deletion|erased|purged)/i.test(source), false);
+    assert.equal(
+      /(?:permanent\s+(?:hard[- ]?)?(?:erasure|deletion)|hmac(?:-sha256)?\s+suppression)\s+(?:is|are)\s+(?:now\s+)?(?:live|operational|active|enabled)/i.test(
+        source
+      ),
+      false,
+      'Must not claim permanent erasure or HMAC suppression is already operational'
+    );
     assert.equal(/registered\s+office|cin\s*:|gstin/i.test(source), false);
     assert.equal(/TODO|TBD|PLACEHOLDER|\[insert/i.test(source), false);
   });
 
-  it('mounts /privacy publicly in App.tsx without admin auth or partner redirect interference', () => {
+  it('enforces draft_pending_approval publication state, draft banner, and non-final date label', () => {
+    const source = readProjectFile('src/pages/PrivacyNotice.tsx');
+
+    assert.match(
+      source,
+      /export type PrivacyNoticePublicationState =\s*\|\s*'draft_pending_approval'\s*\|\s*'approved_for_production';/
+    );
+    assert.match(
+      source,
+      /export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\s*'draft_pending_approval';/
+    );
+
+    // Accessible draft banner distinguishing active controls vs planned/unimplemented controls
+    assert.ok(source.includes('role="status"'));
+    assert.ok(source.includes('aria-live="polite"'));
+    assert.ok(source.includes('Draft Privacy Notice — Pending Final Publication Approval'));
+    assert.ok(source.includes('Currently active controls:'));
+    assert.ok(source.includes('Planned but not yet operational:'));
+    assert.ok(source.includes('not live yet'));
+
+    // Policy approval date is NOT presented as the final effective date while in draft
+    assert.ok(source.includes('Policy approval date (draft — not final effective date)'));
+    assert.ok(source.includes('Do not treat the policy approval date below as a final'));
+    assert.equal(/>\s*Effective date\s*</i.test(source), false);
+    assert.equal(/\b(?:is|now)\s+effective\b/i.test(source), false);
+  });
+
+  it('applies noindex, nofollow meta handling in draft mode with cleanup and explicit non-access-control notice', () => {
+    const source = readProjectFile('src/pages/PrivacyNotice.tsx');
+
+    assert.ok(source.includes("document.querySelector<HTMLMetaElement>('meta[name=\"robots\"]')"));
+    assert.ok(source.includes("setAttribute('content', 'noindex, nofollow')"));
+    assert.ok(source.includes('createdRobotsMeta.parentNode.removeChild(createdRobotsMeta)'));
+    assert.ok(source.includes('existingRobotsMeta.setAttribute(\'content\', previousRobotsContent)'));
+    assert.ok(source.includes('existingRobotsMeta.removeAttribute(\'content\')'));
+    assert.ok(source.includes('not an access control'));
+  });
+
+  it('fails the standalone production publication-readiness check while in draft mode', () => {
+    const source = readProjectFile('src/pages/PrivacyNotice.tsx');
+
+    const currentCheck = evaluatePrivacyNoticeReleaseReadiness(source);
+    assert.equal(currentCheck.ready, false);
+    assert.equal(currentCheck.publicationState, 'draft_pending_approval');
+    assert.equal(currentCheck.enforcementMode, 'manual_standalone_gate');
+    assert.ok(currentCheck.errors.some((e) => e.includes('draft_pending_approval')));
+
+    // Missing or invalid state must fail closed
+    const missingCheck = evaluatePrivacyNoticeReleaseReadiness('export default function PrivacyNotice() {}');
+    assert.equal(missingCheck.ready, false);
+    assert.equal(missingCheck.publicationState, null);
+
+    // Simulated misleading claim must fail even if marked approved_for_production
+    const misleadingApproved = source
+      .replace("'draft_pending_approval'", "'approved_for_production'")
+      .concat('\n// Permanent erasure is now live.\n');
+    const misleadingCheck = evaluatePrivacyNoticeReleaseReadiness(misleadingApproved);
+    assert.equal(misleadingCheck.ready, false);
+    assert.ok(misleadingCheck.errors.some((e) => e.includes('falsely claims')));
+
+    // Simulated clean approved state passes
+    const cleanApproved = source.replace(
+      "export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'draft_pending_approval';",
+      "export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'approved_for_production';"
+    );
+    const approvedCheck = evaluatePrivacyNoticeReleaseReadiness(cleanApproved);
+    assert.equal(approvedCheck.ready, true);
+    assert.equal(approvedCheck.publicationState, 'approved_for_production');
+
+    // Execute the actual standalone CLI gate and verify exit code 1 while draft
+    let exitCode = 0;
+    try {
+      execFileSync(
+        process.execPath,
+        [path.join(ROOT, 'scripts/check-privacy-notice-release.ts')],
+        { cwd: ROOT, stdio: 'pipe' }
+      );
+    } catch (err) {
+      exitCode = (err as { status?: number }).status ?? 1;
+    }
+    assert.equal(exitCode, 1, 'Standalone release gate must exit non-zero while in draft status');
+
+    // Confirm release gate is NOT hooked into vite build (normal dev/staging builds stay unblocked)
+    const pkg = JSON.parse(readProjectFile('package.json')) as { scripts: Record<string, string> };
+    assert.equal(pkg.scripts['privacy:check-release'], 'tsx scripts/check-privacy-notice-release.ts');
+    assert.equal(pkg.scripts.build.includes('check-privacy-notice-release'), false);
+  });
+
+  it('mounts /privacy publicly in App.tsx with footer link and without admin auth or partner redirect interference', () => {
     const appSource = readProjectFile('src/App.tsx');
 
-    assert.ok(appSource.includes("import PrivacyNotice from './pages/PrivacyNotice';"));
+    assert.ok(
+      appSource.includes(
+        "import PrivacyNotice, { PRIVACY_NOTICE_PUBLICATION_STATE } from './pages/PrivacyNotice';"
+      )
+    );
     assert.ok(appSource.includes("const isPrivacyRoute = pathname === '/privacy' || pathname === '/privacy/';"));
-    assert.ok(appSource.includes('!isAdminRoute && !isPrivacyRoute && urlContext.mode === \'partner\''));
+    assert.ok(appSource.includes("!isAdminRoute && !isPrivacyRoute && urlContext.mode === 'partner'"));
     assert.ok(appSource.includes('<PrivacyNotice onNavigate={navigate} />'));
+
+    // Public footer preserves existing links and adds keyboard-accessible Privacy Notice link
+    const footerStart = appSource.indexOf('<footer');
+    assert.ok(footerStart > -1);
+    const footerSlice = appSource.slice(footerStart, appSource.indexOf('</footer>', footerStart));
+    assert.ok(footerSlice.includes('href="/"'));
+    assert.ok(footerSlice.includes('Prospect Funnel'));
+    assert.ok(footerSlice.includes('href="/admin"'));
+    assert.ok(footerSlice.includes('Campaign Analytics'));
+    assert.ok(footerSlice.includes('href="/privacy"'));
+    assert.ok(footerSlice.includes("navigate('/privacy')"));
+    assert.ok(footerSlice.includes("aria-current={isPrivacyRoute ? 'page' : undefined}"));
+    assert.ok(footerSlice.includes('focus-visible:outline-2'));
+    assert.ok(footerSlice.includes('Privacy Notice (Draft)'));
+    assert.ok(footerSlice.includes('PRIVACY_NOTICE_PUBLICATION_STATE === \'draft_pending_approval\''));
+
+    // Footer Privacy link does not reference admin actions or endpoints
+    const privacyLinkSlice = footerSlice.slice(footerSlice.indexOf('href="/privacy"'));
+    assert.equal(/\/api\/admin|delete|erasure|adminToken/i.test(privacyLinkSlice), false);
 
     // Express SPA fallback covers /privacy in production
     const serverSource = readProjectFile('server.ts');
@@ -61,7 +184,7 @@ describe('Privacy Notice Stage 1 UI & consent interface', () => {
     assert.ok(serverSource.includes("if (req.path.startsWith('/api/'))"));
   });
 
-  it('adds an accessible new-tab Privacy Notice link outside the optional unchecked consent checkbox label', () => {
+  it('keeps the optional unchecked consent checkbox separate from the Privacy Notice link and preserves consent constants', () => {
     const funnelSource = readProjectFile('src/pages/ProspectFunnel.tsx');
 
     // Consent remains unchecked by default and optional

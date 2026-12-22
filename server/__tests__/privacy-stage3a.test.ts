@@ -14,12 +14,19 @@ import {
   validateAuthoritativeTimestamp,
 } from '../privacyInteraction.ts';
 import {
-  PRIVACY_STAGE3A_MIGRATION_SQL,
-  PRIVACY_STAGE3A_REQUIRED_INDEXES,
+  CANONICAL_PRIVACY_AUDIT_FUNCTION_BODY,
+  PRIVACY_STAGE3A_HOLD_RELEASE_CONSTRAINT,
+  PRIVACY_STAGE3A_REQUIRED_CHECK_CONSTRAINTS,
+  PRIVACY_STAGE3A_REQUIRED_FOREIGN_KEYS,
+  PRIVACY_STAGE3A_REQUIRED_FUNCTION,
+  PRIVACY_STAGE3A_REQUIRED_INDEX_SPECS,
   PRIVACY_STAGE3A_REQUIRED_LEADS_COLUMNS,
   PRIVACY_STAGE3A_REQUIRED_TRIGGER,
+  PRIVACY_STAGE3A_REQUIRED_UNIQUE_CONSTRAINTS,
   PRIVACY_STAGE3A_TABLE_NAMES,
-} from '../privacyMigration.ts';
+  formatCanonicalEnumCheckDef,
+} from '../privacySchemaCheck.ts';
+import { PRIVACY_STAGE3A_MIGRATION_SQL } from '../privacyMigration.ts';
 import {
   buildReadOnlyRetentionSummary,
   evaluateLeadRetention,
@@ -36,10 +43,12 @@ import {
   type RetentionHoldSummary,
 } from '../privacyRetention.ts';
 import {
+  EXPECTED_STAGING_ENDPOINT_ID_ENV,
   parsePrivacyStagingRunnerMode,
   PRIVACY_STAGE3A_LOCK_TIMEOUT_MS,
   PRIVACY_STAGE3A_MIGRATION_OPT_IN_ENV,
   PRIVACY_STAGE3A_STATEMENT_TIMEOUT_MS,
+  PRODUCTION_DATABASE_ENDPOINT_ID_ENV,
   runPrivacyStage3AStagingValidation,
   validatePrivacyStagingDatabaseEnv,
 } from '../privacyStagingRunner.ts';
@@ -55,6 +64,12 @@ const PROD_POOLER_URL = `postgresql://neondb_owner:${PROD_SECRET}@ep-prod-branch
 const PROD_DIRECT_URL = `postgresql://neondb_owner:${PROD_SECRET}@ep-prod-branch-01.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
 const STAGING_POOLER_URL = `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
 const STAGING_DIRECT_URL = `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+const BASE_STAGING_ENV = {
+  DATABASE_URL: PROD_POOLER_URL,
+  STAGING_DATABASE_URL: STAGING_DIRECT_URL,
+  [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+  [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-staging-temp-02',
+};
 
 function makeMockRes() {
   let statusCode = 200;
@@ -773,29 +788,124 @@ describe('Privacy Stage 3A: migration isolation, timeouts, verification & idempo
               const rows =
                 options.verified || migrated
                   ? [
-                      { column_name: 'last_meaningful_interaction_at', data_type: 'timestamp with time zone' },
-                      { column_name: 'relationship_active', data_type: 'boolean' },
+                      {
+                        column_name: 'last_meaningful_interaction_at',
+                        data_type: 'timestamp with time zone',
+                        is_nullable: 'YES',
+                        column_default: null,
+                      },
+                      {
+                        column_name: 'relationship_active',
+                        data_type: 'boolean',
+                        is_nullable: 'NO',
+                        column_default: 'false',
+                      },
                     ]
                   : [];
               return { rows: rows as never[], rowCount: rows.length };
             }
-            if (/SELECT c\.confdeltype::text/i.test(sql)) {
-              return {
-                rows: [{ confdeltype: options.verified || migrated ? 'n' : 'a' }] as never[],
-                rowCount: 1,
-              };
-            }
-            if (/FROM pg_indexes/i.test(sql)) {
+            if (/c\.confdeltype::text/i.test(sql)) {
               const rows =
                 options.verified || migrated
-                  ? PRIVACY_STAGE3A_REQUIRED_INDEXES.map((idx) => ({ indexname: idx }))
+                  ? PRIVACY_STAGE3A_REQUIRED_FOREIGN_KEYS.map((fk) => ({
+                      table_name: fk.table,
+                      source_columns: [fk.column],
+                      ref_table_name: fk.refTable,
+                      ref_columns: [fk.refColumn],
+                      confdeltype: fk.expectedDeleteAction,
+                      confupdtype: fk.expectedUpdateAction,
+                      condeferrable: fk.expectedDeferrable,
+                      convalidated: true,
+                    }))
+                  : [];
+              return { rows: rows as never[], rowCount: rows.length };
+            }
+            if (/FROM pg_index i/i.test(sql)) {
+              const rows =
+                options.verified || migrated
+                  ? PRIVACY_STAGE3A_REQUIRED_INDEX_SPECS.map((spec) => ({
+                      index_name: spec.name,
+                      index_schema: 'public',
+                      table_schema: 'public',
+                      table_name: spec.table,
+                      access_method: spec.accessMethod,
+                      indisvalid: true,
+                      indisready: true,
+                      indislive: true,
+                      indisunique: spec.isUnique,
+                      indnatts: spec.keys.length,
+                      indnkeyatts: spec.keys.length,
+                      key_columns: [...spec.keys],
+                      predicate: spec.predicate,
+                    }))
+                  : [];
+              return { rows: rows as never[], rowCount: rows.length };
+            }
+            if (/c\.contype = 'u'/i.test(sql)) {
+              const rows =
+                options.verified || migrated
+                  ? PRIVACY_STAGE3A_REQUIRED_UNIQUE_CONSTRAINTS.map((u, idx) => ({
+                      conname: `uq_${idx}`,
+                      table_name: u.table,
+                      columns: [...u.columns],
+                      convalidated: true,
+                      indisvalid: true,
+                      indisready: true,
+                      indislive: true,
+                    }))
+                  : [];
+              return { rows: rows as never[], rowCount: rows.length };
+            }
+            if (/pg_get_constraintdef/i.test(sql)) {
+              const rows =
+                options.verified || migrated
+                  ? PRIVACY_STAGE3A_REQUIRED_CHECK_CONSTRAINTS.map((spec) => ({
+                      conname: spec.name ?? `chk_${spec.id}`,
+                      table_name: spec.table,
+                      convalidated: true,
+                      condef: spec.canonicalEnumCheck
+                        ? formatCanonicalEnumCheckDef(
+                            spec.canonicalEnumCheck.column,
+                            spec.canonicalEnumCheck.values
+                          )
+                        : spec.canonicalExpr!,
+                    }))
+                  : [];
+              return { rows: rows as never[], rowCount: rows.length };
+            }
+            if (/FROM pg_proc p/i.test(sql)) {
+              const rows =
+                options.verified || migrated
+                  ? [
+                      {
+                        proname: PRIVACY_STAGE3A_REQUIRED_FUNCTION,
+                        pronargs: 0,
+                        result_type: 'trigger',
+                        lang_name: 'plpgsql',
+                        prosecdef: false,
+                        provolatile: 'v',
+                        prosrc: CANONICAL_PRIVACY_AUDIT_FUNCTION_BODY,
+                      },
+                    ]
                   : [];
               return { rows: rows as never[], rowCount: rows.length };
             }
             if (/FROM pg_trigger/i.test(sql)) {
               const rows =
                 options.verified || migrated
-                  ? [{ trigger_name: PRIVACY_STAGE3A_REQUIRED_TRIGGER }]
+                  ? [
+                      {
+                        trigger_name: PRIVACY_STAGE3A_REQUIRED_TRIGGER,
+                        tgtype: 27,
+                        tgenabled: 'O',
+                        tgnargs: 0,
+                        tgqual: null,
+                        tgdeferrable: false,
+                        func_name: PRIVACY_STAGE3A_REQUIRED_FUNCTION,
+                        func_schema: 'public',
+                        func_nargs: 0,
+                      },
+                    ]
                   : [];
               return { rows: rows as never[], rowCount: rows.length };
             }
@@ -836,13 +946,24 @@ describe('Privacy Stage 3A: migration isolation, timeouts, verification & idempo
       /STAGING_DATABASE_URL is missing/
     );
     assert.throws(
-      () => validatePrivacyStagingDatabaseEnv({ STAGING_DATABASE_URL: STAGING_DIRECT_URL }, 'inspect'),
+      () =>
+        validatePrivacyStagingDatabaseEnv(
+          {
+            STAGING_DATABASE_URL: STAGING_DIRECT_URL,
+            [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-staging-temp-02',
+          },
+          'inspect'
+        ),
       /DATABASE_URL is not set/
     );
     assert.throws(
       () =>
         validatePrivacyStagingDatabaseEnv(
-          { DATABASE_URL: PROD_POOLER_URL, STAGING_DATABASE_URL: STAGING_POOLER_URL },
+          {
+            ...BASE_STAGING_ENV,
+            STAGING_DATABASE_URL: STAGING_POOLER_URL,
+          },
           'inspect'
         ),
       /direct \(non-pooler\)/
@@ -850,25 +971,29 @@ describe('Privacy Stage 3A: migration isolation, timeouts, verification & idempo
     assert.throws(
       () =>
         validatePrivacyStagingDatabaseEnv(
-          { DATABASE_URL: PROD_POOLER_URL, STAGING_DATABASE_URL: PROD_DIRECT_URL },
+          {
+            ...BASE_STAGING_ENV,
+            STAGING_DATABASE_URL: PROD_DIRECT_URL,
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+          },
           'inspect'
         ),
-      /same Neon endpoint ID/
+      /pinned production Neon endpoint ID/
     );
     assert.throws(
       () =>
         validatePrivacyStagingDatabaseEnv(
-          { DATABASE_URL: PROD_DIRECT_URL, STAGING_DATABASE_URL: PROD_DIRECT_URL },
+          {
+            ...BASE_STAGING_ENV,
+            DATABASE_URL: PROD_DIRECT_URL,
+            STAGING_DATABASE_URL: PROD_DIRECT_URL,
+          },
           'inspect'
         ),
-      /identical to DATABASE_URL/
+      /pinned production Neon endpoint ID|identical to DATABASE_URL/
     );
     assert.throws(
-      () =>
-        validatePrivacyStagingDatabaseEnv(
-          { DATABASE_URL: PROD_POOLER_URL, STAGING_DATABASE_URL: STAGING_DIRECT_URL },
-          'migrate'
-        ),
+      () => validatePrivacyStagingDatabaseEnv(BASE_STAGING_ENV, 'migrate'),
       new RegExp(PRIVACY_STAGE3A_MIGRATION_OPT_IN_ENV)
     );
     assert.equal(parsePrivacyStagingRunnerMode(['--mode=inspect']), 'inspect');
@@ -881,7 +1006,7 @@ describe('Privacy Stage 3A: migration isolation, timeouts, verification & idempo
     const inspectPool = makeMockPool({ verified: false });
     const inspectRes = await runPrivacyStage3AStagingValidation(
       'inspect',
-      { DATABASE_URL: PROD_POOLER_URL, STAGING_DATABASE_URL: STAGING_DIRECT_URL },
+      BASE_STAGING_ENV,
       { createPool: inspectPool.createPool, logger: { log: () => {}, error: () => {} } }
     );
     assert.equal(inspectRes.mode, 'inspect');
@@ -893,8 +1018,7 @@ describe('Privacy Stage 3A: migration isolation, timeouts, verification & idempo
     const migrateRes = await runPrivacyStage3AStagingValidation(
       'migrate',
       {
-        DATABASE_URL: PROD_POOLER_URL,
-        STAGING_DATABASE_URL: STAGING_DIRECT_URL,
+        ...BASE_STAGING_ENV,
         [PRIVACY_STAGE3A_MIGRATION_OPT_IN_ENV]: 'true',
       },
       {
@@ -925,8 +1049,7 @@ describe('Privacy Stage 3A: migration isolation, timeouts, verification & idempo
         runPrivacyStage3AStagingValidation(
           'migrate',
           {
-            DATABASE_URL: PROD_POOLER_URL,
-            STAGING_DATABASE_URL: STAGING_DIRECT_URL,
+            ...BASE_STAGING_ENV,
             [PRIVACY_STAGE3A_MIGRATION_OPT_IN_ENV]: 'true',
           },
           {
@@ -949,7 +1072,7 @@ describe('Privacy Stage 3A: migration isolation, timeouts, verification & idempo
     const verifyPool = makeMockPool({ verified: true });
     const verifyRes = await runPrivacyStage3AStagingValidation(
       'verify',
-      { DATABASE_URL: PROD_POOLER_URL, STAGING_DATABASE_URL: STAGING_DIRECT_URL },
+      BASE_STAGING_ENV,
       { createPool: verifyPool.createPool, logger: { log: () => {}, error: () => {} } }
     );
     assert.equal(verifyRes.mode, 'verify');
@@ -985,18 +1108,27 @@ describe('Privacy Stage 3A: migration isolation, timeouts, verification & idempo
       );
     }
 
-    // Verify parity across schema.sql and server/db.ts
+    // Verify schema.sql remains canonical complete schema AND initDb() EXCLUDES Stage 3A DDL (Stage 3A.2)
     for (const col of PRIVACY_STAGE3A_REQUIRED_LEADS_COLUMNS) {
       assert.ok(schemaSql.includes(col), `schema.sql missing ${col}`);
-      assert.ok(dbTs.includes(col), `server/db.ts missing ${col}`);
+      assert.equal(dbTs.includes(col), false, `server/db.ts must NOT include implicit Stage 3A column ${col}`);
     }
     for (const tbl of PRIVACY_STAGE3A_TABLE_NAMES) {
       assert.ok(schemaSql.includes(`CREATE TABLE IF NOT EXISTS ${tbl}`), `schema.sql missing ${tbl}`);
     }
-    assert.ok(dbTs.includes('PRIVACY_STAGE3A_TABLES_SQL'));
-    assert.ok(dbTs.includes('PRIVACY_STAGE3A_ALTER_SQL'));
-    assert.ok(dbTs.includes('PRIVACY_STAGE3A_INDEXES_AND_TRIGGER_SQL'));
+    assert.equal(dbTs.includes('PRIVACY_STAGE3A_TABLES_SQL'), false);
+    assert.equal(dbTs.includes('PRIVACY_STAGE3A_ALTER_SQL'), false);
+    assert.equal(dbTs.includes('PRIVACY_STAGE3A_INDEXES_AND_TRIGGER_SQL'), false);
+    assert.equal(dbTs.includes('privacyMigration.ts'), false);
+    assert.ok(dbTs.includes('INIT_DB_LOCK_TIMEOUT_MS'));
+    assert.ok(dbTs.includes('INIT_DB_STATEMENT_TIMEOUT_MS'));
     assert.ok(schemaSql.includes(PRIVACY_STAGE3A_REQUIRED_TRIGGER));
+
+    // Confirm server.ts runs fail-closed readiness BEFORE initDb() with no env bypass
+    const readyCallIdx = serverTs.indexOf('await verifyPrivacyStage3AReadiness();');
+    const initCallIdx = serverTs.indexOf('await initDb();');
+    assert.ok(readyCallIdx > -1 && initCallIdx > -1 && readyCallIdx < initCallIdx);
+    assert.doesNotMatch(serverTs, /AUTO_APPLY_PRIVACY_STAGE3A_DDL|SKIP_PRIVACY_READINESS/);
 
     // Confirm no new destructive or privacy APIs are mounted via shared admin auth in Stage 3A
     assert.doesNotMatch(serverTs, /\/api\/admin\/privacy/);

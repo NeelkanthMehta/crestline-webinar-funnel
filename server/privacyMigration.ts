@@ -1,9 +1,24 @@
 import type { QueryRunner } from './db.ts';
+export {
+  PRIVACY_STAGE3A_HOLD_RELEASE_CONSTRAINT,
+  PRIVACY_STAGE3A_REQUIRED_FOREIGN_KEYS,
+  PRIVACY_STAGE3A_REQUIRED_FUNCTION,
+  PRIVACY_STAGE3A_REQUIRED_INDEXES,
+  PRIVACY_STAGE3A_REQUIRED_INDEX_SPECS,
+  PRIVACY_STAGE3A_REQUIRED_LEADS_COLUMNS,
+  PRIVACY_STAGE3A_REQUIRED_TRIGGER,
+  PRIVACY_STAGE3A_TABLE_NAMES,
+} from './privacySchemaCheck.ts';
 
 /**
  * Single source of truth for the Privacy Stage 3A additive PostgreSQL DDL.
- * Shared by `server/db.ts` (`initDb()`), `scripts/migrate-privacy-stage3a.ts`,
- * and the isolated staging-only runner `scripts/validate-privacy-staging.ts`.
+ * Used EXCLUSIVELY by explicit migration entrypoints:
+ *   - `scripts/migrate-privacy-stage3a.ts`
+ *   - `scripts/validate-privacy-staging.ts` (isolated staging runner)
+ *
+ * INTENTIONALLY EXCLUDED from `server/db.ts` (`initDb()`). Ordinary application
+ * startup never executes Privacy Stage 3A DDL; it runs the read-only fail-closed
+ * readiness check in `server/privacySchemaCheck.ts` instead.
  *
  * Strictly additive and idempotent. Mirrors `schema.sql`.
  *
@@ -13,38 +28,6 @@ import type { QueryRunner } from './db.ts';
  * - Does NOT add destructive deletion procedures or cascading PII deletes.
  * - `telemetry_events.lead_id` is updated to `ON DELETE SET NULL` (never cascades DELETE).
  */
-
-export const PRIVACY_STAGE3A_TABLE_NAMES = [
-  'privacy_requests',
-  'privacy_holds',
-  'privacy_external_followups',
-  'privacy_audit_events',
-] as const;
-
-export const PRIVACY_STAGE3A_REQUIRED_LEADS_COLUMNS = [
-  'last_meaningful_interaction_at',
-  'relationship_active',
-] as const;
-
-export const PRIVACY_STAGE3A_REQUIRED_INDEXES = [
-  'idx_leads_last_meaningful_interaction',
-  'idx_leads_relationship_active',
-  'idx_privacy_requests_status_requested',
-  'idx_privacy_requests_subject_lead',
-  'idx_privacy_holds_active_scope',
-  'idx_privacy_holds_lead',
-  'idx_privacy_holds_webinar_reg',
-  'idx_privacy_holds_job',
-  'idx_privacy_holds_log',
-  'idx_privacy_holds_webhook',
-  'idx_privacy_holds_global_active',
-  'idx_privacy_external_followups_status',
-  'idx_privacy_audit_request_created',
-  'idx_privacy_audit_event_created',
-  'idx_privacy_audit_subject_lead',
-] as const;
-
-export const PRIVACY_STAGE3A_REQUIRED_TRIGGER = 'trg_privacy_audit_immutable';
 
 export const PRIVACY_STAGE3A_TABLES_SQL = `
       CREATE TABLE IF NOT EXISTS privacy_requests (

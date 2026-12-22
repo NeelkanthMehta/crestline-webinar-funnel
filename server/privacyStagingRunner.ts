@@ -1,12 +1,11 @@
 import { Pool, type PoolConfig } from 'pg';
 import { buildPoolConfig, type QueryRunner } from './db.ts';
+import { applyPrivacyStage3AMigration } from './privacyMigration.ts';
 import {
-  applyPrivacyStage3AMigration,
-  PRIVACY_STAGE3A_REQUIRED_INDEXES,
-  PRIVACY_STAGE3A_REQUIRED_LEADS_COLUMNS,
-  PRIVACY_STAGE3A_REQUIRED_TRIGGER,
-  PRIVACY_STAGE3A_TABLE_NAMES,
-} from './privacyMigration.ts';
+  inspectPrivacyStage3ASchema,
+  type PrivacySchemaVerificationReport,
+} from './privacySchemaCheck.ts';
+import { validateAndNormalizeStagingTlsUrl } from './telegramStagingIntegrity.ts';
 import {
   EXPECTED_STAGING_DB_NAME,
   extractNeonEndpointId,
@@ -15,13 +14,19 @@ import {
   type StagingPoolLike,
 } from './telegramStagingRunner.ts';
 
+export { inspectPrivacyStage3ASchema, type PrivacySchemaVerificationReport };
+
 export type PrivacyStagingRunnerMode = 'inspect' | 'migrate' | 'verify';
 
 export const PRIVACY_STAGE3A_MIGRATION_OPT_IN_ENV = 'ALLOW_PRIVACY_STAGE3A_STAGING_MIGRATION';
+export const EXPECTED_STAGING_ENDPOINT_ID_ENV = 'EXPECTED_STAGING_ENDPOINT_ID';
+export const PRODUCTION_DATABASE_ENDPOINT_ID_ENV = 'PRODUCTION_DATABASE_ENDPOINT_ID';
+
 export const PRIVACY_STAGE3A_LOCK_TIMEOUT_MS = 5_000;
 export const PRIVACY_STAGE3A_STATEMENT_TIMEOUT_MS = 30_000;
 
 const NEON_HOST_PATTERN = /^ep-[a-z0-9-]+(?:\.[a-z0-9-]+)+\.neon\.tech$/i;
+const NEON_ENDPOINT_ID_PATTERN = /^ep-[a-z0-9-]+$/i;
 
 export interface SafePrivacyStagingIdentity {
   hostname: string;
@@ -35,16 +40,6 @@ export interface PrivacyStagingRunnerDeps {
   createPool?: (config: PoolConfig) => StagingPoolLike;
   logger?: Pick<typeof console, 'log' | 'error'>;
   applyMigration?: (client: QueryRunner) => Promise<void>;
-}
-
-export interface PrivacySchemaVerificationReport {
-  verified: boolean;
-  tables: string[];
-  leadsColumns: Array<{ columnName: string; dataType: string }>;
-  telemetryLeadFkDeleteAction: string | null;
-  indexes: string[];
-  triggers: string[];
-  missing: string[];
 }
 
 export interface PrivacyStagingInspectionResult {
@@ -92,11 +87,51 @@ function parsePostgresUrl(raw: string, label: string): URL {
 }
 
 /**
+ * Normalizes a Neon endpoint identifier supplied as either an endpoint ID (`ep-...`),
+ * a Neon hostname (`ep-....neon.tech`), or a PostgreSQL URL.
+ */
+export function normalizeNeonEndpointIdentifier(raw: string, label: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    throw new Error(`${label} is missing or empty. Failing closed.`);
+  }
+  if (trimmed.startsWith('postgres://') || trimmed.startsWith('postgresql://')) {
+    const parsed = parsePostgresUrl(trimmed, label);
+    const { endpointId } = extractNeonEndpointId(parsed.hostname);
+    if (!NEON_ENDPOINT_ID_PATTERN.test(endpointId)) {
+      throw new Error(`${label} does not resolve to a valid Neon endpoint ID. Failing closed.`);
+    }
+    return endpointId;
+  }
+  if (NEON_HOST_PATTERN.test(trimmed)) {
+    const { endpointId } = extractNeonEndpointId(trimmed);
+    if (!NEON_ENDPOINT_ID_PATTERN.test(endpointId)) {
+      throw new Error(`${label} does not resolve to a valid Neon endpoint ID. Failing closed.`);
+    }
+    return endpointId;
+  }
+  const normalized = trimmed.endsWith('-pooler')
+    ? trimmed.slice(0, -'-pooler'.length)
+    : trimmed;
+  if (!NEON_ENDPOINT_ID_PATTERN.test(normalized)) {
+    throw new Error(
+      `${label} must be a valid Neon endpoint ID (ep-...) or *.neon.tech hostname. Failing closed.`
+    );
+  }
+  return normalized;
+}
+
+/**
  * Fail-closed target isolation validation for Stage 3A staging migration/verification.
  * - Requires explicit `STAGING_DATABASE_URL` (never falls back to `DATABASE_URL`).
+ * - Enforces TLS verification (rejects `sslmode=disable` / `no-verify`).
  * - Requires direct (non-pooler) Neon endpoint for migration & integrity verification.
- * - Rejects exact match, hostname match, or same Neon endpoint ID (pooler-vs-direct) as `DATABASE_URL`.
- * - Fails closed when `DATABASE_URL` is unset so distinctness from production cannot be confirmed.
+ * - Requires explicit `EXPECTED_STAGING_ENDPOINT_ID` matching the target endpoint
+ *   (no temporary staging endpoint is hardcoded in source).
+ * - Rejects `PRODUCTION_DATABASE_ENDPOINT_ID` independently of whether local
+ *   `DATABASE_URL` is correctly configured!
+ * - Also requires `DATABASE_URL` and rejects exact URL, hostname, or Neon endpoint ID
+ *   matches (pooler-vs-direct) against `DATABASE_URL`.
  * - Requires exact `ALLOW_PRIVACY_STAGE3A_STAGING_MIGRATION=true` for `--mode=migrate`.
  */
 export function validatePrivacyStagingDatabaseEnv(
@@ -114,6 +149,7 @@ export function validatePrivacyStagingDatabaseEnv(
   }
 
   const stagingUrl = parsePostgresUrl(stagingRaw, 'STAGING_DATABASE_URL');
+  const normalizedTlsUrl = validateAndNormalizeStagingTlsUrl(stagingRaw);
   const stagingHost = stagingUrl.hostname.trim().toLowerCase();
   if (!NEON_HOST_PATTERN.test(stagingHost)) {
     throw new Error(
@@ -135,10 +171,55 @@ export function validatePrivacyStagingDatabaseEnv(
     );
   }
 
+  // Independent known production endpoint rejection (works even if local DATABASE_URL is misconfigured!).
+  const pinnedProdRaw = (env[PRODUCTION_DATABASE_ENDPOINT_ID_ENV] || '').trim();
+  if (pinnedProdRaw) {
+    const pinnedProdEndpointId = normalizeNeonEndpointIdentifier(
+      pinnedProdRaw,
+      PRODUCTION_DATABASE_ENDPOINT_ID_ENV
+    );
+    if (stagingEndpoint.endpointId === pinnedProdEndpointId) {
+      throw new Error(
+        `STAGING_DATABASE_URL resolves to the pinned production Neon endpoint ID ("${pinnedProdEndpointId}") configured in ${PRODUCTION_DATABASE_ENDPOINT_ID_ENV}. Refusing to target production.`
+      );
+    }
+  } else {
+    throw new Error(
+      `${PRODUCTION_DATABASE_ENDPOINT_ID_ENV} is required to independently guard against targeting production even when local DATABASE_URL is misconfigured. Failing closed.`
+    );
+  }
+
+  // Explicit staging target identification (never hardcoded in source).
+  const expectedStagingRaw = (env[EXPECTED_STAGING_ENDPOINT_ID_ENV] || '').trim();
+  if (!expectedStagingRaw) {
+    throw new Error(
+      `${EXPECTED_STAGING_ENDPOINT_ID_ENV} is required to explicitly identify the approved staging Neon endpoint. Failing closed.`
+    );
+  }
+  const expectedStagingEndpointId = normalizeNeonEndpointIdentifier(
+    expectedStagingRaw,
+    EXPECTED_STAGING_ENDPOINT_ID_ENV
+  );
+  const pinnedProdEndpointId = normalizeNeonEndpointIdentifier(
+    pinnedProdRaw,
+    PRODUCTION_DATABASE_ENDPOINT_ID_ENV
+  );
+  if (expectedStagingEndpointId === pinnedProdEndpointId) {
+    throw new Error(
+      `${EXPECTED_STAGING_ENDPOINT_ID_ENV} matches ${PRODUCTION_DATABASE_ENDPOINT_ID_ENV} ("${pinnedProdEndpointId}"). Refusing to proceed.`
+    );
+  }
+  if (stagingEndpoint.endpointId !== expectedStagingEndpointId) {
+    throw new Error(
+      `STAGING_DATABASE_URL endpoint ID ("${stagingEndpoint.endpointId}") does not match ${EXPECTED_STAGING_ENDPOINT_ID_ENV} ("${expectedStagingEndpointId}"). Failing closed.`
+    );
+  }
+
+  // Secondary check against local DATABASE_URL (still fail-closed when unset or matching).
   const prodRaw = (env.DATABASE_URL || '').trim();
   if (!prodRaw) {
     throw new Error(
-      'DATABASE_URL is not set; cannot reliably confirm STAGING_DATABASE_URL is distinct from production. Failing closed.'
+      'DATABASE_URL is not set; cannot confirm STAGING_DATABASE_URL is distinct from local DATABASE_URL. Failing closed.'
     );
   }
 
@@ -171,7 +252,7 @@ export function validatePrivacyStagingDatabaseEnv(
   }
 
   return {
-    stagingConnectionString: stagingRaw,
+    stagingConnectionString: normalizedTlsUrl.toString(),
     identity: {
       hostname: stagingHost,
       endpointId: stagingEndpoint.endpointId,
@@ -193,113 +274,6 @@ export function parsePrivacyStagingRunnerMode(
   throw new Error(
     `Explicit mode required: pass --mode=inspect (read-only preflight), --mode=migrate (requires ${PRIVACY_STAGE3A_MIGRATION_OPT_IN_ENV}=true), or --mode=verify (read-only post-migration verification).`
   );
-}
-
-export async function inspectPrivacyStage3ASchema(
-  client: QueryRunner
-): Promise<PrivacySchemaVerificationReport> {
-  const tablesRes = await client.query<{ table_name: string }>(
-    `SELECT table_name
-     FROM information_schema.tables
-     WHERE table_schema = 'public'
-       AND table_name = ANY($1::text[])
-     ORDER BY table_name ASC`,
-    [[...PRIVACY_STAGE3A_TABLE_NAMES]]
-  );
-
-  const leadsColsRes = await client.query<{ column_name: string; data_type: string }>(
-    `SELECT column_name, data_type
-     FROM information_schema.columns
-     WHERE table_schema = 'public'
-       AND table_name = 'leads'
-       AND column_name = ANY($1::text[])
-     ORDER BY column_name ASC`,
-    [[...PRIVACY_STAGE3A_REQUIRED_LEADS_COLUMNS]]
-  );
-
-  const fkRes = await client.query<{ confdeltype: string }>(
-    `SELECT c.confdeltype::text AS confdeltype
-     FROM pg_constraint c
-     JOIN pg_attribute a
-       ON a.attrelid = c.conrelid
-      AND a.attnum = ANY(c.conkey)
-     WHERE c.conrelid = 'telemetry_events'::regclass
-       AND c.confrelid = 'leads'::regclass
-       AND c.contype = 'f'
-       AND a.attname = 'lead_id'
-     LIMIT 1`
-  );
-
-  const indexesRes = await client.query<{ indexname: string }>(
-    `SELECT indexname
-     FROM pg_indexes
-     WHERE schemaname = 'public'
-       AND indexname = ANY($1::text[])
-     ORDER BY indexname ASC`,
-    [[...PRIVACY_STAGE3A_REQUIRED_INDEXES]]
-  );
-
-  const triggersRes = await client.query<{ trigger_name: string }>(
-    `SELECT tg.tgname AS trigger_name
-     FROM pg_trigger tg
-     JOIN pg_class t ON t.oid = tg.tgrelid
-     JOIN pg_namespace n ON n.oid = t.relnamespace
-     WHERE n.nspname = 'public'
-       AND t.relname = 'privacy_audit_events'
-       AND NOT tg.tgisinternal
-     ORDER BY tg.tgname ASC`
-  );
-
-  const tables = tablesRes.rows.map((r) => r.table_name);
-  const leadsColumns = leadsColsRes.rows.map((r) => ({
-    columnName: r.column_name,
-    dataType: r.data_type,
-  }));
-  const telemetryLeadFkDeleteAction = fkRes.rows[0]?.confdeltype ?? null;
-  const indexes = indexesRes.rows.map((r) => r.indexname);
-  const triggers = triggersRes.rows.map((r) => r.trigger_name);
-
-  const missing: string[] = [];
-  for (const t of PRIVACY_STAGE3A_TABLE_NAMES) {
-    if (!tables.includes(t)) missing.push(`table:${t}`);
-  }
-  const interactionCol = leadsColumns.find(
-    (c) => c.columnName === 'last_meaningful_interaction_at'
-  );
-  if (!interactionCol) {
-    missing.push('column:leads.last_meaningful_interaction_at');
-  } else if (interactionCol.dataType !== 'timestamp with time zone') {
-    missing.push(
-      `column_type:leads.last_meaningful_interaction_at=${interactionCol.dataType}`
-    );
-  }
-  const relActiveCol = leadsColumns.find((c) => c.columnName === 'relationship_active');
-  if (!relActiveCol) {
-    missing.push('column:leads.relationship_active');
-  } else if (relActiveCol.dataType !== 'boolean') {
-    missing.push(`column_type:leads.relationship_active=${relActiveCol.dataType}`);
-  }
-  if (telemetryLeadFkDeleteAction !== 'n') {
-    missing.push(
-      `fk_delete_action:telemetry_events.lead_id=${telemetryLeadFkDeleteAction ?? 'missing'}`
-    );
-  }
-  for (const idx of PRIVACY_STAGE3A_REQUIRED_INDEXES) {
-    if (!indexes.includes(idx)) missing.push(`index:${idx}`);
-  }
-  if (!triggers.includes(PRIVACY_STAGE3A_REQUIRED_TRIGGER)) {
-    missing.push(`trigger:${PRIVACY_STAGE3A_REQUIRED_TRIGGER}`);
-  }
-
-  return {
-    verified: missing.length === 0,
-    tables,
-    leadsColumns,
-    telemetryLeadFkDeleteAction,
-    indexes,
-    triggers,
-    missing,
-  };
 }
 
 export async function runPrivacyStage3AStagingValidation(

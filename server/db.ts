@@ -3,11 +3,9 @@ import {
   TELEGRAM_STAGE1_CONSTRAINTS_AND_TRIGGER_SQL,
   TELEGRAM_STAGE1_TABLES_SQL,
 } from './telegramMigration.ts';
-import {
-  PRIVACY_STAGE3A_ALTER_SQL,
-  PRIVACY_STAGE3A_INDEXES_AND_TRIGGER_SQL,
-  PRIVACY_STAGE3A_TABLES_SQL,
-} from './privacyMigration.ts';
+
+export const INIT_DB_LOCK_TIMEOUT_MS = 5_000;
+export const INIT_DB_STATEMENT_TIMEOUT_MS = 30_000;
 
 let poolInstance: Pool | null = null;
 
@@ -86,11 +84,20 @@ export async function closePool(): Promise<void> {
 }
 
 /**
- * Idempotent PostgreSQL schema creation, safe column migrations, and indexes.
- * Mirrors schema.sql.
+ * Idempotent PostgreSQL schema creation, safe column migrations, and indexes
+ * for base funnel/messaging/Telegram tables.
+ *
+ * IMPORTANT: Privacy Stage 3A DDL is intentionally EXCLUDED from `initDb()`.
+ * Ordinary application startup MUST NOT implicitly create or alter privacy
+ * tables, columns, indexes, constraints, functions, or triggers. Apply Privacy
+ * Stage 3A explicitly via `scripts/validate-privacy-staging.ts` (staging) or
+ * `scripts/migrate-privacy-stage3a.ts` (explicitly approved target), or load
+ * `schema.sql` for a fresh database.
  */
 export async function initDb(): Promise<void> {
   await withTransaction(async (client) => {
+    await client.query(`SET LOCAL lock_timeout = '${INIT_DB_LOCK_TIMEOUT_MS}ms'`);
+    await client.query(`SET LOCAL statement_timeout = '${INIT_DB_STATEMENT_TIMEOUT_MS}ms'`);
     await client.query(`
       CREATE TABLE IF NOT EXISTS downlines (
         id SERIAL PRIMARY KEY,
@@ -170,15 +177,13 @@ export async function initDb(): Promise<void> {
         last_morning_reminder_date TEXT DEFAULT NULL,
         attended_at TEXT,
         closed_at TEXT,
-        last_meaningful_interaction_at TIMESTAMPTZ DEFAULT NULL,
-        relationship_active BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS telemetry_events (
         id SERIAL PRIMARY KEY,
         session_id TEXT NOT NULL,
-        lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+        lead_id INTEGER REFERENCES leads(id),
         event_type TEXT NOT NULL,
         video_duration_sec DOUBLE PRECISION,
         time_to_unlock_sec DOUBLE PRECISION,
@@ -353,7 +358,6 @@ export async function initDb(): Promise<void> {
       );
 
 ${TELEGRAM_STAGE1_TABLES_SQL}
-${PRIVACY_STAGE3A_TABLES_SQL}
     `);
 
     // Safe idempotent column migrations for pre-existing tables
@@ -412,7 +416,6 @@ ${PRIVACY_STAGE3A_TABLES_SQL}
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS recipient_role TEXT NOT NULL DEFAULT 'lead';
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS destination_ref TEXT DEFAULT NULL;
-${PRIVACY_STAGE3A_ALTER_SQL}
     `);
 
     await client.query(`
@@ -482,7 +485,6 @@ ${PRIVACY_STAGE3A_ALTER_SQL}
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_status_start ON webinar_registrations(status, webinar_start_utc);
       CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received ON webhook_events(status, received_at);
 ${TELEGRAM_STAGE1_CONSTRAINTS_AND_TRIGGER_SQL}
-${PRIVACY_STAGE3A_INDEXES_AND_TRIGGER_SQL}
     `);
 
     // Attach a serial sequence on pre-existing downlines tables.
