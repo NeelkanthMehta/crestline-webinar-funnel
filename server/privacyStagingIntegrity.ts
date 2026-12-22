@@ -14,6 +14,13 @@ import type { StagingClientLike } from './telegramStagingIntegrity.ts';
 export const PRIVACY_STAGE3A_INTEGRITY_OPT_IN_ENV =
   'ALLOW_PRIVACY_STAGE3A_STAGING_INTEGRITY_TESTS';
 
+export const EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT =
+  'privacy_external_followups_privacy_request_id_fkey';
+export const EXTERNAL_FOLLOWUP_RESTRICT_SQLSTATES: ReadonlySet<string> = new Set([
+  '23001',
+  '23503',
+]);
+
 const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_STATEMENT_TIMEOUT_MS = 10_000;
 const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
@@ -389,7 +396,12 @@ export async function runPrivacyStage3AStagingIntegritySuite(
       })
     );
 
-    // 6. External followup ON DELETE RESTRICT MUST block deleting parent privacy_requests (23503)
+    // 6. External followup ON DELETE RESTRICT MUST block deleting parent privacy_requests.
+    //    PostgreSQL (including Neon PostgreSQL 18.7) raises SQLSTATE 23001
+    //    (restrict_violation) for immediate ON DELETE RESTRICT violations.
+    //    SQLSTATE 23503 (foreign_key_violation) is also accepted strictly when the error
+    //    originates from the exact expected FK constraint; preflight_schema separately
+    //    enforces confdeltype = 'r' (RESTRICT).
     await expectErrorInSavepoint(
       'sp_followup_restrict',
       'external_followup_restrict_delete',
@@ -397,9 +409,27 @@ export async function runPrivacyStage3AStagingIntegritySuite(
       async () => {
         await client.query('DELETE FROM privacy_requests WHERE id = $1', [requestId]);
       },
-      (err) => ({
-        ok: getSqlState(err) === '23503',
-      })
+      (err) => {
+        const sqlState = getSqlState(err);
+        const constraint = getPgConstraint(err);
+        const isExpectedConstraint =
+          constraint === EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT;
+        const isExpectedSqlState =
+          sqlState !== null && EXTERNAL_FOLLOWUP_RESTRICT_SQLSTATES.has(sqlState);
+        if (isExpectedSqlState && isExpectedConstraint) {
+          return {
+            ok: true,
+            detail: `Rejected as expected by constraint ${EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT} (SQLSTATE ${sqlState}).`,
+          };
+        }
+        const safeConstraint = constraint
+          ? redactDatabaseSecrets(constraint, env).replace(/\s+/g, ' ').trim().slice(0, 120)
+          : 'none';
+        return {
+          ok: false,
+          detail: `Expected SQLSTATE 23001/23503 on constraint ${EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT}, got SQLSTATE=${sqlState ?? 'none'} constraint=${safeConstraint}: ${sanitizeErrorSummary(err, env)}`,
+        };
+      }
     );
 
     // 7. Deleting synthetic parent lead preserves telemetry_events (lead_id = NULL)

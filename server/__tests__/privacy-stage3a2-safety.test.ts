@@ -30,6 +30,7 @@ import {
   validatePrivacyStagingDatabaseEnv,
 } from '../privacyStagingRunner.ts';
 import {
+  EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT,
   PRIVACY_STAGE3A_INTEGRITY_OPT_IN_ENV,
   runPrivacyStage3AStagingIntegritySuite,
 } from '../privacyStagingIntegrity.ts';
@@ -787,6 +788,9 @@ describe('Privacy Stage 3A.2: rollback-only staging behavioral integrity runner 
   function makeMockIntegrityClient(options: {
     throwOnInsert?: boolean;
     failRollback?: boolean;
+    followupDeleteBehavior?:
+      | { mode: 'throw'; code: string; constraint?: string; message?: string }
+      | { mode: 'succeed' };
   } = {}) {
     const executedSql: string[] = [];
     let ended = false;
@@ -839,8 +843,23 @@ describe('Privacy Stage 3A.2: rollback-only staging behavioral integrity runner 
           throw err;
         }
         if (/^DELETE FROM privacy_requests/i.test(sql)) {
-          const err = new Error('violates foreign key constraint') as Error & { code: string };
-          err.code = '23503';
+          const behavior = options.followupDeleteBehavior ?? {
+            mode: 'throw',
+            code: '23001',
+            constraint: EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT,
+            message:
+              'update or delete on table "privacy_requests" violates RESTRICT setting of foreign key constraint "privacy_external_followups_privacy_request_id_fkey" on table "privacy_external_followups"',
+          };
+          if (behavior.mode === 'succeed') {
+            return { rows: [] as never[], rowCount: 1 };
+          }
+          const err = new Error(
+            behavior.message ?? 'violates foreign key constraint'
+          ) as Error & { code: string; constraint?: string };
+          err.code = behavior.code;
+          if (behavior.constraint !== undefined) {
+            err.constraint = behavior.constraint;
+          }
           throw err;
         }
         if (/^SELECT lead_id FROM telemetry_events/i.test(sql)) {
@@ -909,5 +928,91 @@ describe('Privacy Stage 3A.2: rollback-only staging behavioral integrity runner 
     assert.equal(failMock.ended, true);
     assert.ok(logs.every((l) => !l.includes(STAGING_SECRET)));
     assert.ok(failReport.checks.every((c) => !String(c.detail || '').includes(STAGING_SECRET)));
+  });
+
+  it('validates external_followup_restrict_delete SQLSTATE (23001/23503) and exact FK constraint name', async () => {
+    const runWithBehavior = async (
+      followupDeleteBehavior:
+        | { mode: 'throw'; code: string; constraint?: string; message?: string }
+        | { mode: 'succeed' }
+    ) => {
+      const mock = makeMockIntegrityClient({ followupDeleteBehavior });
+      const report = await runPrivacyStage3AStagingIntegritySuite(
+        { ...STAGING_ENV, [PRIVACY_STAGE3A_INTEGRITY_OPT_IN_ENV]: 'true' },
+        {
+          createClient: mock.createClient,
+          logger: { log: () => {}, error: () => {} },
+          syntheticRunId: 'fkchk1',
+        }
+      );
+      const check = report.checks.find((c) => c.id === 'external_followup_restrict_delete');
+      assert.ok(check, 'Expected external_followup_restrict_delete check result');
+      assert.equal(report.rolledBack, true);
+      assert.equal(mock.executedSql.includes('ROLLBACK'), true);
+      assert.equal(mock.executedSql.includes('COMMIT'), false);
+      assert.equal(mock.ended, true);
+      return { report, check };
+    };
+
+    // 1. Expected PostgreSQL ON DELETE RESTRICT violation: 23001 + exact constraint
+    const restrict23001 = await runWithBehavior({
+      mode: 'throw',
+      code: '23001',
+      constraint: EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT,
+      message:
+        'update or delete on table "privacy_requests" violates RESTRICT setting of foreign key constraint "privacy_external_followups_privacy_request_id_fkey" on table "privacy_external_followups"',
+    });
+    assert.equal(restrict23001.check.passed, true);
+    assert.equal(restrict23001.check.sqlState, '23001');
+    assert.equal(restrict23001.report.passed, true);
+
+    // 2. Compatible PostgreSQL FK violation: 23503 + exact constraint
+    const fk23503 = await runWithBehavior({
+      mode: 'throw',
+      code: '23503',
+      constraint: EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT,
+    });
+    assert.equal(fk23503.check.passed, true);
+    assert.equal(fk23503.check.sqlState, '23503');
+    assert.equal(fk23503.report.passed, true);
+
+    // 3. Unexpected SQLSTATE even with matching constraint MUST fail
+    for (const unexpectedCode of ['23514', '42P01', 'XX000']) {
+      const unexpectedState = await runWithBehavior({
+        mode: 'throw',
+        code: unexpectedCode,
+        constraint: EXTERNAL_FOLLOWUP_PRIVACY_REQUEST_FK_CONSTRAINT,
+      });
+      assert.equal(unexpectedState.check.passed, false);
+      assert.equal(unexpectedState.check.sqlState, unexpectedCode);
+      assert.equal(unexpectedState.report.passed, false);
+      assert.match(String(unexpectedState.check.detail), /Expected SQLSTATE 23001\/23503/);
+    }
+
+    // 4. Incorrect or missing constraint name MUST fail for both 23001 and 23503
+    for (const badCase of [
+      { code: '23001', constraint: 'unrelated_other_fk' },
+      { code: '23503', constraint: 'unrelated_other_fk' },
+      { code: '23001', constraint: undefined },
+    ]) {
+      const wrongConstraint = await runWithBehavior({
+        mode: 'throw',
+        code: badCase.code,
+        constraint: badCase.constraint,
+      });
+      assert.equal(wrongConstraint.check.passed, false);
+      assert.equal(wrongConstraint.check.sqlState, badCase.code);
+      assert.equal(wrongConstraint.report.passed, false);
+      assert.match(
+        String(wrongConstraint.check.detail),
+        badCase.constraint ? /constraint=unrelated_other_fk/ : /constraint=none/
+      );
+    }
+
+    // 5. Unexpectedly successful DELETE MUST fail
+    const allowedDelete = await runWithBehavior({ mode: 'succeed' });
+    assert.equal(allowedDelete.check.passed, false);
+    assert.equal(allowedDelete.report.passed, false);
+    assert.equal(allowedDelete.check.detail, 'Expected PostgreSQL error was not raised.');
   });
 });
