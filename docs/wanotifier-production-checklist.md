@@ -3,7 +3,7 @@
 **Application:** `crestline-webinar-funnel` (Render + NeonDB PostgreSQL)  
 **Target Architecture:** WANotifier Advanced (exclusive Lead WhatsApp) + Crestline Telegram Bot (exclusive DL channel, bot pending Phase 3)  
 **AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER`, no AiSensy adapter/webhook/rollback). *(Any currently live Render deployment on an older commit may still depend on AiSensy until separate cutover.)*  
-**Date Updated:** 2026-12-19 (AiSensy Retirement & Module Refactoring Complete)
+**Date Updated:** 2026-12-22 (Approved Consent/Privacy Policy Decisions CP-01–CP-05 Recorded)
 
 > [!IMPORTANT]
 > **Mocked automated tests passing does NOT make this migration production-ready.** Live cutover remains blocked until **Phase 3 Telegram DL bot implementation**, Section C (Account-Side Evidence & Owner Setup), and Section D (Live Account Verification + real PostgreSQL staging tests) all pass. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
@@ -45,7 +45,8 @@
 - [ ] **Onboard & Verify DLs on Telegram (Replaces DL WhatsApp Opt-In):** Ensure active DLs complete `/start <one-time-token>` verification in private Telegram chat; confirm unverified DLs remain suppressed safely with **no WhatsApp fallback**.
 - [ ] **Live Inbound Webhook Captures:** Capture real `message.received` (text + any interactive/media types if used), `contact.created`, and `contact.updated` (`STOP` automation) payloads; verify whether `"unsubscribed"` blocks Transactional Notifications on WANotifier's side.
 - [ ] **Export & Reconcile AiSensy Consents & Opt-Outs:** Run `npm run db:reconcile:consent -- --dry-run` then live reconcile.
-- [ ] **Legal / Policy Sign-Off & DB Backup:** Complete [`docs/whatsapp-consent-policy-review.md`](./whatsapp-consent-policy-review.md) and take NeonDB snapshot before running `npm run db:migrate:phase1`.
+- [x] **Operational Consent & Privacy Policy Approval (22 December 2026):** Owner approved CP-01 through CP-05 in [`docs/whatsapp-consent-policy-review.md`](./whatsapp-consent-policy-review.md) (CP-02, CP-03, CP-04 verified `PASS`; operational policy approval is distinct from legal compliance certification).
+- [ ] **CP-01 Privacy Notice Implementation, CP-05 Retention/Erasure Definition & DB Backup:** Implement the accessible Privacy Notice link and destination with owner-supplied details (CP-01 `FAIL`), define opt-out/suppression retention and erasure procedures (CP-05 `PARTIAL`, without auto-deleting suppression records), complete any required legal/counsel review, and take a NeonDB snapshot before running `npm run db:migrate:phase1`.
 
 ---
 
