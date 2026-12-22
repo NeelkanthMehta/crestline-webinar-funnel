@@ -87,7 +87,10 @@ export interface TelegramWebhookDeps {
   runner?: QueryRunner;
   verificationDeps?: TelegramVerificationDeps;
   claimEvent?: typeof claimDurableWebhookEvent;
-  updateEventStatus?: typeof updateDurableWebhookEventStatus;
+  updateEventStatus?: (
+    id: number,
+    updates: Parameters<typeof updateDurableWebhookEventStatus>[1]
+  ) => Promise<boolean | void>;
 }
 
 interface ParsedCommand {

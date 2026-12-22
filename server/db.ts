@@ -1579,13 +1579,16 @@ export async function updateDurableWebhookEventStatus(
     errorDetails?: string | null;
     clearRecoveryPayload?: boolean;
     replacementRecoveryPayload?: unknown;
+    expectedDispatchOwner?: string | null;
   },
   runner: QueryRunner = getPool()
-): Promise<void> {
+): Promise<boolean> {
   const isTerminal = updates.status === 'processed' || updates.status === 'ignored';
   const hasReplacement = updates.replacementRecoveryPayload !== undefined;
+  const expectedOwner = updates.expectedDispatchOwner ?? null;
+
   if (hasReplacement) {
-    await runner.query(
+    const res = await runner.query(
       `UPDATE webhook_events
        SET status = $2,
            phone_key = COALESCE($3, phone_key),
@@ -1593,7 +1596,11 @@ export async function updateDurableWebhookEventStatus(
            error_details = $5,
            recovery_payload = $7::jsonb,
            processed_at = CASE WHEN $6::boolean THEN NOW() ELSE processed_at END
-       WHERE id = $1`,
+       WHERE id = $1
+         AND (
+           $8::text IS NULL
+           OR recovery_payload->>'dispatchOwner' = $8::text
+         )`,
       [
         id,
         updates.status,
@@ -1602,12 +1609,13 @@ export async function updateDurableWebhookEventStatus(
         updates.errorDetails ? updates.errorDetails.slice(0, 300) : null,
         isTerminal,
         JSON.stringify(updates.replacementRecoveryPayload),
+        expectedOwner,
       ]
     );
-    return;
+    return (res.rowCount ?? 0) > 0;
   }
 
-  await runner.query(
+  const res = await runner.query(
     `UPDATE webhook_events
      SET status = $2,
          phone_key = COALESCE($3, phone_key),
@@ -1615,7 +1623,11 @@ export async function updateDurableWebhookEventStatus(
          error_details = $5,
          recovery_payload = CASE WHEN $7::boolean THEN NULL ELSE recovery_payload END,
          processed_at = CASE WHEN $6::boolean THEN NOW() ELSE processed_at END
-     WHERE id = $1`,
+     WHERE id = $1
+       AND (
+         $8::text IS NULL
+         OR recovery_payload->>'dispatchOwner' = $8::text
+       )`,
     [
       id,
       updates.status,
@@ -1624,8 +1636,149 @@ export async function updateDurableWebhookEventStatus(
       updates.errorDetails ? updates.errorDetails.slice(0, 300) : null,
       isTerminal,
       updates.clearRecoveryPayload === true,
+      expectedOwner,
     ]
   );
+  return (res.rowCount ?? 0) > 0;
+}
+
+/**
+ * Atomically claims exclusive pre-dispatch ownership for a webhook event
+ * using existing `webhook_events.recovery_payload` JSONB (no open DB transaction
+ * held across the external HTTP request).
+ *
+ * Returns `{ acquired: true }` only when the conditional UPDATE commits and
+ * affects exactly one eligible row. Any error, timeout, or 0-row result MUST
+ * prevent outbound HTTP dispatch.
+ */
+export async function acquireWebhookDispatchFence(
+  id: number,
+  input: {
+    phoneKey?: string | null;
+    refId?: string | null;
+    recoveryPayload: unknown;
+  },
+  runner: QueryRunner = getPool()
+): Promise<boolean> {
+  const res = await runner.query<{ id: number }>(
+    `UPDATE webhook_events
+     SET recovery_payload = $2::jsonb,
+         phone_key = COALESCE($3, phone_key),
+         ref_id = COALESCE($4, ref_id)
+     WHERE id = $1
+       AND status = 'processing'
+       AND COALESCE(recovery_payload->>'recoverable', 'true') <> 'false'
+       AND COALESCE(recovery_payload->>'dispatchState', 'pending') NOT IN ('dispatch_started', 'completed', 'uncertain_manual_review')
+       AND recovery_payload->>'dispatchOwner' IS NULL
+     RETURNING id`,
+    [
+      id,
+      JSON.stringify(input.recoveryPayload),
+      input.phoneKey ? input.phoneKey.slice(0, 32) : null,
+      input.refId ? input.refId.slice(0, 32) : null,
+    ]
+  );
+  return (res.rowCount ?? res.rows.length) === 1;
+}
+
+/**
+ * Atomically deduplicates inbound `message.received` events by logical provider
+ * message ID (`wa_message_id`) across distinct `X-Notifier-Delivery-Id` values
+ * using the existing `UNIQUE(provider, delivery_id)` constraint in `webhook_events`.
+ */
+export async function claimLogicalInboundMessageKey(
+  provider: string,
+  messageId: string,
+  winnerDeliveryId: string,
+  runner: QueryRunner = getPool()
+): Promise<{ claimed: boolean; winnerDeliveryId: string | null }> {
+  const cleanProvider = provider.trim().slice(0, 32);
+  const cleanMsgId = messageId.trim().slice(0, 120);
+  const dedupDeliveryId = `msg:${cleanMsgId}`.slice(0, 128);
+  const cleanWinner = winnerDeliveryId.trim().slice(0, 128);
+  const payload = {
+    recoverable: false,
+    dispatchState: 'completed',
+    winnerDeliveryId: cleanWinner,
+    audit: {
+      sourceEventId: cleanWinner,
+      sourceMessageId: cleanMsgId,
+      outcome: 'logical_message_dedup_anchor',
+      deliveryConfirmed: false,
+    },
+  };
+
+  const insertRes = await runner.query<{ id: number }>(
+    `INSERT INTO webhook_events (
+      provider, delivery_id, event_type, recovery_payload, status, attempts, processed_at
+    ) VALUES ($1, $2, 'message.received.dedup', $3::jsonb, 'processed', 1, NOW())
+    ON CONFLICT (provider, delivery_id) DO NOTHING
+    RETURNING id`,
+    [cleanProvider, dedupDeliveryId, JSON.stringify(payload)]
+  );
+
+  if (insertRes.rows[0]) {
+    return { claimed: true, winnerDeliveryId: cleanWinner };
+  }
+
+  const existingRes = await runner.query<{ winner: string | null }>(
+    `SELECT recovery_payload->>'winnerDeliveryId' AS winner
+     FROM webhook_events
+     WHERE provider = $1 AND delivery_id = $2
+     LIMIT 1`,
+    [cleanProvider, dedupDeliveryId]
+  );
+  const existingWinner = existingRes.rows[0]?.winner ?? null;
+  if (existingWinner && existingWinner === cleanWinner) {
+    return { claimed: true, winnerDeliveryId: existingWinner };
+  }
+  return { claimed: false, winnerDeliveryId: existingWinner };
+}
+
+/**
+ * Conservatively transitions stale `processing` events that either started
+ * outbound dispatch (`dispatchState = 'dispatch_started'`) or are ambiguous
+ * historical rows (missing `dispatchState`) to terminal manual-review state so
+ * they never remain stuck in `processing` and are never automatically resent.
+ */
+export async function markStaleDispatchedWebhookEventsUncertain(
+  provider: string,
+  limit = 50,
+  runner: QueryRunner = getPool()
+): Promise<number> {
+  const res = await runner.query<{ id: number }>(
+    `UPDATE webhook_events
+     SET status = 'failed',
+         error_details = CASE
+           WHEN recovery_payload->>'dispatchState' = 'dispatch_started'
+             THEN 'DISPATCH_INTERRUPTED_UNCERTAIN: Process stopped after dispatch fence committed; manual review required (no auto-resend).'
+           ELSE 'LEGACY_PROCESSING_UNCERTAIN: Stale processing row lacks pre-dispatch fence metadata; manual review required (no auto-resend).'
+         END,
+         recovery_payload = COALESCE(recovery_payload, '{}'::jsonb) || jsonb_build_object(
+           'recoverable', false,
+           'dispatchState', 'uncertain_manual_review',
+           'dispatchOwner', NULL,
+           'uncertainMarkedAtIso', NOW()::text
+         )
+     WHERE id IN (
+       SELECT id
+       FROM webhook_events
+       WHERE provider = $1
+         AND event_type = 'message.received'
+         AND status = 'processing'
+         AND received_at <= NOW() - INTERVAL '2 minutes'
+         AND (
+           recovery_payload->>'dispatchState' = 'dispatch_started'
+           OR recovery_payload->>'dispatchOwner' IS NOT NULL
+           OR recovery_payload->>'dispatchState' IS NULL
+         )
+       ORDER BY received_at ASC
+       LIMIT $2
+     )
+     RETURNING id`,
+    [provider, limit]
+  );
+  return res.rowCount ?? res.rows.length;
 }
 
 export async function findRecoverableWebhookEvents(
@@ -1641,10 +1794,16 @@ export async function findRecoverableWebhookEvents(
        AND event_type = 'message.received'
        AND recovery_payload IS NOT NULL
        AND recovery_payload->>'recoverable' IS DISTINCT FROM 'false'
+       AND COALESCE(recovery_payload->>'dispatchState', 'pending') NOT IN ('dispatch_started', 'completed', 'uncertain_manual_review')
+       AND recovery_payload->>'dispatchOwner' IS NULL
        AND attempts < 5
        AND (
          status IN ('received', 'failed')
-         OR (status = 'processing' AND received_at <= NOW() - INTERVAL '2 minutes')
+         OR (
+           status = 'processing'
+           AND received_at <= NOW() - INTERVAL '2 minutes'
+           AND recovery_payload->>'dispatchState' = 'pending'
+         )
        )
      ORDER BY received_at ASC
      LIMIT $2`,
@@ -1662,9 +1821,16 @@ export async function claimRecoverableWebhookEvent(
      SET status = 'processing',
          attempts = attempts + 1
      WHERE id = $1
+       AND COALESCE(recovery_payload->>'recoverable', 'true') <> 'false'
+       AND COALESCE(recovery_payload->>'dispatchState', 'pending') NOT IN ('dispatch_started', 'completed', 'uncertain_manual_review')
+       AND recovery_payload->>'dispatchOwner' IS NULL
        AND (
          status IN ('received', 'failed')
-         OR (status = 'processing' AND received_at <= NOW() - INTERVAL '2 minutes')
+         OR (
+           status = 'processing'
+           AND received_at <= NOW() - INTERVAL '2 minutes'
+           AND recovery_payload->>'dispatchState' = 'pending'
+         )
        )
      RETURNING id`,
     [id]

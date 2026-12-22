@@ -4,11 +4,14 @@ import http from 'node:http';
 import { after, describe, it } from 'node:test';
 import express, { type Request, type Response } from 'express';
 import {
+  acquireWebhookDispatchFence,
   checkWhatsAppConsentAndSuppression,
   claimDurableWebhookEvent,
+  claimLogicalInboundMessageKey,
   claimRecoverableWebhookEvent,
   findRecoverableWebhookEvents,
   findWhatsAppReferralByPhone,
+  markStaleDispatchedWebhookEventsUncertain,
   normalizePhoneKey,
   type QueryRunner,
   recordWhatsAppOptOut,
@@ -92,6 +95,64 @@ function createOptionAMockDb() {
       text: string,
       params: unknown[] = []
     ): Promise<{ rows: T[]; rowCount: number }> {
+      if (/LEGACY_PROCESSING_UNCERTAIN/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (/INSERT INTO webhook_events[\s\S]*'message\.received\.dedup'/i.test(text)) {
+        const [provider, deliveryId, recoveryJson] = params as [string, string, string];
+        if (webhookEvents.some((r) => r.provider === provider && r.delivery_id === deliveryId)) {
+          return { rows: [], rowCount: 0 };
+        }
+        const row: WebhookEventRow = {
+          id: nextEventId++,
+          provider,
+          delivery_id: deliveryId,
+          event_type: 'message.received.dedup',
+          phone_key: null,
+          ref_id: null,
+          recovery_payload: JSON.parse(recoveryJson),
+          status: 'processed',
+          error_details: null,
+          attempts: 1,
+          received_at: new Date(BASE_NOW_MS).toISOString(),
+          processed_at: new Date(BASE_NOW_MS).toISOString(),
+        };
+        webhookEvents.push(row);
+        return { rows: [{ id: row.id } as unknown as T], rowCount: 1 };
+      }
+
+      if (/SELECT recovery_payload->>'winnerDeliveryId'/i.test(text)) {
+        const [provider, deliveryId] = params as [string, string];
+        const existing = webhookEvents.find(
+          (r) => r.provider === provider && r.delivery_id === deliveryId
+        );
+        const winner =
+          (existing?.recovery_payload as { winnerDeliveryId?: string | null } | null)
+            ?.winnerDeliveryId ?? null;
+        return { rows: existing ? ([{ winner }] as unknown as T[]) : [], rowCount: existing ? 1 : 0 };
+      }
+
+      if (/UPDATE webhook_events\s+SET recovery_payload = \$2::jsonb/i.test(text)) {
+        const [id, recoveryJson, phoneKey, refId] = params as [number, string, string | null, string | null];
+        const row = webhookEvents.find((r) => r.id === id);
+        if (!row) return { rows: [], rowCount: 0 };
+        const p = (row.recovery_payload || {}) as Record<string, unknown>;
+        const state = typeof p.dispatchState === 'string' ? p.dispatchState : 'pending';
+        if (
+          row.status !== 'processing' ||
+          p.recoverable === false ||
+          ['dispatch_started', 'completed', 'uncertain_manual_review'].includes(state) ||
+          Boolean(p.dispatchOwner)
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
+        row.recovery_payload = JSON.parse(recoveryJson);
+        if (phoneKey !== null) row.phone_key = phoneKey;
+        if (refId !== null) row.ref_id = refId;
+        return { rows: [{ id: row.id } as unknown as T], rowCount: 1 };
+      }
+
       if (/INSERT INTO webhook_events/i.test(text)) {
         const [provider, deliveryId, eventType, phoneKey, refId, recoveryJson] = params as [
           string,
@@ -153,7 +214,7 @@ function createOptionAMockDb() {
       }
 
       if (/UPDATE webhook_events\s+SET status = \$2/i.test(text)) {
-        const [id, status, phoneKey, refId, errorDetails, isTerminal, payloadOrClear] = params as [
+        const [id, status, phoneKey, refId, errorDetails, isTerminal, payloadOrClear, expectedOwner] = params as [
           number,
           WebhookEventStatus,
           string | null,
@@ -161,9 +222,14 @@ function createOptionAMockDb() {
           string | null,
           boolean,
           string | boolean | undefined,
+          string | null | undefined,
         ];
         const row = webhookEvents.find((r) => r.id === id);
         if (!row) return { rows: [], rowCount: 0 };
+        if (expectedOwner) {
+          const curOwner = (row.recovery_payload as { dispatchOwner?: string | null } | null)?.dispatchOwner ?? null;
+          if (curOwner !== expectedOwner) return { rows: [], rowCount: 0 };
+        }
         row.status = status;
         if (phoneKey !== null) row.phone_key = phoneKey;
         if (refId !== null) row.ref_id = refId;
@@ -185,6 +251,9 @@ function createOptionAMockDb() {
             if (!r.recovery_payload || r.attempts >= 5) return false;
             const rec = r.recovery_payload as Record<string, unknown>;
             if (rec.recoverable === false) return false;
+            const state = typeof rec.dispatchState === 'string' ? rec.dispatchState : 'pending';
+            if (['dispatch_started', 'completed', 'uncertain_manual_review'].includes(state)) return false;
+            if (rec.dispatchOwner) return false;
             return r.status === 'received' || r.status === 'failed';
           })
           .slice(0, limit);
@@ -507,14 +576,14 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
         expectedCode: 'HTTP_500',
       },
       {
-        name: '429 rate limited (safe to retry if window still active)',
+        name: '429 rate limited (conservatively non-retryable without definitive non-acceptance contract)',
         fetchImpl: (async () =>
           new Response(JSON.stringify({ error: true, message: 'Too many requests' }), {
             status: 429,
             headers: { 'Retry-After': '15' },
           })) as typeof fetch,
-        expectedState: 'failed_transient',
-        expectedRetryable: true,
+        expectedState: 'uncertain_timeout',
+        expectedRetryable: false,
         expectedCode: 'HTTP_429',
       },
       {
@@ -552,7 +621,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     }
   });
 
-  it('re-checks service window before retry attempts on HTTP 429 so retries never extend the window', async () => {
+  it('re-checks service window before retry attempts on definitive non-acceptance so retries never extend the window', async () => {
     let clockMs = BASE_NOW_MS;
     let calls = 0;
 
@@ -565,10 +634,26 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
         // Advance clock past the exact 24-hour boundary before retry attempt 2.
         clockMs = BASE_NOW_MS + SERVICE_WINDOW_DURATION_MS;
       },
-      fetchImpl: (async () => {
+      sendSessionAdapter: async () => {
         calls += 1;
-        return new Response(JSON.stringify({ error: true, message: 'Rate limited' }), { status: 429 });
-      }) as typeof fetch,
+        return {
+          ok: false,
+          accepted: false,
+          deliveryConfirmed: false,
+          reconciliationRequired: false,
+          state: 'failed_transient',
+          retryable: true,
+          provider: 'wanotifier',
+          workflow: 'funnel_link_reply',
+          recipientPhone: '919876543210',
+          httpStatus: null,
+          providerMessageId: null,
+          providerResponse: null,
+          errorCategory: 'network_error',
+          errorCode: 'DEFINITIVE_NOT_SENT',
+          errorMessage: 'Simulated definitive pre-send rejection',
+        };
+      },
     });
 
     const res = await svc.sendNotification({
@@ -663,6 +748,8 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
           getWebhookSecret: () => TEST_WEBHOOK_SECRET,
           getNowMs: () => clockMs,
           claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
+          claimLogicalMessageKey: (p, m, w) => claimLogicalInboundMessageKey(p, m, w, db.runner),
+          acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
           updateEventStatus: (id, updates) => updateDurableWebhookEventStatus(id, updates, db.runner),
           upsertWhatsAppReferral: (p, r) => upsertWhatsAppReferral(p, r, db.runner),
           findWhatsAppReferralByPhone: (p) => findWhatsAppReferralByPhone(p, db.runner),
@@ -741,6 +828,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
         optAction: null,
         deliveryId: 'deliv-expired-rec',
         recoverable: true,
+        dispatchState: 'pending',
         serviceWindow: {
           isAuthenticatedInbound: true,
           sourceEventId: 'deliv-expired-rec',
@@ -762,12 +850,14 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
       getNowMs: () => clockMs,
       findRecoverableEvents: (p, l) => findRecoverableWebhookEvents(p, l, db.runner),
       claimRecoverableEvent: (id) => claimRecoverableWebhookEvent(id, db.runner),
+      acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
+      markStaleUncertainEvents: (p, l) => markStaleDispatchedWebhookEventsUncertain(p, l, db.runner),
       updateEventStatus: (id, u) => updateDurableWebhookEventStatus(id, u, db.runner),
       upsertWhatsAppReferral: (p, r) => upsertWhatsAppReferral(p, r, db.runner),
       findWhatsAppReferralByPhone: (p) => findWhatsAppReferralByPhone(p, db.runner),
       sendWhatsAppNotification: (reqPayload) => svc.sendNotification(reqPayload),
     });
-    assert.deepEqual(recovery, { attempted: 1, recovered: 0, expired: 1 });
+    assert.deepEqual(recovery, { attempted: 1, recovered: 0, expired: 1, markedUncertain: 0 });
     assert.equal(sendCalls, 1);
     const expiredRow = db.webhookEvents.find((r) => r.id === 99)!;
     assert.equal((expiredRow.recovery_payload as { recoverable?: boolean }).recoverable, false);
@@ -778,10 +868,12 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
       getNowMs: () => clockMs,
       findRecoverableEvents: (p, l) => findRecoverableWebhookEvents(p, l, db.runner),
       claimRecoverableEvent: (id) => claimRecoverableWebhookEvent(id, db.runner),
+      acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
+      markStaleUncertainEvents: (p, l) => markStaleDispatchedWebhookEventsUncertain(p, l, db.runner),
       updateEventStatus: (id, u) => updateDurableWebhookEventStatus(id, u, db.runner),
       sendWhatsAppNotification: (reqPayload) => svc.sendNotification(reqPayload),
     });
-    assert.deepEqual(recovery2, { attempted: 0, recovered: 0, expired: 0 });
+    assert.deepEqual(recovery2, { attempted: 0, recovered: 0, expired: 0, markedUncertain: 0 });
   });
 
   it('preserves all 7 remaining WhatsApp template contracts, config validation, and 3 DL Telegram contracts', () => {

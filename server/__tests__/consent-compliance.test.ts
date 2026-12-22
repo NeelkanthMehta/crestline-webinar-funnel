@@ -451,6 +451,8 @@ describe('Phase 6: WhatsApp consent & opt-out compliance', () => {
           getWebhookSecret: () => webhookSecret,
           isProduction: () => false,
           claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
+          claimLogicalMessageKey: async () => ({ claimed: true, winnerDeliveryId: 'mock' }),
+          acquireDispatchFence: async () => true,
           updateEventStatus: (id, updates) => updateDurableWebhookEventStatus(id, updates, db.runner),
           recordOptOut: (rawPhone, source, reason) =>
             recordWhatsAppOptOut(rawPhone, source, reason, db.runner),

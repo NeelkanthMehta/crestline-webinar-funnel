@@ -59,8 +59,8 @@ The application is a full-stack TypeScript + React + Express + PostgreSQL (NeonD
 │       ├── ProspectFunnel.tsx  # 3-step prospect registration, video gate, Cal ID & Webinar.gg booking
 │       ├── PartnerGenerator.tsx# 12-digit downline WhatsApp referral link generator
 │       └── AdminDashboard.tsx  # Authenticated analytics, downline roster, ad spend & funnel settings UI
+├── render.yaml                 # Render deployment blueprint & canonical environment variable contract
 ├── schema.sql                  # Reference PostgreSQL DDL & indexes
-├── .env.example                # Environment variable template (including DATABASE_URL)
 ├── vite.config.ts              # Vite + Tailwind v4 + unbundled src/assets copy plugin + DISABLE_HMR support
 └── tsconfig.json               # TypeScript configuration (@/* path alias to repo root)
 ```
@@ -79,11 +79,7 @@ npm install
 
 ### 2. Configure environment variables
 
-Copy `.env.example` to `.env` (or `.env.local`) and fill in values as needed:
-
-```bash
-cp .env.example .env
-```
+Create a local `.env` (git-ignored) using the environment variable definitions in [`render.yaml`](./render.yaml) and [`docs/wanotifier-api-contract.md`](./docs/wanotifier-api-contract.md):
 
 | Variable | Purpose | Default / Notes |
 | --- | --- | --- |
@@ -92,7 +88,7 @@ cp .env.example .env
 | `NODE_ENV` | Set to `production` to serve `dist/` | Development uses Vite middleware |
 | `ADMIN_PASSCODE` | Passcode for `/admin` and `/api/admin/*` | If unset, `/admin` offers a one-time first-run passcode setup stored in `admin_auth` |
 | `SESSION_SECRET` | HMAC secret for admin Bearer tokens | Ephemeral random key if unset (tokens reset on restart) |
-| `WANOTIFIER_*` | Exclusive Lead WhatsApp webhook URLs (8 workflows), `WANOTIFIER_PAYLOAD_MODE`, `WANOTIFIER_WEBHOOK_SECRET`, param counts | Server-only; AiSensy is permanently retired on this branch |
+| `WANOTIFIER_*` | Lead WhatsApp (Option A): `WANOTIFIER_API_KEY` (Messaging API session reply `funnel_link_reply`), `WANOTIFIER_WEBHOOK_SECRET`, `WANOTIFIER_PAYLOAD_MODE=custom`, and 7 template webhook URLs + param counts (`2, 2, 2, 5, 4, 4, 4`). Deprecated `WANOTIFIER_FUNNEL_*` vars are retired and ignored. | Server-only; AiSensy is permanently retired on this branch |
 | `TELEGRAM_*` | DL Telegram bot credentials (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED`) | Exclusive DL channel (3 workflows; staging verification complete) |
 | `CRON_SECRET` | Required shared secret for `GET /api/cron/run` | Send in `x-cron-secret` or `?secret=` |
 | `CAL_ID_WEBHOOK_SECRET` | Optional shared secret checked on `/api/webhooks/cal-id` | `x-cal-id-secret` or `x-webhook-secret` header |

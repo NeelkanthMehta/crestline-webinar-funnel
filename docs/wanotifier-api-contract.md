@@ -195,10 +195,16 @@ Every claim in this contract explicitly distinguishes between four verification 
   ```
 - **Tested Success Response:** HTTP 2xx JSON containing `"error": false`. Treated strictly as **provider acceptance**, never as confirmed delivery.
 - **Error & Ambiguity Policy:**
-  - HTTP `429` is retryable (rate limit, not yet processed); service window is re-checked before every retry.
   - HTTP `400`, `401`, `403`, `404`, `422`, or explicit `error: true` are permanent non-retryable rejections.
-  - HTTP `408`, `5xx`, timeouts, network errors, malformed JSON, or HTTP 2xx missing `error: false` are classified as `uncertain_timeout` (`reconciliationRequired: true`, `retryable: false`) — **no automatic retries** that could duplicate free-form messages.
+  - HTTP `408`, `429`, `5xx`, timeouts, network errors, malformed JSON, or HTTP 2xx missing `error: false` are classified as `uncertain_timeout` (`reconciliationRequired: true`, `retryable: false`, `dispatchState: 'uncertain_manual_review'`) — **no automatic retries** that could duplicate free-form messages. (WANotifier Messaging API docs do not guarantee definitive non-acceptance for every HTTP 429 response.)
   - **No template fallback:** Never invokes the externally approved Funnel Link Reply Marketing template or `WANOTIFIER_FUNNEL_WEBHOOK_URL` on expiry, error, missing credentials, or retry exhaustion.
+- **Atomic Pre-Dispatch Fence & Crash-Recovery Trade-Off (`server/db.ts`, `server/wanotifierWebhook.ts`):**
+  - Immediately before sending `POST /api/v1/messages`, `acquireWebhookDispatchFence()` atomically sets `recovery_payload.dispatchState = 'dispatch_started'`, `recovery_payload.dispatchOwner = <uuid>`, and `recovery_payload.recoverable = false` via a single conditional `UPDATE` (no DB transaction held open across HTTP).
+  - If the DB fence fails, affects 0 rows, or has an ambiguous commit outcome, **no HTTP request is sent**.
+  - Outcome updates are guarded by `expectedDispatchOwner` so stale workers cannot overwrite newer terminal or uncertain outcomes.
+  - Distinct `X-Notifier-Delivery-Id` deliveries sharing the same documented `wa_message_id` are atomically deduplicated using `msg:<wa_message_id>` (`UNIQUE(provider, delivery_id)`).
+  - A process crash after the fence commits leaves the event non-recoverable for auto-resend; `markStaleDispatchedWebhookEventsUncertain()` transitions stale `dispatch_started` and ambiguous historical (pre-fence) `processing` rows to `failed` / `uncertain_manual_review` after 2 minutes.
+  - **Reliability trade-off:** Favors **at-most-once** dispatch (preventing duplicate free-form messages) over automatic retry whenever provider acceptance is uncertain. Exactly-once delivery is not claimed because WANotifier exposes no documented idempotency key for `/api/v1/messages`.
 - **24-Hour Customer Service Window Enforcement (`server/wanotifierMessaging.ts`):**
   - Strictly requires an authenticated user-initiated `message.received` event with a valid, plausible timestamp (`data.message.created_datetime` or `data.message.timestamp`).
   - Naive timestamps without an explicit timezone offset fail closed (`INBOUND_TIMESTAMP_TIMEZONE_UNVERIFIED`) until live account timezone semantics are verified.

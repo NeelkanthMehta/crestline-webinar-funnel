@@ -683,15 +683,17 @@ export async function sendViaWaNotifierMessagingApi(
     const safeMessage = redactSecret(extracted.errorMessage, apiKey).slice(0, 300);
     const errorCategory = classifyProviderError(extracted.errorCode, safeMessage, response.status);
 
-    // Rate limiting (429) indicates the request was rejected before sending.
+    // WANotifier Messaging API docs do not establish definitive non-acceptance guarantees
+    // for every HTTP 429 response. Treat conservatively as non-retryable / manual review
+    // to prevent duplicate free-form session replies.
     if (response.status === 429) {
       return {
         ok: false,
         accepted: false,
         deliveryConfirmed: false,
-        reconciliationRequired: false,
-        state: 'failed_transient',
-        retryable: true,
+        reconciliationRequired: true,
+        state: 'uncertain_timeout',
+        retryable: false,
         provider: 'wanotifier',
         workflow: 'funnel_link_reply',
         recipientPhone: input.recipient.digits,
@@ -700,7 +702,11 @@ export async function sendViaWaNotifierMessagingApi(
         providerResponse: safePayload,
         errorCategory: 'rate_limit_error',
         errorCode: extracted.errorCode || 'HTTP_429',
-        errorMessage: safeMessage,
+        errorMessage:
+          `${safeMessage} (No automatic retry on HTTP 429 without documented definitive non-acceptance guarantee.)`.slice(
+            0,
+            300
+          ),
         retryAfterSeconds: parseRetryAfterSeconds(response.headers.get('retry-after')),
       };
     }

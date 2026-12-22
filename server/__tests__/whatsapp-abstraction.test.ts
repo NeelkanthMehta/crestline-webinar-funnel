@@ -311,7 +311,9 @@ describe('Inbound WANotifier webhook & Lead capture channel routing', () => {
       createWaNotifierWebhookHandler({
         getWebhookSecret: () => secret,
         claimEvent: async () => ({ claimed: true, id: 1 }),
-        updateEventStatus: async () => {},
+        claimLogicalMessageKey: async () => ({ claimed: true, winnerDeliveryId: 'del-abs-1' }),
+        acquireDispatchFence: async () => true,
+        updateEventStatus: async () => true,
         upsertWhatsAppReferral: async () => true,
         findWhatsAppReferralByPhone: async () => null,
         sendWhatsAppNotification: mockWaNotify,

@@ -59,6 +59,7 @@ Execute incident containment immediately if any of the following occur and canno
 1. Confirm `POST /api/webhooks/wanotifier` responds `200`/`202` with valid `X-Notifier-Signature` (`503` indicates `WANOTIFIER_WEBHOOK_SECRET` is unset — restore secret immediately).
 2. In WANotifier, manually retry any failed webhook deliveries once healthy; `webhook_events` (`UNIQUE(provider, delivery_id)`) deduplicates safely.
 3. For expired pending `funnel_link_reply` session replies (`SERVICE_WINDOW_EXPIRED` or `INBOUND_TIMESTAMP_*`), verify audit metadata in `webhook_events.recovery_payload.audit`. They are transitioned to terminal non-recoverable state (`recoverable: false`) and must **not** be retried indefinitely or redirected to the Marketing template.
+4. For `DISPATCH_INTERRUPTED_UNCERTAIN`, `LEGACY_PROCESSING_UNCERTAIN`, or `LEGACY_PENDING_UNCERTAIN` webhook events (`dispatchState = 'uncertain_manual_review'`, `recoverable = false`), inspect **WANotifier Dashboard -> Analytics & Reports -> Notifications** before taking any manual action. Do **not** blindly resend — the pre-dispatch fence intentionally trades automatic retry for at-most-once protection against duplicate free-form session replies.
 
 ### Step 5 — Resume Cron Safely & Preserve Audit History
 1. Re-enable the external cron scheduler calling `GET /api/cron/run`.

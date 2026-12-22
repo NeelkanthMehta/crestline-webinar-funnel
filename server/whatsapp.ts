@@ -72,6 +72,11 @@ export interface WhatsAppSendRequest<W extends LeadWhatsAppWorkflowId = LeadWhat
   jobKey?: string | null;
   skipOptOutCheck?: boolean;
   serviceWindow?: InboundServiceWindowEvidence | null;
+  /**
+   * Optional ownership hook invoked immediately before any retry attempt (attempt > 1)
+   * for session replies. Must return true to permit the retry; any false or error aborts.
+   */
+  acquireRetryDispatchFence?: () => Promise<boolean>;
 }
 
 export interface WhatsAppSendResult {
@@ -464,6 +469,93 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
           };
           break;
         }
+
+        // Before ANY retry attempt (attempt > 1), re-verify consent/suppression AND
+        // re-acquire exclusive dispatch ownership.
+        if (attempt > 1) {
+          if (!request.skipOptOutCheck) {
+            if (await checkOptOut(recipientResult.recipient.phoneKey)) {
+              lastResult = {
+                ok: false,
+                accepted: false,
+                deliveryConfirmed: false,
+                reconciliationRequired: false,
+                state: 'suppressed_opt_out',
+                retryable: false,
+                provider: 'wanotifier',
+                workflow: request.workflow,
+                recipientPhone: recipientResult.recipient.digits,
+                httpStatus: null,
+                providerMessageId: null,
+                providerResponse: null,
+                errorCategory: 'opt_out_suppressed',
+                errorCode: 'RECIPIENT_OPTED_OUT',
+                errorMessage: 'Recipient opted out before retry attempt; aborting session reply.',
+              };
+              break;
+            }
+            if (hasExplicitConsentChecker || (process.env.DATABASE_URL || '').trim()) {
+              const retryConsent = await checkConsent(
+                recipientResult.recipient.phoneKey,
+                requiresExplicitConsent
+              );
+              if (!retryConsent.allowed) {
+                const isMissingConsent = retryConsent.reasonCode === 'MISSING_WHATSAPP_CONSENT';
+                lastResult = {
+                  ok: false,
+                  accepted: false,
+                  deliveryConfirmed: false,
+                  reconciliationRequired: false,
+                  state: isMissingConsent ? 'suppressed_no_consent' : 'suppressed_opt_out',
+                  retryable: false,
+                  provider: 'wanotifier',
+                  workflow: request.workflow,
+                  recipientPhone: recipientResult.recipient.digits,
+                  httpStatus: null,
+                  providerMessageId: null,
+                  providerResponse: null,
+                  errorCategory: isMissingConsent
+                    ? 'missing_consent_suppressed'
+                    : 'opt_out_suppressed',
+                  errorCode: retryConsent.reasonCode || 'MISSING_WHATSAPP_CONSENT',
+                  errorMessage:
+                    retryConsent.reasonMessage || 'Recipient not eligible before retry attempt.',
+                };
+                break;
+              }
+            }
+          }
+
+          if (request.acquireRetryDispatchFence) {
+            let reacquired = false;
+            try {
+              reacquired = await request.acquireRetryDispatchFence();
+            } catch {
+              reacquired = false;
+            }
+            if (!reacquired) {
+              lastResult = {
+                ok: false,
+                accepted: false,
+                deliveryConfirmed: false,
+                reconciliationRequired: true,
+                state: 'uncertain_timeout',
+                retryable: false,
+                provider: 'wanotifier',
+                workflow: request.workflow,
+                recipientPhone: recipientResult.recipient.digits,
+                httpStatus: null,
+                providerMessageId: null,
+                providerResponse: null,
+                errorCategory: 'configuration_error',
+                errorCode: 'DISPATCH_FENCE_NOT_ACQUIRED',
+                errorMessage:
+                  'Could not re-acquire exclusive dispatch ownership before retry; aborting session reply.',
+              };
+              break;
+            }
+          }
+        }
       }
 
       totalAttempts = attempt;
@@ -492,7 +584,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
           });
       lastResult = current;
 
-      if (current.accepted || !current.retryable) {
+      if (current.accepted || !current.retryable || current.reconciliationRequired) {
         break;
       }
 

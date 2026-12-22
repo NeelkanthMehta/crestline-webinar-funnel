@@ -776,6 +776,8 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
           getNowMs: db.getNowMs,
           getAppUrl: () => 'https://crestline-webinar-funnel.onrender.com',
           claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
+          claimLogicalMessageKey: async () => ({ claimed: true, winnerDeliveryId: 'deliv-reg-1' }),
+          acquireDispatchFence: async () => true,
           updateEventStatus: (id, updates) => updateDurableWebhookEventStatus(id, updates, db.runner),
           upsertWhatsAppReferral: (p, r) => upsertWhatsAppReferral(p, r, db.runner),
           findWhatsAppReferralByPhone: (p) => findWhatsAppReferralByPhone(p, db.runner),

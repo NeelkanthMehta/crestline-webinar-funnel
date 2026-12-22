@@ -305,7 +305,9 @@ async function startE2EServer(db: InMemoryDb, webhookSecret: string) {
       webhookEvents.set(key, id);
       return { claimed: true as const, id };
     },
-    updateEventStatus: async () => {},
+    claimLogicalMessageKey: async () => ({ claimed: true, winnerDeliveryId: 'mock' }),
+    acquireDispatchFence: async () => true,
+    updateEventStatus: async () => true,
     upsertWhatsAppReferral: (rawPhone, rawRefId) =>
       upsertWhatsAppReferral(rawPhone, rawRefId, db.runner),
     findWhatsAppReferralByPhone: (rawPhone) => findWhatsAppReferralByPhone(rawPhone, db.runner),

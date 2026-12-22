@@ -290,7 +290,9 @@ describe('WANotifier inbound STOP/START keyword handling & lead consent persiste
           seen.add(deliveryId);
           return { claimed: true, id: seen.size };
         },
-        updateEventStatus: async () => {},
+        claimLogicalMessageKey: async () => ({ claimed: true, winnerDeliveryId: 'mock' }),
+        acquireDispatchFence: async () => true,
+        updateEventStatus: async () => true,
         upsertWhatsAppReferral: async () => true,
         findWhatsAppReferralByPhone: async () => null,
         recordOptOut: async (rawPhone, source) => {

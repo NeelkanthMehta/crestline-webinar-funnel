@@ -17,7 +17,7 @@
 
 | Check | Status in Repository / Code | Reference |
 | :--- | :--- | :--- |
-| **HTTPS Endpoint Availability** | Terminated by Render on `APP_URL` (`https://crestline-webinar-funnel.onrender.com`) | `.env.example`, `render.yaml` |
+| **HTTPS Endpoint Availability** | Terminated by Render on `APP_URL` (`https://crestline-webinar-funnel.onrender.com`) | `render.yaml`, `docs/wanotifier-api-contract.md` |
 | **Health Check** | `GET /api/health` executes `SELECT 1` and returns `{ ok: true, database: 'postgresql' }` | `server.ts` |
 | **Webhook Signature Verification** | `POST /api/webhooks/wanotifier` mounted with `express.raw` verifies `X-Notifier-Signature` via `crypto.timingSafeEqual` and fails closed (`503`) whenever `WANOTIFIER_WEBHOOK_SECRET` is unset (all environments) | `server.ts`, `server/wanotifierWebhook.ts` |
 | **Schema Initialization & Migrations** | Idempotent additive migrations in `initDb()`, `npm run db:init`, `npm run db:migrate:webhooks`, `npm run db:migrate:consent`, `npm run db:migrate:jobs` | `schema.sql`, `server/db.ts`, `scripts/*.ts` |

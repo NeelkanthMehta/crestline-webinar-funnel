@@ -4,11 +4,14 @@ import http from 'node:http';
 import { after, describe, it } from 'node:test';
 import express, { type Request, type Response } from 'express';
 import {
+  acquireWebhookDispatchFence,
   claimDurableWebhookEvent,
+  claimLogicalInboundMessageKey,
   claimRecoverableWebhookEvent,
   clearWhatsAppOptOut,
   findRecoverableWebhookEvents,
   findWhatsAppReferralByPhone,
+  markStaleDispatchedWebhookEventsUncertain,
   normalizePhoneKey,
   recordWhatsAppOptOut,
   syncProviderContactSubscription,
@@ -54,6 +57,64 @@ function createMockWebhookDb() {
       text: string,
       params: unknown[] = []
     ): Promise<{ rows: T[]; rowCount: number }> {
+      if (/LEGACY_PROCESSING_UNCERTAIN/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (/INSERT INTO webhook_events[\s\S]*'message\.received\.dedup'/i.test(text)) {
+        const [provider, deliveryId, recoveryJson] = params as [string, string, string];
+        const existing = webhookEvents.find(
+          (row) => row.provider === provider && row.delivery_id === deliveryId
+        );
+        if (existing) return { rows: [], rowCount: 0 };
+        const row: WebhookEventRow = {
+          id: nextWebhookId++,
+          provider,
+          delivery_id: deliveryId,
+          event_type: 'message.received.dedup',
+          phone_key: null,
+          ref_id: null,
+          recovery_payload: JSON.parse(recoveryJson),
+          status: 'processed',
+          error_details: null,
+          attempts: 1,
+          received_at: new Date().toISOString(),
+          processed_at: new Date().toISOString(),
+        };
+        webhookEvents.push(row);
+        return { rows: [{ id: row.id } as unknown as T], rowCount: 1 };
+      }
+
+      if (/SELECT recovery_payload->>'winnerDeliveryId'/i.test(text)) {
+        const [provider, deliveryId] = params as [string, string];
+        const existing = webhookEvents.find(
+          (row) => row.provider === provider && row.delivery_id === deliveryId
+        );
+        const winner =
+          existing && existing.recovery_payload && typeof existing.recovery_payload === 'object'
+            ? ((existing.recovery_payload as { winnerDeliveryId?: string | null }).winnerDeliveryId ?? null)
+            : null;
+        return { rows: existing ? ([{ winner }] as unknown as T[]) : [], rowCount: existing ? 1 : 0 };
+      }
+
+      if (/UPDATE webhook_events\s+SET recovery_payload = \$2::jsonb/i.test(text)) {
+        const [id, recoveryJson, phoneKey, refId] = params as [number, string, string | null, string | null];
+        const row = webhookEvents.find((item) => item.id === id);
+        if (!row) return { rows: [], rowCount: 0 };
+        const p = (row.recovery_payload || {}) as Record<string, unknown>;
+        const state = typeof p.dispatchState === 'string' ? p.dispatchState : 'pending';
+        const eligible =
+          row.status === 'processing' &&
+          p.recoverable !== false &&
+          !['dispatch_started', 'completed', 'uncertain_manual_review'].includes(state) &&
+          !p.dispatchOwner;
+        if (!eligible) return { rows: [], rowCount: 0 };
+        row.recovery_payload = JSON.parse(recoveryJson);
+        if (phoneKey !== null) row.phone_key = phoneKey;
+        if (refId !== null) row.ref_id = refId;
+        return { rows: [{ id: row.id } as unknown as T], rowCount: 1 };
+      }
+
       if (/INSERT INTO webhook_events/i.test(text)) {
         const [provider, deliveryId, eventType, phoneKey, refId, recoveryJson] = params as [
           string,
@@ -118,7 +179,7 @@ function createMockWebhookDb() {
       }
 
       if (/UPDATE webhook_events\s+SET status = \$2/i.test(text)) {
-        const [id, status, phoneKey, refId, errorDetails, isTerminal, payloadOrClear] = params as [
+        const [id, status, phoneKey, refId, errorDetails, isTerminal, payloadOrClear, expectedOwner] = params as [
           number,
           WebhookEventStatus,
           string | null,
@@ -126,9 +187,14 @@ function createMockWebhookDb() {
           string | null,
           boolean,
           string | boolean | undefined,
+          string | null | undefined,
         ];
         const row = webhookEvents.find((item) => item.id === id);
         if (!row) return { rows: [], rowCount: 0 };
+        if (expectedOwner) {
+          const curOwner = (row.recovery_payload as { dispatchOwner?: string | null } | null)?.dispatchOwner ?? null;
+          if (curOwner !== expectedOwner) return { rows: [], rowCount: 0 };
+        }
         row.status = status;
         if (phoneKey !== null) row.phone_key = phoneKey;
         if (refId !== null) row.ref_id = refId;
@@ -150,11 +216,20 @@ function createMockWebhookDb() {
             if (row.provider !== provider) return false;
             if (row.event_type !== 'message.received') return false;
             if (row.recovery_payload === null) return false;
-            if ((row.recovery_payload as { recoverable?: boolean }).recoverable === false) return false;
+            const p = row.recovery_payload as {
+              recoverable?: boolean;
+              dispatchState?: string;
+              dispatchOwner?: string | null;
+            };
+            if (p.recoverable === false) return false;
+            if (['dispatch_started', 'completed', 'uncertain_manual_review'].includes(p.dispatchState || 'pending')) {
+              return false;
+            }
+            if (p.dispatchOwner) return false;
             if (row.attempts >= 5) return false;
             if (row.status === 'received' || row.status === 'failed') return true;
             if (row.status === 'processing') {
-              return new Date(row.received_at).getTime() <= staleCutoff;
+              return new Date(row.received_at).getTime() <= staleCutoff && p.dispatchState === 'pending';
             }
             return false;
           })
@@ -167,10 +242,22 @@ function createMockWebhookDb() {
         const staleCutoff = Date.now() - 2 * 60 * 1000;
         const row = webhookEvents.find((item) => item.id === id);
         if (!row) return { rows: [], rowCount: 0 };
+        const p = (row.recovery_payload || {}) as {
+          recoverable?: boolean;
+          dispatchState?: string;
+          dispatchOwner?: string | null;
+        };
+        if (p.recoverable === false) return { rows: [], rowCount: 0 };
+        if (['dispatch_started', 'completed', 'uncertain_manual_review'].includes(p.dispatchState || 'pending')) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (p.dispatchOwner) return { rows: [], rowCount: 0 };
         const eligible =
           row.status === 'received' ||
           row.status === 'failed' ||
-          (row.status === 'processing' && new Date(row.received_at).getTime() <= staleCutoff);
+          (row.status === 'processing' &&
+            new Date(row.received_at).getTime() <= staleCutoff &&
+            p.dispatchState === 'pending');
         if (!eligible) return { rows: [], rowCount: 0 };
         row.status = 'processing';
         row.attempts += 1;
@@ -369,6 +456,11 @@ describe('POST /api/webhooks/wanotifier', () => {
       isProduction: () => false,
       getAppUrl: () => 'https://crestline-webinar-funnel.onrender.com',
       claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
+      claimLogicalMessageKey: (provider, messageId, winnerDeliveryId) =>
+        claimLogicalInboundMessageKey(provider, messageId, winnerDeliveryId, db.runner),
+      acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
+      markStaleUncertainEvents: (provider, limit) =>
+        markStaleDispatchedWebhookEventsUncertain(provider, limit, db.runner),
       updateEventStatus: (id, updates) => updateDurableWebhookEventStatus(id, updates, db.runner),
       findRecoverableEvents: (provider, limit) =>
         findRecoverableWebhookEvents(provider, limit, db.runner),
@@ -500,7 +592,7 @@ describe('POST /api/webhooks/wanotifier', () => {
       (sentRequests[2].variables as { trackedUrl?: string }).trackedUrl,
       'https://crestline-webinar-funnel.onrender.com/?phone=9988776655&ref=DIRECT'
     );
-    assert.equal(db.webhookEvents.length, 3);
+    assert.equal(db.webhookEvents.filter((r) => r.event_type === 'message.received').length, 3);
     assert.ok(db.webhookEvents.every((row) => row.status === 'processed'));
   });
 
@@ -595,7 +687,7 @@ describe('POST /api/webhooks/wanotifier', () => {
     assert.equal(secondJson.deliveryId, 'deliv-unique-100');
     assert.equal(secondJson.status, 'processed');
     assert.equal(sentRequests.length, 1);
-    assert.equal(db.webhookEvents.length, 1);
+    assert.equal(db.webhookEvents.filter((r) => r.event_type === 'message.received').length, 1);
   });
 
   it('handles contact.created and contact.updated without replying and syncs subscription status', async () => {
@@ -774,7 +866,10 @@ describe('POST /api/webhooks/wanotifier', () => {
       body: validBody,
     });
     assert.equal(writeFailRes.status, 500);
-    assert.equal(writeFailDeps.db.webhookEvents.length, 1);
+    assert.equal(
+      writeFailDeps.db.webhookEvents.filter((row) => row.event_type === 'message.received').length,
+      1
+    );
     assert.equal(writeFailDeps.db.webhookEvents[0].status, 'failed');
     assert.match(writeFailDeps.db.webhookEvents[0].error_details || '', /Disk full on DB node/);
   });
@@ -823,7 +918,7 @@ describe('POST /api/webhooks/wanotifier', () => {
     // 2. Provider recovers -> cron replay succeeds and transitions row to processed
     shouldFailSend = false;
     const recovery = await recoverPendingWaNotifierWebhooks(deps);
-    assert.deepEqual(recovery, { attempted: 1, recovered: 1, expired: 0 });
+    assert.deepEqual(recovery, { attempted: 1, recovered: 1, expired: 0, markedUncertain: 0 });
     assert.equal(db.webhookEvents[0].status, 'processed');
     assert.equal(db.webhookEvents[0].attempts, 2);
     assert.equal(sentRequests.length, 2);
@@ -1082,6 +1177,8 @@ describe('POST /api/webhooks/wanotifier', () => {
       isProduction: () => false,
       getAppUrl: () => 'https://crestline-webinar-funnel.onrender.com',
       claimEvent: (input) => claimDurableWebhookEvent(input, retryDb.runner),
+      claimLogicalMessageKey: (p, m, w) => claimLogicalInboundMessageKey(p, m, w, retryDb.runner),
+      acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, retryDb.runner),
       updateEventStatus: (id, updates) => updateDurableWebhookEventStatus(id, updates, retryDb.runner),
       upsertWhatsAppReferral: async (phone, refId) => {
         if (failFirstWrite) {

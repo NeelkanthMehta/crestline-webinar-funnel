@@ -13,11 +13,14 @@ import {
   webhookText,
 } from './webhookUtils.ts';
 import {
+  acquireWebhookDispatchFence,
   claimDurableWebhookEvent,
+  claimLogicalInboundMessageKey,
   claimRecoverableWebhookEvent,
   clearWhatsAppOptOut,
   findRecoverableWebhookEvents,
   findWhatsAppReferralByPhone,
+  markStaleDispatchedWebhookEventsUncertain,
   normalizePhoneKey,
   recordWhatsAppOptOut,
   syncProviderContactSubscription,
@@ -37,6 +40,12 @@ import { suppressPendingJobsForPhone } from './notificationScheduler.ts';
 
 const DEFAULT_OUTBOUND_WAIT_BUDGET_MS = 6_500;
 
+export type WebhookDispatchState =
+  | 'pending'
+  | 'dispatch_started'
+  | 'completed'
+  | 'uncertain_manual_review';
+
 interface InboundAuditEvidence {
   sourceEventId: string;
   sourceMessageId: string | null;
@@ -46,6 +55,8 @@ interface InboundAuditEvidence {
   serviceWindowExpiresAtIso: string | null;
   replyPurpose: typeof FUNNEL_LINK_REPLY_PURPOSE;
   recoverable: boolean;
+  dispatchState?: WebhookDispatchState;
+  dispatchStartedAtIso?: string | null;
   outcome?: string | null;
   providerAccepted?: boolean | null;
   deliveryConfirmed?: boolean;
@@ -59,6 +70,9 @@ interface InboundRecoveryPayload {
   optAction: 'opt_out' | 'opt_in' | null;
   deliveryId?: string;
   recoverable?: boolean;
+  dispatchState?: WebhookDispatchState;
+  dispatchOwner?: string | null;
+  dispatchStartedAtIso?: string | null;
   serviceWindow?: InboundServiceWindowEvidence | null;
   audit?: InboundAuditEvidence;
 }
@@ -70,6 +84,9 @@ export interface WaNotifierWebhookDeps {
   getNowMs?: () => number;
   outboundWaitBudgetMs?: number;
   claimEvent?: typeof claimDurableWebhookEvent;
+  claimLogicalMessageKey?: typeof claimLogicalInboundMessageKey;
+  acquireDispatchFence?: typeof acquireWebhookDispatchFence;
+  markStaleUncertainEvents?: typeof markStaleDispatchedWebhookEventsUncertain;
   updateEventStatus?: typeof updateDurableWebhookEventStatus;
   findRecoverableEvents?: typeof findRecoverableWebhookEvents;
   claimRecoverableEvent?: typeof claimRecoverableWebhookEvent;
@@ -212,12 +229,26 @@ function buildInboundAuditRecord(
   },
   overrides: {
     recoverable: boolean;
+    dispatchState?: WebhookDispatchState;
+    dispatchOwner?: string | null;
+    dispatchStartedAtIso?: string | null;
     outcome: string;
     providerAccepted?: boolean | null;
   }
-): { audit: InboundAuditEvidence; recoverable: boolean } {
+): {
+  audit: InboundAuditEvidence;
+  recoverable: boolean;
+  dispatchState: WebhookDispatchState;
+  dispatchOwner: string | null;
+  dispatchStartedAtIso: string | null;
+} {
+  const dispatchState: WebhookDispatchState =
+    overrides.dispatchState ?? (overrides.recoverable ? 'pending' : 'completed');
   return {
     recoverable: overrides.recoverable,
+    dispatchState,
+    dispatchOwner: overrides.dispatchOwner ?? null,
+    dispatchStartedAtIso: overrides.dispatchStartedAtIso ?? null,
     audit: {
       sourceEventId: base.sourceEventId,
       sourceMessageId: base.sourceMessageId,
@@ -227,6 +258,8 @@ function buildInboundAuditRecord(
       serviceWindowExpiresAtIso: base.serviceWindowExpiresAtIso,
       replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
       recoverable: overrides.recoverable,
+      dispatchState,
+      dispatchStartedAtIso: overrides.dispatchStartedAtIso ?? null,
       outcome: overrides.outcome,
       providerAccepted: overrides.providerAccepted ?? null,
       deliveryConfirmed: false,
@@ -471,15 +504,31 @@ async function prepareInboundMessageState(
   };
 }
 
-async function dispatchInboundFunnelReply(
+interface DispatchOutcome extends ReturnType<typeof classifyOutboundOutcome> {
+  dispatchFenceBlocked: boolean;
+  dispatchOwner: string | null;
+  dispatchStartedAtIso: string | null;
+}
+
+async function dispatchFencedInboundFunnelReply(
+  claimId: number,
   input: InboundRecoveryPayload,
+  auditBase: {
+    sourceEventId: string;
+    sourceMessageId: string | null;
+    inboundTimestampRaw: string | null;
+    inboundTimestampIso: string | null;
+    inboundTimestampSource: string | null;
+    serviceWindowExpiresAtIso: string | null;
+  },
   effectiveRefId: string,
   deps: {
     notifyWhatsApp: typeof sendWhatsAppNotification;
+    acquireDispatchFence: typeof acquireWebhookDispatchFence;
     getAppUrl: () => string | undefined;
     getNowMs: () => number;
   }
-): Promise<ReturnType<typeof classifyOutboundOutcome>> {
+): Promise<DispatchOutcome> {
   const windowCheck = evaluateServiceWindowEligibility(input.serviceWindow, deps.getNowMs());
   if (!windowCheck.eligible) {
     return {
@@ -494,6 +543,59 @@ async function dispatchInboundFunnelReply(
       clearRecoveryPayload: true,
       outcomeLabel: 'service_window_blocked',
       errorDetails: `${windowCheck.errorCode}: ${windowCheck.errorMessage}`.slice(0, 300),
+      dispatchFenceBlocked: false,
+      dispatchOwner: null,
+      dispatchStartedAtIso: null,
+    };
+  }
+
+  // Atomically persist durable dispatch-started marker BEFORE initiating HTTP request.
+  // No database transaction is held open across the external HTTP call.
+  const dispatchOwner = crypto.randomUUID();
+  const dispatchStartedAtIso = new Date(deps.getNowMs()).toISOString();
+  const fencedPayload: InboundRecoveryPayload = {
+    ...input,
+    ...buildInboundAuditRecord(auditBase, {
+      recoverable: false,
+      dispatchState: 'dispatch_started',
+      dispatchOwner,
+      dispatchStartedAtIso,
+      outcome: 'dispatch_started',
+      providerAccepted: null,
+    }),
+  };
+
+  let acquired = false;
+  let fenceError: string | null = null;
+  try {
+    acquired = await deps.acquireDispatchFence(claimId, {
+      phoneKey: input.phoneKey,
+      refId: effectiveRefId,
+      recoveryPayload: fencedPayload,
+    });
+  } catch (err) {
+    fenceError = sanitizeErrorText((err as Error).message || 'Dispatch fence DB failure').slice(0, 240);
+    acquired = false;
+  }
+
+  if (!acquired) {
+    return {
+      templateSent: false,
+      sessionReplySent: false,
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      suppressed: false,
+      reconciliationRequired: true,
+      queuedForRecovery: false,
+      eventStatus: 'failed',
+      clearRecoveryPayload: false,
+      outcomeLabel: 'dispatch_fence_blocked',
+      errorDetails: fenceError
+        ? `DISPATCH_FENCE_DB_ERROR: ${fenceError}`.slice(0, 300)
+        : 'DISPATCH_FENCE_NOT_ACQUIRED: Event is already dispatched, owned by another worker, or ineligible.',
+      dispatchFenceBlocked: true,
+      dispatchOwner: null,
+      dispatchStartedAtIso: null,
     };
   }
 
@@ -509,9 +611,17 @@ async function dispatchInboundFunnelReply(
       recipientName,
       trackedUrl,
     },
+    // Internal retries must never blindly proceed once dispatch_started is owned;
+    // require explicit fresh ownership confirmation only if a caller supports it.
+    acquireRetryDispatchFence: async () => false,
   });
 
-  return classifyOutboundOutcome(sendResult);
+  return {
+    ...classifyOutboundOutcome(sendResult),
+    dispatchFenceBlocked: false,
+    dispatchOwner,
+    dispatchStartedAtIso,
+  };
 }
 
 export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {}) {
@@ -523,6 +633,8 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
     Math.min(9_000, deps.outboundWaitBudgetMs ?? DEFAULT_OUTBOUND_WAIT_BUDGET_MS)
   );
   const claimEvent = deps.claimEvent ?? claimDurableWebhookEvent;
+  const claimLogicalMessageKey = deps.claimLogicalMessageKey ?? claimLogicalInboundMessageKey;
+  const acquireDispatchFence = deps.acquireDispatchFence ?? acquireWebhookDispatchFence;
   const updateEventStatus = deps.updateEventStatus ?? updateDurableWebhookEventStatus;
   const upsertReferral = deps.upsertWhatsAppReferral ?? upsertWhatsAppReferral;
   const findReferral = deps.findWhatsAppReferralByPhone ?? findWhatsAppReferralByPhone;
@@ -675,6 +787,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
             serviceWindow: serviceWindowEvidence,
             ...buildInboundAuditRecord(auditBase, {
               recoverable: Boolean(serviceWindowEvidence),
+              dispatchState: 'pending',
               outcome: serviceWindowEvidence ? 'claimed_pending_dispatch' : 'timestamp_unavailable_or_unverified',
             }),
           }
@@ -770,6 +883,36 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         return;
       }
 
+      // Logical inbound message deduplication across distinct X-Notifier-Delivery-Id values.
+      if (messageId && deliveryId !== `msg:${messageId}`) {
+        const logicalClaim = await claimLogicalMessageKey('wanotifier', messageId, deliveryId);
+        if (!logicalClaim.claimed) {
+          await updateEventStatus(claim.id, {
+            status: 'ignored',
+            phoneKey: phoneCandidate.phoneKey,
+            refId: parsedRefId,
+            errorDetails: `duplicate_wa_message_id:${logicalClaim.winnerDeliveryId || 'unknown'}`.slice(0, 300),
+            replacementRecoveryPayload: {
+              ...buildInboundAuditRecord(auditBase, {
+                recoverable: false,
+                dispatchState: 'completed',
+                outcome: 'duplicate_wa_message_id',
+                providerAccepted: false,
+              }),
+            },
+          });
+          res.status(200).json({
+            ok: true,
+            duplicate: true,
+            duplicateReason: 'wa_message_id',
+            event: eventType,
+            deliveryId,
+            status: 'ignored',
+          });
+          return;
+        }
+      }
+
       const inboundInput: InboundRecoveryPayload = {
         phoneKey: phoneCandidate.phoneKey,
         rawPhone: phoneCandidate.rawPhone,
@@ -780,6 +923,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         serviceWindow: serviceWindowEvidence,
         ...buildInboundAuditRecord(auditBase, {
           recoverable: Boolean(serviceWindowEvidence),
+          dispatchState: 'pending',
           outcome: 'processing',
         }),
       };
@@ -882,16 +1026,31 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         return;
       }
 
-      const sendPromise = dispatchInboundFunnelReply(
+      const sendPromise = dispatchFencedInboundFunnelReply(
+        claim.id,
         inboundInput,
+        auditBase,
         stateOutcome.effectiveRefId,
-        { notifyWhatsApp, getAppUrl, getNowMs }
+        { notifyWhatsApp, acquireDispatchFence, getAppUrl, getNowMs }
       ).then(async (outcome) => {
+        // If we never acquired the dispatch fence (another worker owns it or DB commit
+        // was ambiguous), NEVER overwrite the row in webhook_events.
+        if (outcome.dispatchFenceBlocked) {
+          return outcome;
+        }
+        const finalDispatchState: WebhookDispatchState = outcome.queuedForRecovery
+          ? 'pending'
+          : outcome.reconciliationRequired
+            ? 'uncertain_manual_review'
+            : 'completed';
         const nextPayload = outcome.queuedForRecovery
           ? {
               ...inboundInput,
               ...buildInboundAuditRecord(auditBase, {
                 recoverable: true,
+                dispatchState: 'pending',
+                dispatchOwner: null,
+                dispatchStartedAtIso: null,
                 outcome: outcome.outcomeLabel,
                 providerAccepted: false,
               }),
@@ -899,6 +1058,9 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           : {
               ...buildInboundAuditRecord(auditBase, {
                 recoverable: false,
+                dispatchState: finalDispatchState,
+                dispatchOwner: null,
+                dispatchStartedAtIso: outcome.dispatchStartedAtIso,
                 outcome: outcome.outcomeLabel,
                 providerAccepted: outcome.providerAccepted,
               }),
@@ -909,6 +1071,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           refId: stateOutcome.effectiveRefId,
           errorDetails: outcome.errorDetails,
           replacementRecoveryPayload: nextPayload,
+          expectedDispatchOwner: outcome.dispatchOwner,
         }).catch(() => {});
         return outcome;
       });
@@ -921,20 +1084,9 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
       ]);
 
       if (budgetResult.timedOut) {
-        // DB state & audit/recovery metadata are safely persisted; acknowledge promptly within 10s limit.
-        void sendPromise.catch((err) => {
-          const errorDetails = sanitizeErrorText((err as Error).message || 'Async outbound failed').slice(0, 300);
-          void updateEventStatus(claim.id, {
-            status: 'failed',
-            errorDetails,
-            replacementRecoveryPayload: {
-              ...buildInboundAuditRecord(auditBase, {
-                recoverable: false,
-                outcome: 'uncertain_manual_review',
-                providerAccepted: false,
-              }),
-            },
-          }).catch(() => {});
+        // DB state & dispatch fence are safely persisted; acknowledge promptly within 10s limit.
+        void sendPromise.catch(() => {
+          // Do not blindly overwrite a newer outcome when dispatch ownership is uncertain.
         });
         res.status(202).json({
           ok: true,
@@ -959,6 +1111,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         providerAccepted: outcome.providerAccepted,
         deliveryConfirmed: false,
         serviceWindowEligible: true,
+        ...(outcome.dispatchFenceBlocked ? { dispatchFenceBlocked: true } : {}),
         ...(outcome.suppressed ? { suppressed: true } : {}),
         ...(outcome.reconciliationRequired ? { reconciliationRequired: true } : {}),
         ...(outcome.queuedForRecovery ? { queuedForRecovery: true } : {}),
@@ -1019,6 +1172,20 @@ function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
       ? (rec.audit as InboundAuditEvidence)
       : undefined;
 
+  const dispatchState =
+    rec.dispatchState === 'pending' ||
+    rec.dispatchState === 'dispatch_started' ||
+    rec.dispatchState === 'completed' ||
+    rec.dispatchState === 'uncertain_manual_review'
+      ? rec.dispatchState
+      : undefined;
+  const dispatchOwner =
+    typeof rec.dispatchOwner === 'string' && rec.dispatchOwner.trim() ? rec.dispatchOwner.trim() : null;
+  const dispatchStartedAtIso =
+    typeof rec.dispatchStartedAtIso === 'string' && rec.dispatchStartedAtIso.trim()
+      ? rec.dispatchStartedAtIso.trim()
+      : null;
+
   return {
     phoneKey: rec.phoneKey,
     rawPhone: rec.rawPhone,
@@ -1027,6 +1194,9 @@ function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
     optAction,
     deliveryId,
     recoverable: rec.recoverable !== false,
+    dispatchState,
+    dispatchOwner,
+    dispatchStartedAtIso,
     serviceWindow,
     audit,
   };
@@ -1035,9 +1205,13 @@ function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
 export async function recoverPendingWaNotifierWebhooks(
   deps: WaNotifierWebhookDeps = {},
   limit = 50
-): Promise<{ attempted: number; recovered: number; expired: number }> {
+): Promise<{ attempted: number; recovered: number; expired: number; markedUncertain: number }> {
   const findPending = deps.findRecoverableEvents ?? findRecoverableWebhookEvents;
   const claimPending = deps.claimRecoverableEvent ?? claimRecoverableWebhookEvent;
+  const acquireDispatchFence = deps.acquireDispatchFence ?? acquireWebhookDispatchFence;
+  const markStaleUncertain =
+    deps.markStaleUncertainEvents ??
+    (deps.findRecoverableEvents ? async () => 0 : markStaleDispatchedWebhookEventsUncertain);
   const updateEventStatus = deps.updateEventStatus ?? updateDurableWebhookEventStatus;
   const upsertReferral = deps.upsertWhatsAppReferral ?? upsertWhatsAppReferral;
   const findReferral = deps.findWhatsAppReferralByPhone ?? findWhatsAppReferralByPhone;
@@ -1055,10 +1229,15 @@ export async function recoverPendingWaNotifierWebhooks(
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
   const getNowMs = deps.getNowMs ?? (() => Date.now());
 
+  // 1. First transition stale dispatch_started & ambiguous legacy processing rows to manual review.
+  const markedUncertain = await markStaleUncertain('wanotifier', limit);
+
+  // 2. Only inspect explicitly pre-dispatch recoverable rows.
   const rows: WebhookEventRow[] = await findPending('wanotifier', limit);
   let attempted = 0;
   let recovered = 0;
   let expired = 0;
+  let legacyUncertain = 0;
 
   for (const row of rows) {
     const recoveryInput = parseRecoveryPayload(row.recovery_payload);
@@ -1066,9 +1245,15 @@ export async function recoverPendingWaNotifierWebhooks(
       continue;
     }
 
-    const claimed = await claimPending(row.id);
-    if (!claimed) continue;
-    attempted += 1;
+    // Never auto-resend rows that already started dispatch or have a dispatch owner.
+    if (
+      recoveryInput.dispatchState === 'dispatch_started' ||
+      recoveryInput.dispatchState === 'completed' ||
+      recoveryInput.dispatchState === 'uncertain_manual_review' ||
+      recoveryInput.dispatchOwner
+    ) {
+      continue;
+    }
 
     const auditBase = {
       sourceEventId: recoveryInput.audit?.sourceEventId || recoveryInput.deliveryId || row.delivery_id,
@@ -1083,6 +1268,32 @@ export async function recoverPendingWaNotifierWebhooks(
         recoveryInput.serviceWindow?.serviceWindowExpiresAtIso ??
         null,
     };
+
+    // Conservatively treat legacy pending rows (created before dispatchState fence existed)
+    // as manual-review rather than automatically resending.
+    if (recoveryInput.dispatchState !== 'pending') {
+      await updateEventStatus(row.id, {
+        status: 'failed',
+        phoneKey: recoveryInput.phoneKey,
+        refId: recoveryInput.parsedRefId,
+        errorDetails:
+          'LEGACY_PENDING_UNCERTAIN: Pre-fence pending webhook event moved to manual review (no auto-resend).',
+        replacementRecoveryPayload: {
+          ...buildInboundAuditRecord(auditBase, {
+            recoverable: false,
+            dispatchState: 'uncertain_manual_review',
+            outcome: 'legacy_pending_manual_review',
+            providerAccepted: false,
+          }),
+        },
+      });
+      legacyUncertain += 1;
+      continue;
+    }
+
+    const claimed = await claimPending(row.id);
+    if (!claimed) continue;
+    attempted += 1;
 
     try {
       const stateOutcome = await prepareInboundMessageState(
@@ -1108,6 +1319,7 @@ export async function recoverPendingWaNotifierWebhooks(
           replacementRecoveryPayload: {
             ...buildInboundAuditRecord(auditBase, {
               recoverable: false,
+              dispatchState: 'completed',
               outcome: 'opted_out_stop',
               providerAccepted: false,
             }),
@@ -1129,6 +1341,7 @@ export async function recoverPendingWaNotifierWebhooks(
           replacementRecoveryPayload: {
             ...buildInboundAuditRecord(auditBase, {
               recoverable: false,
+              dispatchState: 'completed',
               outcome: 'service_window_expired_terminal',
               providerAccepted: false,
             }),
@@ -1138,24 +1351,40 @@ export async function recoverPendingWaNotifierWebhooks(
         continue;
       }
 
-      const outcome = await dispatchInboundFunnelReply(
+      const outcome = await dispatchFencedInboundFunnelReply(
+        row.id,
         {
           ...recoveryInput,
           deliveryId: recoveryInput.deliveryId || row.delivery_id,
         },
+        auditBase,
         stateOutcome.effectiveRefId,
         {
           notifyWhatsApp,
+          acquireDispatchFence,
           getAppUrl,
           getNowMs,
         }
       );
+
+      if (outcome.dispatchFenceBlocked) {
+        continue;
+      }
+
+      const finalDispatchState: WebhookDispatchState = outcome.queuedForRecovery
+        ? 'pending'
+        : outcome.reconciliationRequired
+          ? 'uncertain_manual_review'
+          : 'completed';
 
       const nextPayload = outcome.queuedForRecovery
         ? {
             ...recoveryInput,
             ...buildInboundAuditRecord(auditBase, {
               recoverable: true,
+              dispatchState: 'pending',
+              dispatchOwner: null,
+              dispatchStartedAtIso: null,
               outcome: outcome.outcomeLabel,
               providerAccepted: false,
             }),
@@ -1163,6 +1392,9 @@ export async function recoverPendingWaNotifierWebhooks(
         : {
             ...buildInboundAuditRecord(auditBase, {
               recoverable: false,
+              dispatchState: finalDispatchState,
+              dispatchOwner: null,
+              dispatchStartedAtIso: outcome.dispatchStartedAtIso,
               outcome: outcome.outcomeLabel,
               providerAccepted: outcome.providerAccepted,
             }),
@@ -1174,6 +1406,7 @@ export async function recoverPendingWaNotifierWebhooks(
         refId: stateOutcome.effectiveRefId,
         errorDetails: outcome.errorDetails,
         replacementRecoveryPayload: nextPayload,
+        expectedDispatchOwner: outcome.dispatchOwner,
       });
 
       if (outcome.sessionReplySent) {
@@ -1187,5 +1420,5 @@ export async function recoverPendingWaNotifierWebhooks(
     }
   }
 
-  return { attempted, recovered, expired };
+  return { attempted, recovered, expired, markedUncertain: markedUncertain + legacyUncertain };
 }

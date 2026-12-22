@@ -2,7 +2,7 @@
 
 **Companion Workbook:** [wanotifier-template-migration.xlsx](wanotifier-template-migration.xlsx)  
 **Target Provider:** WANotifier Advanced (`https://wanotifier.com/`)  
-**Codebase Reference:** [`server/leadWhatsAppWorkflows.ts`](../server/leadWhatsAppWorkflows.ts) (8 Lead WhatsApp workflows), [`server/dlTelegramWorkflows.ts`](../server/dlTelegramWorkflows.ts) (3 DL Telegram workflows), [`server/wanotifier.ts`](../server/wanotifier.ts), [`.env.example`](../.env.example)  
+**Codebase Reference:** [`server/leadWhatsAppWorkflows.ts`](../server/leadWhatsAppWorkflows.ts) (8 Lead WhatsApp workflows), [`server/dlTelegramWorkflows.ts`](../server/dlTelegramWorkflows.ts) (3 DL Telegram workflows), [`server/wanotifier.ts`](../server/wanotifier.ts), [`server/wanotifierMessaging.ts`](../server/wanotifierMessaging.ts), [`render.yaml`](../render.yaml)  
 **Revision Date:** 2026-12-19 (AiSensy Permanently Retired; DL Workflows Split into `dlTelegramWorkflows.ts`; `.xlsx` Regenerated for 8 Lead Workflows)  
 **Security Rule:** Never write real API keys, signing secrets, or unique WANotifier notification trigger URLs into this Markdown file, the companion `.xlsx` workbook, or any Git-tracked file. Store all live credentials only in Render environment variables or your owner password vault.
 
