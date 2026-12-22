@@ -43,7 +43,7 @@ describe('Shared webhookUtils helpers & AiSensy retirement guards', () => {
     try {
       const svc = createWhatsAppService({
         getEnv: () => ({
-          WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/mock-funnel',
+          WANOTIFIER_API_KEY: 'test_api_key_placeholder_free',
         }),
         fetchImpl: (async () => {
           throw new Error('HTTP must not be called when opt-out DB fails');
@@ -52,7 +52,14 @@ describe('Shared webhookUtils helpers & AiSensy retirement guards', () => {
       const res = await svc.sendNotification({
         workflow: 'funnel_link_reply',
         destinationPhone: '9876543210',
-        variables: { recipientName: 'Prospect', trackedUrl: 'https://x.test' },
+        serviceWindow: {
+          isAuthenticatedInbound: true,
+          sourceEventId: 'del-opt-fail-1',
+          inboundTimestampIso: new Date(Date.now() - 60_000).toISOString(),
+          inboundTimestampSource: 'data.message.created_datetime',
+          replyPurpose: 'requested_funnel_link_reply',
+        },
+        variables: { recipientName: 'Rahul', trackedUrl: 'https://x.test' },
       });
       assert.equal(res.state, 'suppressed_opt_out');
       assert.equal(res.errorCode, 'RECIPIENT_OPTED_OUT');

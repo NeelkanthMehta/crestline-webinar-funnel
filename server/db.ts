@@ -1325,6 +1325,19 @@ export async function checkWhatsAppConsentAndSuppression(
     };
   }
 
+  // Conservative fail-closed policy (pending final owner approval):
+  // Explicitly declined consent records block even scoped session replies.
+  const hasExplicitDeclinedConsent =
+    consentRow?.opt_in_status === false ||
+    (consentRow === null && latestLead?.whatsapp_opt_in === false);
+  if (hasExplicitDeclinedConsent) {
+    return {
+      allowed: false,
+      reasonCode: 'MISSING_WHATSAPP_CONSENT',
+      reasonMessage: 'Recipient explicitly declined WhatsApp notifications.',
+    };
+  }
+
   if (requireExplicitConsent) {
     const source = (consentRow?.consent_source || '').trim();
     const hasLeadConsentRow =
@@ -1335,10 +1348,7 @@ export async function checkWhatsAppConsentAndSuppression(
       return {
         allowed: false,
         reasonCode: 'MISSING_WHATSAPP_CONSENT',
-        reasonMessage:
-          consentRow?.opt_in_status === false || latestLead?.whatsapp_opt_in === false
-            ? 'Recipient did not opt in to WhatsApp notifications.'
-            : 'Recipient WhatsApp consent status is unknown; opt-in is required.',
+        reasonMessage: 'Recipient WhatsApp consent status is unknown; opt-in is required.',
       };
     }
   }
@@ -1568,10 +1578,35 @@ export async function updateDurableWebhookEventStatus(
     refId?: string | null;
     errorDetails?: string | null;
     clearRecoveryPayload?: boolean;
+    replacementRecoveryPayload?: unknown;
   },
   runner: QueryRunner = getPool()
 ): Promise<void> {
   const isTerminal = updates.status === 'processed' || updates.status === 'ignored';
+  const hasReplacement = updates.replacementRecoveryPayload !== undefined;
+  if (hasReplacement) {
+    await runner.query(
+      `UPDATE webhook_events
+       SET status = $2,
+           phone_key = COALESCE($3, phone_key),
+           ref_id = COALESCE($4, ref_id),
+           error_details = $5,
+           recovery_payload = $7::jsonb,
+           processed_at = CASE WHEN $6::boolean THEN NOW() ELSE processed_at END
+       WHERE id = $1`,
+      [
+        id,
+        updates.status,
+        updates.phoneKey ? updates.phoneKey.slice(0, 32) : null,
+        updates.refId ? updates.refId.slice(0, 32) : null,
+        updates.errorDetails ? updates.errorDetails.slice(0, 300) : null,
+        isTerminal,
+        JSON.stringify(updates.replacementRecoveryPayload),
+      ]
+    );
+    return;
+  }
+
   await runner.query(
     `UPDATE webhook_events
      SET status = $2,
@@ -1605,6 +1640,7 @@ export async function findRecoverableWebhookEvents(
      WHERE provider = $1
        AND event_type = 'message.received'
        AND recovery_payload IS NOT NULL
+       AND recovery_payload->>'recoverable' IS DISTINCT FROM 'false'
        AND attempts < 5
        AND (
          status IN ('received', 'failed')

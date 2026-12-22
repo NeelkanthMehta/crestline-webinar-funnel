@@ -27,9 +27,29 @@ import {
 } from './db.ts';
 import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
 import { sanitizeErrorText } from './whatsappHttp.ts';
+import {
+  evaluateServiceWindowEligibility,
+  FUNNEL_LINK_REPLY_PURPOSE,
+  type InboundServiceWindowEvidence,
+  parseInboundEventTimestamp,
+} from './wanotifierMessaging.ts';
 import { suppressPendingJobsForPhone } from './notificationScheduler.ts';
 
 const DEFAULT_OUTBOUND_WAIT_BUDGET_MS = 6_500;
+
+interface InboundAuditEvidence {
+  sourceEventId: string;
+  sourceMessageId: string | null;
+  inboundTimestampRaw: string | null;
+  inboundTimestampIso: string | null;
+  inboundTimestampSource: string | null;
+  serviceWindowExpiresAtIso: string | null;
+  replyPurpose: typeof FUNNEL_LINK_REPLY_PURPOSE;
+  recoverable: boolean;
+  outcome?: string | null;
+  providerAccepted?: boolean | null;
+  deliveryConfirmed?: boolean;
+}
 
 interface InboundRecoveryPayload {
   phoneKey: string;
@@ -38,12 +58,16 @@ interface InboundRecoveryPayload {
   parsedRefId: string;
   optAction: 'opt_out' | 'opt_in' | null;
   deliveryId?: string;
+  recoverable?: boolean;
+  serviceWindow?: InboundServiceWindowEvidence | null;
+  audit?: InboundAuditEvidence;
 }
 
 export interface WaNotifierWebhookDeps {
   getWebhookSecret?: () => string | undefined;
   isProduction?: () => boolean;
   getAppUrl?: () => string | undefined;
+  getNowMs?: () => number;
   outboundWaitBudgetMs?: number;
   claimEvent?: typeof claimDurableWebhookEvent;
   updateEventStatus?: typeof updateDurableWebhookEventStatus;
@@ -154,11 +178,60 @@ function extractContactSubscriptionStatus(
 
 function extractWaNotifierContactName(payloadRecord: Record<string, unknown>): string {
   const contactObj = extractWaNotifierContactObject(payloadRecord);
-  if (!contactObj) return 'Prospect';
+  if (!contactObj) return '';
   const first = typeof contactObj.first_name === 'string' ? contactObj.first_name.trim() : '';
   const last = typeof contactObj.last_name === 'string' ? contactObj.last_name.trim() : '';
   const full = [first, last].filter(Boolean).join(' ').trim();
-  return full ? full.slice(0, 120) : 'Prospect';
+  return full ? full.slice(0, 120) : '';
+}
+
+function extractWaNotifierInboundTimestamp(
+  payloadRecord: Record<string, unknown>
+): { raw: unknown; source: string } | null {
+  const msgObj = extractWaNotifierMessageObject(payloadRecord);
+  // Strictly use documented inbound message timestamps; never fall back to webhook arrival time.
+  if (msgObj) {
+    if (msgObj.created_datetime !== undefined && msgObj.created_datetime !== null && String(msgObj.created_datetime).trim() !== '') {
+      return { raw: msgObj.created_datetime, source: 'data.message.created_datetime' };
+    }
+    if (msgObj.timestamp !== undefined && msgObj.timestamp !== null && String(msgObj.timestamp).trim() !== '') {
+      return { raw: msgObj.timestamp, source: 'data.message.timestamp' };
+    }
+  }
+  return null;
+}
+
+function buildInboundAuditRecord(
+  base: {
+    sourceEventId: string;
+    sourceMessageId: string | null;
+    inboundTimestampRaw: string | null;
+    inboundTimestampIso: string | null;
+    inboundTimestampSource: string | null;
+    serviceWindowExpiresAtIso: string | null;
+  },
+  overrides: {
+    recoverable: boolean;
+    outcome: string;
+    providerAccepted?: boolean | null;
+  }
+): { audit: InboundAuditEvidence; recoverable: boolean } {
+  return {
+    recoverable: overrides.recoverable,
+    audit: {
+      sourceEventId: base.sourceEventId,
+      sourceMessageId: base.sourceMessageId,
+      inboundTimestampRaw: base.inboundTimestampRaw,
+      inboundTimestampIso: base.inboundTimestampIso,
+      inboundTimestampSource: base.inboundTimestampSource,
+      serviceWindowExpiresAtIso: base.serviceWindowExpiresAtIso,
+      replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
+      recoverable: overrides.recoverable,
+      outcome: overrides.outcome,
+      providerAccepted: overrides.providerAccepted ?? null,
+      deliveryConfirmed: false,
+    },
+  };
 }
 
 function normalizePhoneFromRecord(
@@ -264,21 +337,29 @@ function extractWaNotifierMessageTexts(
 
 function classifyOutboundOutcome(sendResult: WhatsAppSendResult): {
   templateSent: boolean;
+  sessionReplySent: boolean;
+  providerAccepted: boolean;
+  deliveryConfirmed: false;
   suppressed: boolean;
   reconciliationRequired: boolean;
   queuedForRecovery: boolean;
   eventStatus: 'processed' | 'failed';
   clearRecoveryPayload: boolean;
+  outcomeLabel: string;
   errorDetails: string | null;
 } {
   if (sendResult.accepted) {
     return {
       templateSent: true,
+      sessionReplySent: true,
+      providerAccepted: true,
+      deliveryConfirmed: false,
       suppressed: false,
       reconciliationRequired: false,
       queuedForRecovery: false,
       eventStatus: 'processed',
       clearRecoveryPayload: true,
+      outcomeLabel: 'provider_accepted_delivery_unconfirmed',
       errorDetails: null,
     };
   }
@@ -286,11 +367,15 @@ function classifyOutboundOutcome(sendResult: WhatsAppSendResult): {
   if (sendResult.state === 'suppressed_opt_out' || sendResult.state === 'suppressed_no_consent') {
     return {
       templateSent: false,
+      sessionReplySent: false,
+      providerAccepted: false,
+      deliveryConfirmed: false,
       suppressed: true,
       reconciliationRequired: false,
       queuedForRecovery: false,
       eventStatus: 'processed',
       clearRecoveryPayload: true,
+      outcomeLabel: sendResult.state,
       errorDetails: sendResult.errorCode || sendResult.state,
     };
   }
@@ -299,25 +384,49 @@ function classifyOutboundOutcome(sendResult: WhatsAppSendResult): {
     `${sendResult.errorCode || 'OUTBOUND_FAILED'}: ${sendResult.errorMessage || 'Send rejected'}`
   ).slice(0, 300);
 
-  if (sendResult.state === 'uncertain_timeout' || !sendResult.retryable) {
+  if (sendResult.state === 'uncertain_timeout' || sendResult.reconciliationRequired) {
     return {
       templateSent: false,
+      sessionReplySent: false,
+      providerAccepted: false,
+      deliveryConfirmed: false,
       suppressed: false,
-      reconciliationRequired: sendResult.reconciliationRequired,
+      reconciliationRequired: true,
       queuedForRecovery: false,
       eventStatus: 'failed',
       clearRecoveryPayload: true,
+      outcomeLabel: 'uncertain_manual_review',
+      errorDetails,
+    };
+  }
+
+  if (!sendResult.retryable) {
+    return {
+      templateSent: false,
+      sessionReplySent: false,
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      suppressed: false,
+      reconciliationRequired: false,
+      queuedForRecovery: false,
+      eventStatus: 'failed',
+      clearRecoveryPayload: true,
+      outcomeLabel: 'rejected_terminal',
       errorDetails,
     };
   }
 
   return {
     templateSent: false,
+    sessionReplySent: false,
+    providerAccepted: false,
+    deliveryConfirmed: false,
     suppressed: false,
     reconciliationRequired: false,
     queuedForRecovery: true,
     eventStatus: 'failed',
     clearRecoveryPayload: false,
+    outcomeLabel: 'queued_for_recovery',
     errorDetails,
   };
 }
@@ -368,15 +477,34 @@ async function dispatchInboundFunnelReply(
   deps: {
     notifyWhatsApp: typeof sendWhatsAppNotification;
     getAppUrl: () => string | undefined;
+    getNowMs: () => number;
   }
 ): Promise<ReturnType<typeof classifyOutboundOutcome>> {
-  const recipientName = (input.recipientName || '').trim() || 'Prospect';
+  const windowCheck = evaluateServiceWindowEligibility(input.serviceWindow, deps.getNowMs());
+  if (!windowCheck.eligible) {
+    return {
+      templateSent: false,
+      sessionReplySent: false,
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      suppressed: false,
+      reconciliationRequired: false,
+      queuedForRecovery: false,
+      eventStatus: 'failed',
+      clearRecoveryPayload: true,
+      outcomeLabel: 'service_window_blocked',
+      errorDetails: `${windowCheck.errorCode}: ${windowCheck.errorMessage}`.slice(0, 300),
+    };
+  }
+
+  const recipientName = (input.recipientName || '').trim();
   const trackedUrl = buildTrackedFunnelUrl(input.phoneKey, effectiveRefId, deps.getAppUrl());
   const sendResult = await deps.notifyWhatsApp({
     workflow: 'funnel_link_reply',
     destinationPhone: input.phoneKey,
     recipientName,
     jobKey: input.deliveryId ? `webhook:wanotifier:${input.deliveryId}` : undefined,
+    serviceWindow: input.serviceWindow,
     variables: {
       recipientName,
       trackedUrl,
@@ -389,6 +517,7 @@ async function dispatchInboundFunnelReply(
 export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {}) {
   const getWebhookSecret = deps.getWebhookSecret ?? (() => process.env.WANOTIFIER_WEBHOOK_SECRET);
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
+  const getNowMs = deps.getNowMs ?? (() => Date.now());
   const outboundWaitBudgetMs = Math.max(
     50,
     Math.min(9_000, deps.outboundWaitBudgetMs ?? DEFAULT_OUTBOUND_WAIT_BUDGET_MS)
@@ -501,6 +630,38 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
     const isInboundMessageEvent = eventType === 'message.received' && !isOutboundOrStatus;
     const contactName = extractWaNotifierContactName(payloadRecord);
     const contactSubStatus = extractContactSubscriptionStatus(payloadRecord, allRecords);
+    const rawTimestampInfo = isInboundMessageEvent
+      ? extractWaNotifierInboundTimestamp(payloadRecord)
+      : null;
+    const nowMs = getNowMs();
+    const parsedTimestamp = isInboundMessageEvent
+      ? parseInboundEventTimestamp(rawTimestampInfo?.raw, nowMs)
+      : null;
+
+    const serviceWindowEvidence: InboundServiceWindowEvidence | null =
+      isInboundMessageEvent && parsedTimestamp?.ok
+        ? {
+            isAuthenticatedInbound: true,
+            sourceEventId: deliveryId,
+            sourceMessageId: messageId || null,
+            inboundTimestampIso: parsedTimestamp.timestampIso,
+            inboundTimestampSource: rawTimestampInfo?.source || 'unknown',
+            serviceWindowExpiresAtIso: parsedTimestamp.expiresAtIso,
+            replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
+          }
+        : null;
+
+    const auditBase = {
+      sourceEventId: deliveryId,
+      sourceMessageId: messageId || null,
+      inboundTimestampRaw:
+        rawTimestampInfo?.raw !== undefined && rawTimestampInfo?.raw !== null
+          ? String(rawTimestampInfo.raw).slice(0, 64)
+          : null,
+      inboundTimestampIso: parsedTimestamp?.ok ? parsedTimestamp.timestampIso : null,
+      inboundTimestampSource: rawTimestampInfo?.source ?? null,
+      serviceWindowExpiresAtIso: parsedTimestamp?.ok ? parsedTimestamp.expiresAtIso : null,
+    };
 
     const recoveryPayload: InboundRecoveryPayload | null =
       isInboundMessageEvent && phoneCandidate
@@ -511,6 +672,11 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
             parsedRefId,
             optAction,
             deliveryId,
+            serviceWindow: serviceWindowEvidence,
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: Boolean(serviceWindowEvidence),
+              outcome: serviceWindowEvidence ? 'claimed_pending_dispatch' : 'timestamp_unavailable_or_unverified',
+            }),
           }
         : null;
 
@@ -611,6 +777,11 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         parsedRefId,
         optAction,
         deliveryId,
+        serviceWindow: serviceWindowEvidence,
+        ...buildInboundAuditRecord(auditBase, {
+          recoverable: Boolean(serviceWindowEvidence),
+          outcome: 'processing',
+        }),
       };
 
       const stateOutcome = await prepareInboundMessageState(inboundInput, {
@@ -626,7 +797,13 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           status: 'processed',
           phoneKey: phoneCandidate.phoneKey,
           refId: 'OPT_OUT',
-          clearRecoveryPayload: true,
+          replacementRecoveryPayload: {
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: false,
+              outcome: 'opted_out_stop',
+              providerAccepted: false,
+            }),
+          },
         });
         res.status(200).json({
           ok: true,
@@ -634,6 +811,8 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           deliveryId,
           optedOut: true,
           templateSent: false,
+          sessionReplySent: false,
+          deliveryConfirmed: false,
         });
         return;
       }
@@ -651,7 +830,13 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           phoneKey: phoneCandidate.phoneKey,
           refId: stateOutcome.effectiveRefId,
           errorDetails: 'RECIPIENT_OPTED_OUT',
-          clearRecoveryPayload: true,
+          replacementRecoveryPayload: {
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: false,
+              outcome: 'suppressed_opt_out',
+              providerAccepted: false,
+            }),
+          },
         });
         res.status(200).json({
           ok: true,
@@ -660,7 +845,39 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           ref: stateOutcome.effectiveRefId,
           optedOut: true,
           templateSent: false,
+          sessionReplySent: false,
+          deliveryConfirmed: false,
           suppressed: true,
+        });
+        return;
+      }
+
+      // Enforce verified 24-hour customer service window before any outbound session reply.
+      const windowCheck = evaluateServiceWindowEligibility(serviceWindowEvidence, getNowMs());
+      if (!windowCheck.eligible) {
+        await updateEventStatus(claim.id, {
+          status: 'failed',
+          phoneKey: phoneCandidate.phoneKey,
+          refId: stateOutcome.effectiveRefId,
+          errorDetails: `${windowCheck.errorCode}: ${windowCheck.errorMessage}`.slice(0, 300),
+          replacementRecoveryPayload: {
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: false,
+              outcome: 'service_window_blocked',
+              providerAccepted: false,
+            }),
+          },
+        });
+        res.status(200).json({
+          ok: true,
+          event: eventType,
+          deliveryId,
+          ref: stateOutcome.effectiveRefId,
+          templateSent: false,
+          sessionReplySent: false,
+          deliveryConfirmed: false,
+          serviceWindowEligible: false,
+          reasonCode: windowCheck.errorCode,
         });
         return;
       }
@@ -668,14 +885,30 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
       const sendPromise = dispatchInboundFunnelReply(
         inboundInput,
         stateOutcome.effectiveRefId,
-        { notifyWhatsApp, getAppUrl }
+        { notifyWhatsApp, getAppUrl, getNowMs }
       ).then(async (outcome) => {
+        const nextPayload = outcome.queuedForRecovery
+          ? {
+              ...inboundInput,
+              ...buildInboundAuditRecord(auditBase, {
+                recoverable: true,
+                outcome: outcome.outcomeLabel,
+                providerAccepted: false,
+              }),
+            }
+          : {
+              ...buildInboundAuditRecord(auditBase, {
+                recoverable: false,
+                outcome: outcome.outcomeLabel,
+                providerAccepted: outcome.providerAccepted,
+              }),
+            };
         await updateEventStatus(claim.id, {
           status: outcome.eventStatus,
           phoneKey: phoneCandidate.phoneKey,
           refId: stateOutcome.effectiveRefId,
           errorDetails: outcome.errorDetails,
-          clearRecoveryPayload: outcome.clearRecoveryPayload,
+          replacementRecoveryPayload: nextPayload,
         }).catch(() => {});
         return outcome;
       });
@@ -688,12 +921,19 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
       ]);
 
       if (budgetResult.timedOut) {
-        // DB state & recovery_payload are safely persisted; acknowledge promptly within 10s limit.
+        // DB state & audit/recovery metadata are safely persisted; acknowledge promptly within 10s limit.
         void sendPromise.catch((err) => {
           const errorDetails = sanitizeErrorText((err as Error).message || 'Async outbound failed').slice(0, 300);
           void updateEventStatus(claim.id, {
             status: 'failed',
             errorDetails,
+            replacementRecoveryPayload: {
+              ...buildInboundAuditRecord(auditBase, {
+                recoverable: false,
+                outcome: 'uncertain_manual_review',
+                providerAccepted: false,
+              }),
+            },
           }).catch(() => {});
         });
         res.status(202).json({
@@ -703,6 +943,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           deliveryId,
           ref: stateOutcome.effectiveRefId,
           processingAsync: true,
+          deliveryConfirmed: false,
         });
         return;
       }
@@ -714,6 +955,10 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         deliveryId,
         ref: stateOutcome.effectiveRefId,
         templateSent: outcome.templateSent,
+        sessionReplySent: outcome.sessionReplySent,
+        providerAccepted: outcome.providerAccepted,
+        deliveryConfirmed: false,
+        serviceWindowEligible: true,
         ...(outcome.suppressed ? { suppressed: true } : {}),
         ...(outcome.reconciliationRequired ? { reconciliationRequired: true } : {}),
         ...(outcome.queuedForRecovery ? { queuedForRecovery: true } : {}),
@@ -735,16 +980,45 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
 function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
+  if (rec.recoverable === false) return null;
   if (typeof rec.phoneKey !== 'string' || typeof rec.rawPhone !== 'string') return null;
   const parsedRefId = typeof rec.parsedRefId === 'string' && rec.parsedRefId ? rec.parsedRefId : 'DIRECT';
   const optAction =
     rec.optAction === 'opt_out' || rec.optAction === 'opt_in' ? rec.optAction : null;
   const recipientName =
-    typeof rec.recipientName === 'string' && rec.recipientName.trim()
-      ? rec.recipientName.trim()
-      : 'Prospect';
+    typeof rec.recipientName === 'string' ? rec.recipientName.trim() : '';
   const deliveryId =
     typeof rec.deliveryId === 'string' && rec.deliveryId.trim() ? rec.deliveryId.trim() : undefined;
+
+  let serviceWindow: InboundServiceWindowEvidence | null = null;
+  if (rec.serviceWindow && typeof rec.serviceWindow === 'object' && !Array.isArray(rec.serviceWindow)) {
+    const sw = rec.serviceWindow as Record<string, unknown>;
+    if (
+      sw.isAuthenticatedInbound === true &&
+      typeof sw.sourceEventId === 'string' &&
+      sw.sourceEventId.trim() &&
+      typeof sw.inboundTimestampIso === 'string' &&
+      sw.inboundTimestampIso.trim()
+    ) {
+      serviceWindow = {
+        isAuthenticatedInbound: true,
+        sourceEventId: sw.sourceEventId.trim(),
+        sourceMessageId: typeof sw.sourceMessageId === 'string' ? sw.sourceMessageId : null,
+        inboundTimestampIso: sw.inboundTimestampIso.trim(),
+        inboundTimestampSource:
+          typeof sw.inboundTimestampSource === 'string' ? sw.inboundTimestampSource : 'unknown',
+        serviceWindowExpiresAtIso:
+          typeof sw.serviceWindowExpiresAtIso === 'string' ? sw.serviceWindowExpiresAtIso : null,
+        replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
+      };
+    }
+  }
+
+  const audit =
+    rec.audit && typeof rec.audit === 'object' && !Array.isArray(rec.audit)
+      ? (rec.audit as InboundAuditEvidence)
+      : undefined;
+
   return {
     phoneKey: rec.phoneKey,
     rawPhone: rec.rawPhone,
@@ -752,13 +1026,16 @@ function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
     parsedRefId,
     optAction,
     deliveryId,
+    recoverable: rec.recoverable !== false,
+    serviceWindow,
+    audit,
   };
 }
 
 export async function recoverPendingWaNotifierWebhooks(
   deps: WaNotifierWebhookDeps = {},
   limit = 50
-): Promise<{ attempted: number; recovered: number }> {
+): Promise<{ attempted: number; recovered: number; expired: number }> {
   const findPending = deps.findRecoverableEvents ?? findRecoverableWebhookEvents;
   const claimPending = deps.claimRecoverableEvent ?? claimRecoverableWebhookEvent;
   const updateEventStatus = deps.updateEventStatus ?? updateDurableWebhookEventStatus;
@@ -766,26 +1043,46 @@ export async function recoverPendingWaNotifierWebhooks(
   const findReferral = deps.findWhatsAppReferralByPhone ?? findWhatsAppReferralByPhone;
   const recordOptOut = deps.recordOptOut ?? recordWhatsAppOptOut;
   const clearOptOut = deps.clearOptOut ?? clearWhatsAppOptOut;
+  const suppressPendingJobs =
+    deps.suppressPendingJobs ??
+    (deps.recordOptOut
+      ? async () => 0
+      : async (rawPhone: string, reason: string) => {
+          if (!(process.env.DATABASE_URL || '').trim()) return 0;
+          return suppressPendingJobsForPhone(rawPhone, reason);
+        });
   const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
+  const getNowMs = deps.getNowMs ?? (() => Date.now());
 
   const rows: WebhookEventRow[] = await findPending('wanotifier', limit);
   let attempted = 0;
   let recovered = 0;
+  let expired = 0;
 
   for (const row of rows) {
+    const recoveryInput = parseRecoveryPayload(row.recovery_payload);
+    if (!recoveryInput) {
+      continue;
+    }
+
     const claimed = await claimPending(row.id);
     if (!claimed) continue;
     attempted += 1;
 
-    const recoveryInput = parseRecoveryPayload(row.recovery_payload);
-    if (!recoveryInput) {
-      await updateEventStatus(row.id, {
-        status: 'ignored',
-        errorDetails: 'missing_recovery_payload',
-      });
-      continue;
-    }
+    const auditBase = {
+      sourceEventId: recoveryInput.audit?.sourceEventId || recoveryInput.deliveryId || row.delivery_id,
+      sourceMessageId: recoveryInput.audit?.sourceMessageId ?? recoveryInput.serviceWindow?.sourceMessageId ?? null,
+      inboundTimestampRaw: recoveryInput.audit?.inboundTimestampRaw ?? null,
+      inboundTimestampIso:
+        recoveryInput.audit?.inboundTimestampIso ?? recoveryInput.serviceWindow?.inboundTimestampIso ?? null,
+      inboundTimestampSource:
+        recoveryInput.audit?.inboundTimestampSource ?? recoveryInput.serviceWindow?.inboundTimestampSource ?? null,
+      serviceWindowExpiresAtIso:
+        recoveryInput.audit?.serviceWindowExpiresAtIso ??
+        recoveryInput.serviceWindow?.serviceWindowExpiresAtIso ??
+        null,
+    };
 
     try {
       const stateOutcome = await prepareInboundMessageState(
@@ -802,14 +1099,42 @@ export async function recoverPendingWaNotifierWebhooks(
       );
 
       if (stateOutcome.optedOut) {
+        await suppressPendingJobs(recoveryInput.rawPhone, 'inbound_keyword_stop');
         await updateEventStatus(row.id, {
           status: 'processed',
           phoneKey: recoveryInput.phoneKey,
           refId: 'OPT_OUT',
           errorDetails: null,
-          clearRecoveryPayload: true,
+          replacementRecoveryPayload: {
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: false,
+              outcome: 'opted_out_stop',
+              providerAccepted: false,
+            }),
+          },
         });
         recovered += 1;
+        continue;
+      }
+
+      // Check original 24-hour service window before EVERY recovery attempt.
+      // Never extend the original window using recovery execution time.
+      const windowCheck = evaluateServiceWindowEligibility(recoveryInput.serviceWindow, getNowMs());
+      if (!windowCheck.eligible) {
+        await updateEventStatus(row.id, {
+          status: 'failed',
+          phoneKey: recoveryInput.phoneKey,
+          refId: stateOutcome.effectiveRefId,
+          errorDetails: `${windowCheck.errorCode}: ${windowCheck.errorMessage}`.slice(0, 300),
+          replacementRecoveryPayload: {
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: false,
+              outcome: 'service_window_expired_terminal',
+              providerAccepted: false,
+            }),
+          },
+        });
+        expired += 1;
         continue;
       }
 
@@ -822,18 +1147,36 @@ export async function recoverPendingWaNotifierWebhooks(
         {
           notifyWhatsApp,
           getAppUrl,
+          getNowMs,
         }
       );
+
+      const nextPayload = outcome.queuedForRecovery
+        ? {
+            ...recoveryInput,
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: true,
+              outcome: outcome.outcomeLabel,
+              providerAccepted: false,
+            }),
+          }
+        : {
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: false,
+              outcome: outcome.outcomeLabel,
+              providerAccepted: outcome.providerAccepted,
+            }),
+          };
 
       await updateEventStatus(row.id, {
         status: outcome.eventStatus,
         phoneKey: recoveryInput.phoneKey,
         refId: stateOutcome.effectiveRefId,
         errorDetails: outcome.errorDetails,
-        clearRecoveryPayload: outcome.clearRecoveryPayload,
+        replacementRecoveryPayload: nextPayload,
       });
 
-      if (outcome.templateSent) {
+      if (outcome.sessionReplySent) {
         recovered += 1;
       }
     } catch (err) {
@@ -844,5 +1187,5 @@ export async function recoverPendingWaNotifierWebhooks(
     }
   }
 
-  return { attempted, recovered };
+  return { attempted, recovered, expired };
 }

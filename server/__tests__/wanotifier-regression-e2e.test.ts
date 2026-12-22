@@ -731,8 +731,8 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
 
     const whatsappSvc = createWhatsAppService({
       getEnv: () => ({
+        WANOTIFIER_API_KEY: 'wn_e2e_mock_api_key',
         WANOTIFIER_PAYLOAD_MODE: 'custom',
-        WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/funnel',
         WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge1',
         WANOTIFIER_NUDGE_02_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge2',
         WANOTIFIER_NUDGE_03_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge3',
@@ -741,6 +741,7 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
         WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-event-day',
         WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-final-lead',
       }),
+      getNowMs: db.getNowMs,
       maxAttempts: 1,
       checkConsent: async (phoneKey, requireExplicit) => {
         if (!requireExplicit) return { allowed: true, reasonCode: null, reasonMessage: null };
@@ -758,7 +759,7 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
       fetchImpl: (async (input, init) => {
         const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
         wanotifierDispatches.push({ url: String(input), body });
-        return new Response(JSON.stringify({ id: `wamid_e2e_${wanotifierDispatches.length}` }), {
+        return new Response(JSON.stringify({ error: false, id: `wamid_e2e_${wanotifierDispatches.length}` }), {
           status: 200,
         });
       }) as typeof fetch,
@@ -772,6 +773,7 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
         void createWaNotifierWebhookHandler({
           getWebhookSecret: () => webhookSecret,
           isProduction: () => false,
+          getNowMs: db.getNowMs,
           getAppUrl: () => 'https://crestline-webinar-funnel.onrender.com',
           claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
           updateEventStatus: (id, updates) => updateDurableWebhookEventStatus(id, updates, db.runner),
@@ -869,7 +871,11 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
       event: 'message.received',
       data: {
         contact: { whatsapp_number: '+919800001111' },
-        message: { message_id: 'wamid_e2e_ref', text: { body: 'Send link [Ref:910000847301]' } },
+        message: {
+          message_id: 'wamid_e2e_ref',
+          created_datetime: new Date(startMs - 60_000).toISOString(),
+          text: { body: 'Send link [Ref:910000847301]' },
+        },
       },
     });
     const sig = crypto.createHmac('sha256', webhookSecret).update(inboundBody).digest('hex');
@@ -884,7 +890,11 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
       body: inboundBody,
     });
     assert.equal(inboundRes.status, 200);
-    assert.equal(wanotifierDispatches[0].body.workflow, 'funnel_link_reply');
+    assert.ok(wanotifierDispatches[0].url.startsWith('https://app.wanotifier.com/api/v1/messages?key='));
+    assert.equal(
+      ((wanotifierDispatches[0].body.message as { text?: { preview_url?: boolean } })?.text?.preview_url),
+      false
+    );
 
     // 2. New lead + Downline Lead Alert routed exclusively to Telegram
     const sponsorLeadRes = await fetch(`${baseUrl}/api/lead`, {

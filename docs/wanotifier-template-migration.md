@@ -6,8 +6,7 @@
 **Revision Date:** 2026-12-19 (AiSensy Permanently Retired; DL Workflows Split into `dlTelegramWorkflows.ts`; `.xlsx` Regenerated for 8 Lead Workflows)  
 **Security Rule:** Never write real API keys, signing secrets, or unique WANotifier notification trigger URLs into this Markdown file, the companion `.xlsx` workbook, or any Git-tracked file. Store all live credentials only in Render environment variables or your owner password vault.
 
-> [!IMPORTANT]
-> **Final Scope (2026-12-19):** Active WANotifier scope is strictly **8 Lead/inbound WhatsApp workflows** (`server/leadWhatsAppWorkflows.ts`). The 3 Downline Leader (DL) workflows (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`) live separately in `server/dlTelegramWorkflows.ts` and route exclusively to Telegram (pending Phase 3; unavailable jobs stay in `blocked_provider_unavailable`). The companion workbook `docs/wanotifier-template-migration.xlsx` has been regenerated to include **only** the 8 Lead WhatsApp workflows.
+> **Final Scope (Option A — 2026-12-22):** Active Lead WhatsApp scope is **8 workflows**: **1 free-form session reply** (`funnel_link_reply` via WANotifier Messaging API using `WANOTIFIER_API_KEY`) + **7 template-based transactional notification workflows** (`2, 2, 2, 5, 4, 4, 4` parameters). The externally approved Funnel Link Reply **Marketing** template remains in WANotifier **inactive in application automation** (no automatic fallback; do not delete externally). The 3 Downline Leader (DL) workflows (`downline_lead_alert`, `crestline_booking_confirmation_dl`, `crestline_reminder_final_dl`) live separately in `server/dlTelegramWorkflows.ts` and route exclusively to Telegram.
 
 ---
 
@@ -33,7 +32,7 @@ See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specificat
 ### Phase 1 Notification Endpoints (`8` Target Lead/Inbound WANotifier URLs; `3` DL URLs Marked for Future Removal)
 | # | Workflow | Webhook URL Env Var | Var Keys Env Var (`default` mode) | Param Count Env Var | Params (`{{1}}..{{N}}`) | Meta Category | Target WANotifier Scope |
 | :---: | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | `funnel_link_reply` | `WANOTIFIER_FUNNEL_WEBHOOK_URL` | `WANOTIFIER_FUNNEL_VAR_KEYS` | `WANOTIFIER_FUNNEL_PARAM_COUNT` | `[recipientName, trackedUrl]` (2) | Utility | **KEEP (Lead / Inbound)** |
+| 1 | `funnel_link_reply` | *(retired — use `WANOTIFIER_API_KEY`)* | *(retired)* | *(retired)* | Free-form text (`recipientName` optional, `trackedUrl`, sender `Rajiv Mehta`, `preview_url: false`) | **Session Reply** *(approved Marketing template retained inactive)* | **KEEP (Lead / Inbound — Messaging API)** |
 | 2 | `downline_lead_alert` | `WANOTIFIER_ALERT_WEBHOOK_URL` | `WANOTIFIER_ALERT_VAR_KEYS` | `WANOTIFIER_ALERT_PARAM_COUNT` | `[leadName, age, location]` (3) | Utility | **REMOVE -> Telegram** |
 | 3 | `crestline_nudge_01_gentle` | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `WANOTIFIER_NUDGE_01_VAR_KEYS` | `WANOTIFIER_NUDGE_01_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** | **KEEP (Lead)** |
 | 4 | `crestline_nudge_02_interest` | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `WANOTIFIER_NUDGE_02_VAR_KEYS` | `WANOTIFIER_NUDGE_02_PARAM_COUNT` | `[firstName, resumeUrl]` (2) | **Marketing** | **KEEP (Lead)** |
@@ -47,24 +46,21 @@ See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specificat
 
 ### Core Reference Copy & Discrepancy Resolution
 
-### 1) Funnel link reply (`funnel_link_reply`)
+### 1) Funnel link reply (`funnel_link_reply`) — **Option A: Free-Form Session Reply (Approved Marketing Template Retained Inactive)**
+> [!IMPORTANT]
+> Leadership approved replacing the Funnel Link Reply **Marketing** template with a free-form session reply sent via `POST https://app.wanotifier.com/api/v1/messages?key=<WANOTIFIER_API_KEY>` strictly inside an active verified 24-hour customer service window. Do **not** delete the externally configured template or notification, and do **not** configure `WANOTIFIER_FUNNEL_WEBHOOK_URL` as a fallback.
+
 | Field | Value / Owner Entry |
 | :--- | :--- |
-| **Existing AiSensy Campaign Env / Default** | `AISENSY_FUNNEL_CAMPAIGN` -> `funnel_link_reply` *(confirm against AiSensy export)* |
-| **Exact Template Name** | `funnel_link_reply` |
-| **Template Text** | `Hi {{1}}, thank you for reaching out! Tap the link below to unlock your training video and reserve your session seat: {{2}}` |
-| **Language** | `English` (`en`) |
-| **Meta Category** | `Utility` |
-| **Header / Footer** | None confirmed in repository *(verify AiSensy export)* |
-| **Buttons** | None confirmed *(URL embedded in body; verify AiSensy export)* |
-| **Media Requirements** | None (Text only) |
-| **Variable Order (Code -> Meta)** | `{{1}}` = `recipientName` (default `'Prospect'`), `{{2}}` = `trackedUrl` |
-| **Example Variable Values** | `{{1}}`: `Rahul`<br>`{{2}}`: `https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=123456789012` *(Owner sample used `cresdtline` typo; keep approved template body untouched)* |
-| **WANotifier Template Name** | *Owner to fill after WABA sync / submission* |
-| **WANotifier Approval Status** | *Pending (`Pending Sync` / `Submitted` / `Approved`)* |
-| **Meta Reapproval Flag** | Required if new WABA is created; keep existing body intact if retained on same WABA. |
-| **Transactional Notification Name** | `Crestline - Funnel Link Reply` |
-| **Generated Notification URL (Env Var)** | Store only in Render: `WANOTIFIER_FUNNEL_WEBHOOK_URL` *(never commit actual URL)* |
+| **Dispatch Mechanism** | WANotifier Messaging API (`server/wanotifierMessaging.ts`) — `preview_url: false` |
+| **Credential Env Var** | `WANOTIFIER_API_KEY` (server-side only; never commit or log) |
+| **Retired Runtime Env Vars** | `WANOTIFIER_FUNNEL_WEBHOOK_URL`, `WANOTIFIER_FUNNEL_VAR_KEYS`, `WANOTIFIER_FUNNEL_PARAM_COUNT` (ignored; config validator warns if set) |
+| **Approved External Template Status** | Meta-approved **Marketing** template retained externally in WANotifier dashboard; **inactive in application automation** (no fallback) |
+| **Message Structure** | `Hi <recipientName or "there">, thank you for reaching out! Here is the link to view the introductory information and reserve your session seat:\n\n<trackedUrl>\n\nThanks,\nRajiv Mehta` |
+| **Sender Identity** | Always `Rajiv Mehta` (never substituted for recipient name) |
+| **Service Window Rule** | Verified authenticated inbound event timestamp only; `nowMs < inboundMs + 24h` (naive offset-free timestamps fail closed until timezone is confirmed) |
+| **Consent & Suppression Rule** | Blocked for opted-out, suppressed, or explicitly declined-consent (`opt_in_status = FALSE`) contacts; unknown consent allowed once without setting general marketing opt-in |
+| **Delivery Honesty & Retries** | `error: false` means provider accepted (not delivered); HTTP 429 retryable (window re-checked); 5xx/timeout/malformed/ambiguous outcomes mark `uncertain_timeout` with zero blind auto-retries |
 
 ### 2) Downline lead alert (`downline_lead_alert`) — **SUPERSEDED: Moving to Telegram (Remove from WANotifier in Phase 5)**
 > [!NOTE]

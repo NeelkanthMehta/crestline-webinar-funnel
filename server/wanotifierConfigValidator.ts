@@ -1,15 +1,20 @@
 import {
+  DEPRECATED_FUNNEL_TEMPLATE_ENV_VARS,
   getLeadWorkflowConfig,
   getRequiredFieldCount,
   type LeadWhatsAppWorkflowId,
   REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
+  TEMPLATE_LEAD_WHATSAPP_WORKFLOWS,
 } from './leadWhatsAppWorkflows.ts';
+import { WANOTIFIER_API_KEY_ENV_VAR } from './wanotifierMessaging.ts';
 
 export interface WaNotifierConfigValidationResult {
   valid: boolean;
   provider: 'wanotifier';
   payloadMode: string;
   checkedWorkflows: number;
+  sessionReplyWorkflows: number;
+  templateWorkflows: number;
   errors: string[];
   warnings: string[];
 }
@@ -103,7 +108,11 @@ function validateWorkflowConfigEntry(
 
 /**
  * Validates WANotifier configuration strictly for the 8 required Lead/inbound
- * WhatsApp workflows. Downline Leader (DL) notifications belong exclusively to Telegram.
+ * WhatsApp workflows:
+ * - 1 free-form session reply (`funnel_link_reply`) via Messaging API (`WANOTIFIER_API_KEY`)
+ * - 7 template-based transactional workflows via dedicated HTTPS webhook URLs
+ *
+ * Downline Leader (DL) notifications belong exclusively to Telegram.
  */
 export function validateWaNotifierConfig(
   env: Record<string, string | undefined> = process.env
@@ -118,11 +127,29 @@ export function validateWaNotifierConfig(
     );
   }
 
+  const apiKey = (env[WANOTIFIER_API_KEY_ENV_VAR] || '').trim();
+  if (!apiKey) {
+    errors.push(
+      `${WANOTIFIER_API_KEY_ENV_VAR} is missing (required for free-form Messaging API session reply "funnel_link_reply"; no template fallback is permitted).`
+    );
+  } else if (looksLikePlaceholder(apiKey)) {
+    errors.push(`${WANOTIFIER_API_KEY_ENV_VAR} still contains placeholder text.`);
+  }
+
   const webhookSecret = (env.WANOTIFIER_WEBHOOK_SECRET || '').trim();
   if (!webhookSecret) {
     errors.push('WANOTIFIER_WEBHOOK_SECRET is missing (required for HMAC-SHA256 webhook verification).');
   } else if (looksLikePlaceholder(webhookSecret) || webhookSecret.length < 16) {
     errors.push('WANOTIFIER_WEBHOOK_SECRET must be a real random signing secret (>= 16 chars).');
+  }
+
+  const deprecatedFunnelVars = DEPRECATED_FUNNEL_TEMPLATE_ENV_VARS.filter((name) =>
+    Boolean((env[name] || '').trim())
+  );
+  if (deprecatedFunnelVars.length > 0) {
+    warnings.push(
+      `Deprecated Funnel Link Reply template env var(s) detected (${deprecatedFunnelVars.join(', ')}). funnel_link_reply uses the free-form Messaging API (${WANOTIFIER_API_KEY_ENV_VAR}) exclusively; these variables are ignored and cannot be used as a fallback.`
+    );
   }
 
   const deprecatedDlVars = [
@@ -137,7 +164,7 @@ export function validateWaNotifierConfig(
   }
 
   const seenUrls = new Map<string, LeadWhatsAppWorkflowId>();
-  for (const workflow of REQUIRED_LEAD_WHATSAPP_WORKFLOWS) {
+  for (const workflow of TEMPLATE_LEAD_WHATSAPP_WORKFLOWS) {
     validateWorkflowConfigEntry(workflow, rawPayloadMode, env, seenUrls, errors);
   }
 
@@ -146,6 +173,8 @@ export function validateWaNotifierConfig(
     provider: 'wanotifier',
     payloadMode: rawPayloadMode,
     checkedWorkflows: REQUIRED_LEAD_WHATSAPP_WORKFLOWS.length,
+    sessionReplyWorkflows: 1,
+    templateWorkflows: TEMPLATE_LEAD_WHATSAPP_WORKFLOWS.length,
     errors,
     warnings,
   };

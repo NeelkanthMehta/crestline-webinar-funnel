@@ -69,10 +69,13 @@ describe('WhatsApp recipient normalization & channel separation', () => {
     assert.equal(isLeadWhatsAppWorkflowId('unknown_workflow'), false);
   });
 
-  it('maps template variables and sanitizes empty placeholders for Lead WANotifier workflows', () => {
+  it('maps template variables and marks funnel_link_reply as a session reply ignoring retired template vars', () => {
     const env = {
-      WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/t/funnel',
+      WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/t/retired-funnel',
       WANOTIFIER_FUNNEL_VAR_KEYS: 'var1,var2',
+      WANOTIFIER_FUNNEL_PARAM_COUNT: '2',
+      WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/t/nudge-1',
+      WANOTIFIER_NUDGE_01_VAR_KEYS: 'n1,n2',
     };
 
     const funnel = resolveLeadWorkflowTemplate(
@@ -80,12 +83,21 @@ describe('WhatsApp recipient normalization & channel separation', () => {
       { recipientName: '  ', trackedUrl: 'https://example.com/?ref=DL01' },
       env
     );
-    assert.deepEqual(funnel.positionalParams, ['See details', 'https://example.com/?ref=DL01']);
-    assert.deepEqual(funnel.namedVariables, {
-      recipientName: 'See details',
-      trackedUrl: 'https://example.com/?ref=DL01',
-    });
-    assert.deepEqual(funnel.wanotifierDefaultVarKeys, ['var1', 'var2']);
+    assert.equal(funnel.messageKind, 'session_reply');
+    assert.equal(funnel.category, 'session');
+    assert.equal(funnel.requiresActiveServiceWindow, true);
+    assert.equal(funnel.wanotifierWebhookUrl, '');
+    assert.equal(funnel.wanotifierDefaultVarKeys, null);
+    assert.equal(funnel.wanotifierConfiguredParamCount, null);
+
+    const nudge = resolveLeadWorkflowTemplate(
+      'crestline_nudge_01_gentle',
+      { firstName: '  ', resumeUrl: 'https://example.com/resume' },
+      env
+    );
+    assert.equal(nudge.messageKind, 'template');
+    assert.deepEqual(nudge.positionalParams, ['See details', 'https://example.com/resume']);
+    assert.deepEqual(nudge.wanotifierDefaultVarKeys, ['n1', 'n2']);
   });
 });
 
@@ -378,6 +390,7 @@ describe('Inbound WANotifier webhook & Lead capture channel routing', () => {
           message: {
             from: '+91 9876543210',
             direction: 'inbound',
+            created_datetime: new Date(Date.now() - 60_000).toISOString(),
             message: { body: 'Interested [Ref:910000847301]' },
           },
           contact: { whatsapp_number: '+919876543210', subscription: 'subscribed' },

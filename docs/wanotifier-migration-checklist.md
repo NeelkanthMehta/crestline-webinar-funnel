@@ -52,8 +52,8 @@
   - Create dedicated BotFather bot, set `TELEGRAM_BOT_TOKEN` & `TELEGRAM_WEBHOOK_SECRET` as Render `sync: false` secrets, register webhook with `secret_token`.
 - [ ] **WABA & WhatsApp Number Retention Check (Leads Only):** Confirm whether existing AiSensy WABA & number migrate to WANotifier or use a new number; update `FUNNEL_WHATSAPP_NUMBER` if changed.
 - [ ] **Resolve `video_dropoff_nudge` Template Parameter Count:** Confirm whether the legacy Meta template uses 2 variables (`leadName`, `resumeUrl`) if retained for rollback.
-- [ ] **Create & Save Target 8 Lead/Inbound Transactional Notifications in WANotifier (DO NOT create the 3 DL templates in WANotifier):**
-  - `funnel_link_reply` -> `WANOTIFIER_FUNNEL_WEBHOOK_URL`
+- [ ] **Configure Option A Session Reply + Save 7 Template-Based Transactional Notifications in WANotifier (DO NOT create the 3 DL templates in WANotifier):**
+  - `funnel_link_reply` -> **Messaging API session reply** (`WANOTIFIER_API_KEY`, `preview_url: false`; `WANOTIFIER_FUNNEL_WEBHOOK_URL` retired/inactive, approved Marketing template retained externally)
   - `crestline_nudge_01_gentle` -> `WANOTIFIER_NUDGE_01_WEBHOOK_URL`
   - `crestline_nudge_02_interest` -> `WANOTIFIER_NUDGE_02_WEBHOOK_URL`
   - `crestline_nudge_03_action` -> `WANOTIFIER_NUDGE_03_WEBHOOK_URL`
@@ -76,7 +76,7 @@
 ## 3. Live Staging Verification & Cutover (Not Yet Executed)
 
 - [ ] **Live WANotifier Account Smoke Test — Leads Only (Controlled Test Phones):**
-  - Inbound `[Ref:910000847301]` -> `whatsapp_referrals` row -> `funnel_link_reply` received on WhatsApp.
+  - Inbound `[Ref:910000847301]` (with verified timestamp inside 24h window) -> `whatsapp_referrals` row -> free-form `funnel_link_reply` received via Messaging API (`preview_url: false`, sender `Rajiv Mehta`).
   - Cal ID & Webinar.gg booking -> `crestline_booking_confirmation_lead` received.
   - `/api/cron/run` -> `crestline_nudge_01..03` + `crestline_reminder_booking` / `event_day` / `final_lead` received and flags flipped only on `accepted`.
   - Inbound `STOP` -> Lead opt-out persisted and subsequent Lead WA sends suppressed (without affecting any DL Telegram binding).

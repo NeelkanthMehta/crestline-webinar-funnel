@@ -21,14 +21,18 @@ services:
       - key: APP_URL
         sync: false
       # Lead WhatsApp Messaging — WANotifier (exclusive provider; AiSensy permanently retired)
+      # Option A: funnel_link_reply uses free-form Messaging API (WANOTIFIER_API_KEY);
+      # the 7 remaining workflows use transactional notification webhooks (WANOTIFIER_PAYLOAD_MODE=custom).
+      - key: WANOTIFIER_API_KEY
+        sync: false
       - key: WANOTIFIER_PAYLOAD_MODE
         value: "custom"
       - key: WANOTIFIER_RECIPIENT_PHONE_KEY
         value: "whatsapp_number"
       - key: WANOTIFIER_WEBHOOK_SECRET
         sync: false
-      - key: WANOTIFIER_FUNNEL_WEBHOOK_URL
-        sync: false
+      # Retired/inactive from runtime (Option A): WANOTIFIER_FUNNEL_WEBHOOK_URL,
+      # WANOTIFIER_FUNNEL_VAR_KEYS, WANOTIFIER_FUNNEL_PARAM_COUNT must NOT be set as fallback.
       - key: WANOTIFIER_NUDGE_01_WEBHOOK_URL
         sync: false
       - key: WANOTIFIER_NUDGE_02_WEBHOOK_URL
@@ -43,8 +47,6 @@ services:
         sync: false
       - key: WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL
         sync: false
-      - key: WANOTIFIER_FUNNEL_VAR_KEYS
-        sync: false
       - key: WANOTIFIER_NUDGE_01_VAR_KEYS
         sync: false
       - key: WANOTIFIER_NUDGE_02_VAR_KEYS
@@ -58,8 +60,6 @@ services:
       - key: WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS
         sync: false
       - key: WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS
-        sync: false
-      - key: WANOTIFIER_FUNNEL_PARAM_COUNT
         sync: false
       - key: WANOTIFIER_NUDGE_01_PARAM_COUNT
         sync: false

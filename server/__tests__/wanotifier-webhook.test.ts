@@ -118,14 +118,14 @@ function createMockWebhookDb() {
       }
 
       if (/UPDATE webhook_events\s+SET status = \$2/i.test(text)) {
-        const [id, status, phoneKey, refId, errorDetails, isTerminal, clearRecovery] = params as [
+        const [id, status, phoneKey, refId, errorDetails, isTerminal, payloadOrClear] = params as [
           number,
           WebhookEventStatus,
           string | null,
           string | null,
           string | null,
           boolean,
-          boolean?,
+          string | boolean | undefined,
         ];
         const row = webhookEvents.find((item) => item.id === id);
         if (!row) return { rows: [], rowCount: 0 };
@@ -133,7 +133,11 @@ function createMockWebhookDb() {
         if (phoneKey !== null) row.phone_key = phoneKey;
         if (refId !== null) row.ref_id = refId;
         row.error_details = errorDetails;
-        if (clearRecovery) row.recovery_payload = null;
+        if (typeof payloadOrClear === 'string') {
+          row.recovery_payload = JSON.parse(payloadOrClear);
+        } else if (payloadOrClear === true) {
+          row.recovery_payload = null;
+        }
         if (isTerminal) row.processed_at = new Date().toISOString();
         return { rows: [], rowCount: 1 };
       }
@@ -146,6 +150,7 @@ function createMockWebhookDb() {
             if (row.provider !== provider) return false;
             if (row.event_type !== 'message.received') return false;
             if (row.recovery_payload === null) return false;
+            if ((row.recovery_payload as { recoverable?: boolean }).recoverable === false) return false;
             if (row.attempts >= 5) return false;
             if (row.status === 'received' || row.status === 'failed') return true;
             if (row.status === 'processing') {
@@ -384,6 +389,8 @@ describe('POST /api/webhooks/wanotifier', () => {
     return { db, sentRequests, secret, deps };
   }
 
+  const recentIso = () => new Date(Date.now() - 60_000).toISOString();
+
   it('handles valid inbound message with referral marker, no marker (DIRECT), and preserves existing referral', async () => {
     const { db, sentRequests, secret, deps } = createDeps();
     const srv = await startWebhookTestServer(deps);
@@ -392,7 +399,6 @@ describe('POST /api/webhooks/wanotifier', () => {
     // 1. Valid inbound message matching documented WANotifier data.contact.whatsapp_number + data.message shape
     const bodyWithRef = JSON.stringify({
       event: 'message.received',
-      timestamp: 1734500000,
       data: {
         account_id: 'acc_crestline_1',
         contact: {
@@ -404,7 +410,7 @@ describe('POST /api/webhooks/wanotifier', () => {
           message_id: 'wamid.inbound.1',
           type: 'text',
           text: { body: 'Hi, share the webinar link [Ref:910000847301]' },
-          timestamp: 1734500000,
+          created_datetime: recentIso(),
         },
       },
     });
@@ -429,9 +435,12 @@ describe('POST /api/webhooks/wanotifier', () => {
     const bodyFollowUp = JSON.stringify({
       event: 'message.received',
       data: {
-        id: 'wamid.inbound.2',
-        from: '919876543210',
-        text: 'Send that link again please',
+        message: {
+          id: 'wamid.inbound.2',
+          from: '919876543210',
+          text: 'Send that link again please',
+          created_datetime: recentIso(),
+        },
       },
     });
     const res2 = await fetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
@@ -453,9 +462,12 @@ describe('POST /api/webhooks/wanotifier', () => {
     const bodyDirect = JSON.stringify({
       event: 'message.received',
       data: {
-        id: 'wamid.inbound.3',
-        from: '919988776655',
-        body: 'Hello there',
+        message: {
+          id: 'wamid.inbound.3',
+          from: '919988776655',
+          body: 'Hello there',
+          created_datetime: recentIso(),
+        },
       },
     });
     const res3 = await fetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
@@ -551,7 +563,12 @@ describe('POST /api/webhooks/wanotifier', () => {
 
     const payload = JSON.stringify({
       event: 'message.received',
-      message: { id: 'wamid.dup.1', from: '919876543210', text: 'Send video [Ref:910000847301]' },
+      message: {
+        id: 'wamid.dup.1',
+        from: '919876543210',
+        text: 'Send video [Ref:910000847301]',
+        created_datetime: recentIso(),
+      },
     });
     const headers = {
       'Content-Type': 'application/json',
@@ -779,7 +796,12 @@ describe('POST /api/webhooks/wanotifier', () => {
     // 1. Outbound send fails -> persisted as failed with queuedForRecovery for cron replay
     const body = JSON.stringify({
       event: 'message.received',
-      message: { id: 'wamid.rec.1', from: '919876543210', text: 'Send link [Ref:910000847301]' },
+      message: {
+        id: 'wamid.rec.1',
+        from: '919876543210',
+        text: 'Send link [Ref:910000847301]',
+        created_datetime: recentIso(),
+      },
     });
     const res = await fetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
       method: 'POST',
@@ -801,7 +823,7 @@ describe('POST /api/webhooks/wanotifier', () => {
     // 2. Provider recovers -> cron replay succeeds and transitions row to processed
     shouldFailSend = false;
     const recovery = await recoverPendingWaNotifierWebhooks(deps);
-    assert.deepEqual(recovery, { attempted: 1, recovered: 1 });
+    assert.deepEqual(recovery, { attempted: 1, recovered: 1, expired: 0 });
     assert.equal(db.webhookEvents[0].status, 'processed');
     assert.equal(db.webhookEvents[0].attempts, 2);
     assert.equal(sentRequests.length, 2);
@@ -847,7 +869,7 @@ describe('POST /api/webhooks/wanotifier', () => {
             body: 'Hi! Please send training link [Ref:910000847301]',
           },
           message_type: 'text',
-          created_datetime: '2026-04-30 12:46:00',
+          created_datetime: recentIso(),
         },
         contact: {
           first_name: 'Rahul',
@@ -980,7 +1002,7 @@ describe('POST /api/webhooks/wanotifier', () => {
           wa_message_id: 'wamid.unsub.inbound.1',
           message: { body: 'Hello there' },
           message_type: 'text',
-          created_datetime: '2026-04-30 12:50:00',
+          created_datetime: recentIso(),
         },
         contact: {
           first_name: 'Kiran',
@@ -1023,6 +1045,7 @@ describe('POST /api/webhooks/wanotifier', () => {
           wa_message_id: 'wamid.nodeliv.1',
           message: { body: 'Send link [Ref:910000847301]' },
           message_type: 'text',
+          created_datetime: recentIso(),
         },
         contact: { whatsapp_number: '+919876543210', subscription: 'subscribed' },
       },
@@ -1088,6 +1111,7 @@ describe('POST /api/webhooks/wanotifier', () => {
           wa_message_id: 'wamid.retry.1',
           message: { body: 'Hi [Ref:910000847301]' },
           message_type: 'text',
+          created_datetime: recentIso(),
         },
         contact: { whatsapp_number: '+919876543210', subscription: 'subscribed' },
       },
@@ -1161,6 +1185,7 @@ describe('POST /api/webhooks/wanotifier', () => {
           wa_message_id: 'wamid.slow.1',
           message: { body: 'Send link [Ref:910000847301]' },
           message_type: 'text',
+          created_datetime: recentIso(),
         },
         contact: { whatsapp_number: '+919855554444', subscription: 'subscribed' },
       },

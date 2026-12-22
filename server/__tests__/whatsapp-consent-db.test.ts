@@ -381,7 +381,12 @@ describe('WANotifier inbound STOP/START keyword handling & lead consent persiste
       const startBodyStr = JSON.stringify({
         event: 'message.received',
         data: {
-          message: { from: '+91 9876543210', direction: 'inbound', message: { body: 'START' } },
+          message: {
+            from: '+91 9876543210',
+            direction: 'inbound',
+            created_datetime: new Date(Date.now() - 60_000).toISOString(),
+            message: { body: 'START' },
+          },
           contact: { whatsapp_number: '+919876543210', subscription: 'unsubscribed' },
         },
       });

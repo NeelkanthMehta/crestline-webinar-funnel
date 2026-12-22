@@ -284,8 +284,8 @@ async function startE2EServer(db: InMemoryDb, webhookSecret: string) {
   const telegramCalls: TelegramSendRequest[] = [];
   const whatsappSvc = createWhatsAppService({
     getEnv: () => ({
+      WANOTIFIER_API_KEY: 'wn_e2e_ref_api_key',
       WANOTIFIER_PAYLOAD_MODE: 'custom',
-      WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/funnel',
     }),
     checkConsent: async () => ({ allowed: true, reasonCode: null, reasonMessage: null }),
     checkOptOut: async () => false,
@@ -442,17 +442,21 @@ describe('End-to-end WANotifier referral journey, Telegram DL alert & sponsor-lo
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const payload = JSON.parse(String(init?.body || '{}')) as {
-        workflow: string;
+        workflow?: string;
         recipient?: { whatsapp_number?: string; phone?: string };
+        message?: { text?: { body?: string; preview_url?: boolean } };
         variables?: Record<string, unknown>;
       };
       outboundWaNotifierCalls.push({
         url: String(input),
-        workflow: payload.workflow,
+        workflow: payload.workflow || 'funnel_link_reply',
         phone: payload.recipient?.whatsapp_number || payload.recipient?.phone || '',
-        variables: payload.variables || {},
+        variables: payload.variables || {
+          body: payload.message?.text?.body || '',
+          previewUrl: payload.message?.text?.preview_url,
+        },
       });
-      return new Response(JSON.stringify({ id: `wamid_wn_${outboundWaNotifierCalls.length}` }), {
+      return new Response(JSON.stringify({ error: false, id: `wamid_wn_${outboundWaNotifierCalls.length}` }), {
         status: 200,
       });
     }) as typeof fetch;
@@ -475,6 +479,7 @@ describe('End-to-end WANotifier referral journey, Telegram DL alert & sponsor-lo
           contact: { whatsapp_number: '+91 9876543210' },
           message: {
             message_id: 'wamid.e2e.001',
+            created_datetime: new Date(Date.now() - 60_000).toISOString(),
             text: { body: decodedText },
           },
         },
@@ -502,16 +507,20 @@ describe('End-to-end WANotifier referral journey, Telegram DL alert & sponsor-lo
       assert.equal(storedMapping.raw_phone, '+91 9876543210');
       assert.equal(storedMapping.ref_id, '910000847301');
 
-      // Steps 7-8 check: Outbound WANotifier workflow contains tracked landing page URL
+      // Steps 7-8 check: Outbound WANotifier Messaging API session reply contains tracked landing page URL
       assert.equal(outboundWaNotifierCalls.length, 1);
-      assert.equal(outboundWaNotifierCalls[0].url, 'https://app.wanotifier.com/webhooks/funnel');
+      assert.equal(
+        outboundWaNotifierCalls[0].url,
+        'https://app.wanotifier.com/api/v1/messages?key=wn_e2e_ref_api_key'
+      );
       assert.equal(outboundWaNotifierCalls[0].workflow, 'funnel_link_reply');
       assert.equal(outboundWaNotifierCalls[0].phone, '+919876543210');
-      const trackedLandingUrl = String(outboundWaNotifierCalls[0].variables.trackedUrl || '');
-      assert.equal(
-        trackedLandingUrl,
-        'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301'
-      );
+      assert.equal(outboundWaNotifierCalls[0].variables.previewUrl, false);
+      const replyBody = String(outboundWaNotifierCalls[0].variables.body || '');
+      const trackedLandingUrl =
+        'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301';
+      assert.ok(replyBody.includes(trackedLandingUrl));
+      assert.ok(replyBody.endsWith('Thanks,\nRajiv Mehta'));
 
       // Duplicate inbound message must NOT trigger another outbound template or corrupt DB
       const dupRes = await originalFetch(`${srv.baseUrl}/api/webhooks/wanotifier`, {
@@ -535,6 +544,7 @@ describe('End-to-end WANotifier referral journey, Telegram DL alert & sponsor-lo
           contact: { whatsapp_number: '919876543210' },
           message: {
             message_id: 'wamid.e2e.002',
+            created_datetime: new Date(Date.now() - 30_000).toISOString(),
             text: { body: 'Please send the link again' },
           },
         },
@@ -553,7 +563,7 @@ describe('End-to-end WANotifier referral journey, Telegram DL alert & sponsor-lo
       assert.equal(((await missingRefFollowUp.json()) as { ref: string }).ref, '910000847301');
       assert.equal(db.whatsappReferrals.get('9876543210')?.ref_id, '910000847301');
       assert.equal(outboundWaNotifierCalls.length, 2);
-      assert.equal(outboundWaNotifierCalls[1].variables.trackedUrl, trackedLandingUrl);
+      assert.ok(String(outboundWaNotifierCalls[1].variables.body || '').includes(trackedLandingUrl));
 
       // Step 9: Prospect opens tracked landing page URL; frontend readUrlContext parses phone & ref
       const urlCtx = readUrlContext(new URL(trackedLandingUrl).search);

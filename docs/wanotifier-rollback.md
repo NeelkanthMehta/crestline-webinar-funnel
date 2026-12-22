@@ -32,9 +32,10 @@ Execute incident containment immediately if any of the following occur and canno
 3. *(Post-Phase 3, DL-only pause)* To halt faulty outbound DL Telegram notifications without affecting Leads, set `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"` in Render. **Never** fall back to WhatsApp for DLs.
 
 ### Step 2 — Verify WANotifier Configuration & Secrets
-1. Run `npm run config:validate:wanotifier` against the service environment to verify all **8 required Lead/inbound** `WANOTIFIER_*_WEBHOOK_URL` values, `WANOTIFIER_PAYLOAD_MODE`, and `WANOTIFIER_WEBHOOK_SECRET`.
-2. Confirm no deprecated DL `WANOTIFIER_*` env vars remain set and all URLs use `https://`.
-3. If an application-level regression was introduced by a recent deploy, roll back to the previous **WANotifier-based** Render release (do **not** retain AiSensy as a rollback provider).
+1. Run `npm run config:validate:wanotifier` against the service environment to verify `WANOTIFIER_API_KEY` (Option A session reply), all **7 required template-based** `WANOTIFIER_*_WEBHOOK_URL` values, `WANOTIFIER_PAYLOAD_MODE="custom"`, and `WANOTIFIER_WEBHOOK_SECRET`.
+2. Confirm no deprecated `WANOTIFIER_FUNNEL_*` template env vars or DL `WANOTIFIER_*` env vars remain set and all URLs use `https://`.
+3. **No automatic Marketing template fallback:** On Option A session reply (`funnel_link_reply`) failures, expired 24-hour service windows, missing `WANOTIFIER_API_KEY`, or retry exhaustion, do **not** enable or fall back to the externally retained Funnel Link Reply Marketing template without explicit leadership sign-off.
+4. If an application-level regression was introduced by a recent deploy, roll back to the previous **WANotifier-based** Render release (do **not** retain AiSensy as a rollback provider).
 
 ### Step 3 — Inspect & Reconcile Any `uncertain_timeout` Jobs Before Resuming Cron
 1. Query protected admin endpoint with Admin Bearer token:
@@ -57,6 +58,7 @@ Execute incident containment immediately if any of the following occur and canno
 ### Step 4 — Verify Inbound Webhook Delivery
 1. Confirm `POST /api/webhooks/wanotifier` responds `200`/`202` with valid `X-Notifier-Signature` (`503` indicates `WANOTIFIER_WEBHOOK_SECRET` is unset — restore secret immediately).
 2. In WANotifier, manually retry any failed webhook deliveries once healthy; `webhook_events` (`UNIQUE(provider, delivery_id)`) deduplicates safely.
+3. For expired pending `funnel_link_reply` session replies (`SERVICE_WINDOW_EXPIRED` or `INBOUND_TIMESTAMP_*`), verify audit metadata in `webhook_events.recovery_payload.audit`. They are transitioned to terminal non-recoverable state (`recoverable: false`) and must **not** be retried indefinitely or redirected to the Marketing template.
 
 ### Step 5 — Resume Cron Safely & Preserve Audit History
 1. Re-enable the external cron scheduler calling `GET /api/cron/run`.

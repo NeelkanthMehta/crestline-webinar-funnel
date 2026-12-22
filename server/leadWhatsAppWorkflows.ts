@@ -14,10 +14,14 @@ export type LeadWhatsAppWorkflowId =
   | 'crestline_reminder_event_day'
   | 'crestline_reminder_final_lead';
 
+export type WhatsAppMessageKind = 'session_reply' | 'template';
 export type WhatsAppTemplateCategory = 'marketing' | 'utility';
+export type WhatsAppWorkflowCategory = WhatsAppTemplateCategory | 'session';
 
 /**
- * The 8 active Lead/inbound WhatsApp workflows delivered exclusively via WANotifier.
+ * The 8 active Lead/inbound WhatsApp workflows delivered exclusively via WANotifier:
+ * - 1 free-form session reply (`funnel_link_reply`) via Messaging API (/api/v1/messages)
+ * - 7 template-based transactional notification workflows via dedicated webhook URLs
  */
 export const REQUIRED_LEAD_WHATSAPP_WORKFLOWS: readonly LeadWhatsAppWorkflowId[] = [
   'funnel_link_reply',
@@ -30,9 +34,33 @@ export const REQUIRED_LEAD_WHATSAPP_WORKFLOWS: readonly LeadWhatsAppWorkflowId[]
   'crestline_reminder_final_lead',
 ] as const;
 
+/**
+ * The 7 template-based transactional Lead WhatsApp workflows.
+ * Parameter counts: 2, 2, 2, 5, 4, 4, 4.
+ */
+export const TEMPLATE_LEAD_WHATSAPP_WORKFLOWS: readonly LeadWhatsAppWorkflowId[] = [
+  'crestline_nudge_01_gentle',
+  'crestline_nudge_02_interest',
+  'crestline_nudge_03_action',
+  'crestline_booking_confirmation_lead',
+  'crestline_reminder_booking',
+  'crestline_reminder_event_day',
+  'crestline_reminder_final_lead',
+] as const;
+
+/**
+ * Deprecated env vars from the retired Funnel Link Reply Marketing template.
+ * Retained only for config-validator deprecation warnings; never used at runtime.
+ */
+export const DEPRECATED_FUNNEL_TEMPLATE_ENV_VARS = [
+  'WANOTIFIER_FUNNEL_WEBHOOK_URL',
+  'WANOTIFIER_FUNNEL_VAR_KEYS',
+  'WANOTIFIER_FUNNEL_PARAM_COUNT',
+] as const;
+
 export interface LeadWhatsAppWorkflowVariablesMap {
   funnel_link_reply: {
-    recipientName: string;
+    recipientName?: string;
     trackedUrl: string;
   };
   crestline_nudge_01_gentle: {
@@ -77,9 +105,11 @@ export interface LeadWhatsAppWorkflowVariablesMap {
 export interface LeadWorkflowConfig<W extends LeadWhatsAppWorkflowId = LeadWhatsAppWorkflowId> {
   workflow: W;
   channel: 'whatsapp';
-  category: WhatsAppTemplateCategory;
+  messageKind: WhatsAppMessageKind;
+  category: WhatsAppWorkflowCategory;
   recipientRole: 'lead' | 'inbound_contact';
   requiresExplicitConsent: boolean;
+  requiresActiveServiceWindow: boolean;
   wanotifierWebhookUrlEnvVar: string;
   wanotifierVarKeysEnvVar: string;
   wanotifierParamCountEnvVar: string;
@@ -91,9 +121,11 @@ export interface LeadWorkflowConfig<W extends LeadWhatsAppWorkflowId = LeadWhats
 export interface ResolvedLeadWorkflowTemplate {
   workflow: LeadWhatsAppWorkflowId;
   channel: 'whatsapp';
-  category: WhatsAppTemplateCategory;
+  messageKind: WhatsAppMessageKind;
+  category: WhatsAppWorkflowCategory;
   recipientRole: 'lead' | 'inbound_contact';
   requiresExplicitConsent: boolean;
+  requiresActiveServiceWindow: boolean;
   wanotifierWebhookUrlEnvVar: string;
   wanotifierWebhookUrl: string;
   wanotifierVarKeysEnvVar: string;
@@ -112,7 +144,8 @@ export function sanitizeTemplateValue(value: unknown): string {
 }
 
 const REQUIRED_LEAD_WORKFLOW_FIELDS: Record<LeadWhatsAppWorkflowId, readonly string[]> = {
-  funnel_link_reply: ['recipientName', 'trackedUrl'],
+  // recipientName is optional for the session reply; formatter uses a neutral greeting when unavailable.
+  funnel_link_reply: ['trackedUrl'],
   crestline_nudge_01_gentle: ['firstName', 'resumeUrl'],
   crestline_nudge_02_interest: ['firstName', 'resumeUrl'],
   crestline_nudge_03_action: ['firstName', 'resumeUrl'],
@@ -164,28 +197,33 @@ const LEAD_WHATSAPP_REGISTRY: {
   funnel_link_reply: {
     workflow: 'funnel_link_reply',
     channel: 'whatsapp',
-    category: 'utility',
+    messageKind: 'session_reply',
+    category: 'session',
     recipientRole: 'inbound_contact',
     requiresExplicitConsent: false,
-    wanotifierWebhookUrlEnvVar: 'WANOTIFIER_FUNNEL_WEBHOOK_URL',
-    wanotifierVarKeysEnvVar: 'WANOTIFIER_FUNNEL_VAR_KEYS',
-    wanotifierParamCountEnvVar: 'WANOTIFIER_FUNNEL_PARAM_COUNT',
-    defaultRecipientName: 'Prospect',
+    requiresActiveServiceWindow: true,
+    // Transactional Marketing template retired from runtime; never used as fallback.
+    wanotifierWebhookUrlEnvVar: '',
+    wanotifierVarKeysEnvVar: '',
+    wanotifierParamCountEnvVar: '',
+    defaultRecipientName: 'there',
     toNamedVariables: (vars) => ({
-      recipientName: sanitizeTemplateValue(vars.recipientName),
+      recipientName: typeof vars.recipientName === 'string' ? vars.recipientName.trim() : '',
       trackedUrl: sanitizeTemplateValue(vars.trackedUrl),
     }),
     toOrderedValues: (vars) => [
-      sanitizeTemplateValue(vars.recipientName),
+      typeof vars.recipientName === 'string' ? vars.recipientName.trim() : '',
       sanitizeTemplateValue(vars.trackedUrl),
     ],
   },
   crestline_nudge_01_gentle: {
     workflow: 'crestline_nudge_01_gentle',
     channel: 'whatsapp',
+    messageKind: 'template',
     category: 'marketing',
     recipientRole: 'lead',
     requiresExplicitConsent: true,
+    requiresActiveServiceWindow: false,
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_NUDGE_01_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_NUDGE_01_VAR_KEYS',
     wanotifierParamCountEnvVar: 'WANOTIFIER_NUDGE_01_PARAM_COUNT',
@@ -202,9 +240,11 @@ const LEAD_WHATSAPP_REGISTRY: {
   crestline_nudge_02_interest: {
     workflow: 'crestline_nudge_02_interest',
     channel: 'whatsapp',
+    messageKind: 'template',
     category: 'marketing',
     recipientRole: 'lead',
     requiresExplicitConsent: true,
+    requiresActiveServiceWindow: false,
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_NUDGE_02_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_NUDGE_02_VAR_KEYS',
     wanotifierParamCountEnvVar: 'WANOTIFIER_NUDGE_02_PARAM_COUNT',
@@ -221,9 +261,11 @@ const LEAD_WHATSAPP_REGISTRY: {
   crestline_nudge_03_action: {
     workflow: 'crestline_nudge_03_action',
     channel: 'whatsapp',
+    messageKind: 'template',
     category: 'marketing',
     recipientRole: 'lead',
     requiresExplicitConsent: true,
+    requiresActiveServiceWindow: false,
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_NUDGE_03_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_NUDGE_03_VAR_KEYS',
     wanotifierParamCountEnvVar: 'WANOTIFIER_NUDGE_03_PARAM_COUNT',
@@ -240,9 +282,11 @@ const LEAD_WHATSAPP_REGISTRY: {
   crestline_booking_confirmation_lead: {
     workflow: 'crestline_booking_confirmation_lead',
     channel: 'whatsapp',
+    messageKind: 'template',
     category: 'utility',
     recipientRole: 'lead',
     requiresExplicitConsent: true,
+    requiresActiveServiceWindow: false,
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_BOOKING_LEAD_VAR_KEYS',
     wanotifierParamCountEnvVar: 'WANOTIFIER_BOOKING_LEAD_PARAM_COUNT',
@@ -265,9 +309,11 @@ const LEAD_WHATSAPP_REGISTRY: {
   crestline_reminder_booking: {
     workflow: 'crestline_reminder_booking',
     channel: 'whatsapp',
+    messageKind: 'template',
     category: 'utility',
     recipientRole: 'lead',
     requiresExplicitConsent: true,
+    requiresActiveServiceWindow: false,
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_REMINDER_BOOKING_VAR_KEYS',
     wanotifierParamCountEnvVar: 'WANOTIFIER_REMINDER_BOOKING_PARAM_COUNT',
@@ -288,9 +334,11 @@ const LEAD_WHATSAPP_REGISTRY: {
   crestline_reminder_event_day: {
     workflow: 'crestline_reminder_event_day',
     channel: 'whatsapp',
+    messageKind: 'template',
     category: 'utility',
     recipientRole: 'lead',
     requiresExplicitConsent: true,
+    requiresActiveServiceWindow: false,
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_REMINDER_EVENT_DAY_VAR_KEYS',
     wanotifierParamCountEnvVar: 'WANOTIFIER_REMINDER_EVENT_DAY_PARAM_COUNT',
@@ -311,9 +359,11 @@ const LEAD_WHATSAPP_REGISTRY: {
   crestline_reminder_final_lead: {
     workflow: 'crestline_reminder_final_lead',
     channel: 'whatsapp',
+    messageKind: 'template',
     category: 'utility',
     recipientRole: 'lead',
     requiresExplicitConsent: true,
+    requiresActiveServiceWindow: false,
     wanotifierWebhookUrlEnvVar: 'WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL',
     wanotifierVarKeysEnvVar: 'WANOTIFIER_REMINDER_FINAL_LEAD_VAR_KEYS',
     wanotifierParamCountEnvVar: 'WANOTIFIER_REMINDER_FINAL_LEAD_PARAM_COUNT',
@@ -372,17 +422,29 @@ export function resolveLeadWorkflowTemplate<W extends LeadWhatsAppWorkflowId>(
   env: Record<string, string | undefined> = process.env
 ): ResolvedLeadWorkflowTemplate {
   const config = getLeadWorkflowConfig(workflow);
-  const parsedCount = parseConfiguredParamCount(env[config.wanotifierParamCountEnvVar]);
+  const isTemplate = config.messageKind === 'template';
+  const parsedCount =
+    isTemplate && config.wanotifierParamCountEnvVar
+      ? parseConfiguredParamCount(env[config.wanotifierParamCountEnvVar])
+      : { count: null, invalid: false };
   return {
     workflow,
     channel: 'whatsapp',
+    messageKind: config.messageKind,
     category: config.category,
     recipientRole: config.recipientRole,
     requiresExplicitConsent: config.requiresExplicitConsent,
+    requiresActiveServiceWindow: config.requiresActiveServiceWindow,
     wanotifierWebhookUrlEnvVar: config.wanotifierWebhookUrlEnvVar,
-    wanotifierWebhookUrl: (env[config.wanotifierWebhookUrlEnvVar] || '').trim(),
+    wanotifierWebhookUrl:
+      isTemplate && config.wanotifierWebhookUrlEnvVar
+        ? (env[config.wanotifierWebhookUrlEnvVar] || '').trim()
+        : '',
     wanotifierVarKeysEnvVar: config.wanotifierVarKeysEnvVar,
-    wanotifierDefaultVarKeys: parseVarKeys(env[config.wanotifierVarKeysEnvVar]),
+    wanotifierDefaultVarKeys:
+      isTemplate && config.wanotifierVarKeysEnvVar
+        ? parseVarKeys(env[config.wanotifierVarKeysEnvVar])
+        : null,
     wanotifierParamCountEnvVar: config.wanotifierParamCountEnvVar,
     wanotifierConfiguredParamCount: parsedCount.count,
     wanotifierParamCountInvalid: parsedCount.invalid,

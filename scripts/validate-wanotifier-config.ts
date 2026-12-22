@@ -10,6 +10,8 @@ function main() {
         provider: result.provider,
         payloadMode: result.payloadMode,
         checkedWorkflows: result.checkedWorkflows,
+        sessionReplyWorkflows: result.sessionReplyWorkflows,
+        templateWorkflows: result.templateWorkflows,
         errors: result.errors,
         warnings: result.warnings,
       },

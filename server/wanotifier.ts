@@ -157,6 +157,17 @@ export async function sendViaWaNotifier(
     );
   }
 
+  // Option A hard guard: funnel_link_reply is a free-form session reply via Messaging API.
+  // Never permit transactional Marketing template fallback under any circumstances.
+  if (input.workflow === 'funnel_link_reply' || input.template.messageKind === 'session_reply') {
+    return buildPermanentConfigError(
+      input,
+      'SESSION_REPLY_TEMPLATE_DISABLED',
+      `Workflow "${input.workflow}" uses the WANotifier Messaging API session reply client and cannot invoke a transactional template webhook.`,
+      'configuration_error'
+    );
+  }
+
   const rawWebhookUrl = input.template.wanotifierWebhookUrl;
   if (!rawWebhookUrl) {
     return buildPermanentConfigError(

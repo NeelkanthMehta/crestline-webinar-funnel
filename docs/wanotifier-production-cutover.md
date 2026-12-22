@@ -22,7 +22,7 @@
 | **Webhook Signature Verification** | `POST /api/webhooks/wanotifier` mounted with `express.raw` verifies `X-Notifier-Signature` via `crypto.timingSafeEqual` and fails closed (`503`) whenever `WANOTIFIER_WEBHOOK_SECRET` is unset (all environments) | `server.ts`, `server/wanotifierWebhook.ts` |
 | **Schema Initialization & Migrations** | Idempotent additive migrations in `initDb()`, `npm run db:init`, `npm run db:migrate:webhooks`, `npm run db:migrate:consent`, `npm run db:migrate:jobs` | `schema.sql`, `server/db.ts`, `scripts/*.ts` |
 | **Cron Authentication & Concurrency** | `GET /api/cron/run` requires `CRON_SECRET` (`503` unset / `401` mismatch) + PostgreSQL advisory lock (`pg_try_advisory_lock(724190317::bigint)`) + durable `whatsapp_outbound_jobs` queue | `server.ts`, `server/cronJobs.ts`, `server/notificationJobs.ts` |
-| **Outbound Notification Config** | 8 Lead `WANOTIFIER_*_WEBHOOK_URL` + `WANOTIFIER_PAYLOAD_MODE` validated safely by `npm run config:validate:wanotifier` without printing secrets (warns on deprecated DL vars) | `server/wanotifier.ts`, `server/wanotifierConfigValidator.ts` |
+| **Outbound Notification Config** | `WANOTIFIER_API_KEY` (for `funnel_link_reply` Messaging API session reply) + 7 template `WANOTIFIER_*_WEBHOOK_URL` + `WANOTIFIER_PAYLOAD_MODE=custom` validated safely by `npm run config:validate:wanotifier` without printing secrets (warns on deprecated Funnel template & DL vars) | `server/wanotifier.ts`, `server/wanotifierMessaging.ts`, `server/wanotifierConfigValidator.ts` |
 | **Logging & Error Redaction** | `sanitizeErrorText()` strips URLs, query secrets/keys, and masks phone numbers (`***1234`) before logging or DB error storage | `server/whatsappHttp.ts`, `server/whatsapp.ts` |
 | **Database Backup** | Manual NeonDB snapshot / `pg_dump` required by owner before Step 6 deploy (no destructive DDL runs automatically) | Owner step below |
 
@@ -54,9 +54,9 @@
 
 ### Step 3 — Confirm WANotifier Templates & All 8 Lead/Inbound Transactional Notifications Are Approved
 1. Complete [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md) & confirm WABA/number status.
-2. Confirm all **8 Lead/inbound** Meta templates have status **Approved** in WANotifier (`funnel_link_reply`, `crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, `crestline_nudge_03_action`, `crestline_booking_confirmation_lead`, `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`). Do **not** submit DL templates in WANotifier — they belong exclusively to Telegram.
-3. Run PostgreSQL migrations before deploying (`npm run db:init`, `npm run db:migrate:webhooks`, `npm run db:migrate:consent`, `npm run db:migrate:jobs`, `npm run db:migrate:phase1`).
-4. Confirm each of the 8 Transactional Notifications in WANotifier is saved cleanly (with **Custom** format schema mapped via "Listen for incoming request", OR **Default** `data` keys recorded for `WANOTIFIER_*_VAR_KEYS`).
+2. Confirm all **7 template-based** Lead transactional notifications are saved and Meta-approved (`crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, `crestline_nudge_03_action`, `crestline_booking_confirmation_lead`, `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`). Keep the approved Funnel Link Reply **Marketing** template in WANotifier dashboard **inactive in application automation** (Option A sends `funnel_link_reply` via Messaging API using `WANOTIFIER_API_KEY` with zero template fallback). Do **not** submit DL templates in WANotifier — they belong exclusively to Telegram.
+3. Run PostgreSQL migrations before deploying (`npm run db:init`, `npm run db:migrate:webhooks`, `npm run db:migrate:consent`, `npm run db:migrate:jobs`, `npm run db:migrate:phase1`). *(Option A requires zero additional database migrations.)*
+4. Confirm each of the 7 Transactional Notifications in WANotifier is saved cleanly (with **Custom** format schema mapped via "Listen for incoming request", matching `WANOTIFIER_PAYLOAD_MODE="custom"`).
 5. Disable any conflicting default WANotifier auto-reply bots (and confirm zero `REPLAY` or `JOIN` bots are active).
 
 ### Step 4 — Confirm Inbound Webhook Configuration
@@ -77,17 +77,18 @@
 
 ### Step 7 — Confirm Render Environment Variables (No `WHATSAPP_PROVIDER` Selector)
 1. In Render **Environment**, confirm (never commit to Git; keep `sync: false` in `render.yaml`):
-   - `WANOTIFIER_PAYLOAD_MODE="custom"` *(or `"default"` + `WANOTIFIER_RECIPIENT_PHONE_KEY` and all 8 `WANOTIFIER_*_VAR_KEYS`)*
+   - `WANOTIFIER_API_KEY="<WANotifier REST API key for Option A session reply>"`
+   - `WANOTIFIER_PAYLOAD_MODE="custom"` *(for the 7 template-based notifications)*
    - `WANOTIFIER_WEBHOOK_SECRET="<signing secret from Step 4>"`
-   - All **8 required Lead/inbound** `WANOTIFIER_*_WEBHOOK_URL` keys (`WANOTIFIER_FUNNEL_WEBHOOK_URL`, `WANOTIFIER_NUDGE_01_WEBHOOK_URL`, `WANOTIFIER_NUDGE_02_WEBHOOK_URL`, `WANOTIFIER_NUDGE_03_WEBHOOK_URL`, `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL`, `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL`, `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL`, `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL`)
-   - All 8 corresponding `WANOTIFIER_*_PARAM_COUNT` guards (and `WANOTIFIER_*_VAR_KEYS` if `WANOTIFIER_PAYLOAD_MODE="default"`)
-   - Verify no deprecated `AISENSY_*`, `WHATSAPP_PROVIDER`, or DL `WANOTIFIER_*` env vars remain configured.
+   - All **7 required template-based** `WANOTIFIER_*_WEBHOOK_URL` keys (`WANOTIFIER_NUDGE_01_WEBHOOK_URL`, `WANOTIFIER_NUDGE_02_WEBHOOK_URL`, `WANOTIFIER_NUDGE_03_WEBHOOK_URL`, `WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL`, `WANOTIFIER_REMINDER_BOOKING_WEBHOOK_URL`, `WANOTIFIER_REMINDER_EVENT_DAY_WEBHOOK_URL`, `WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL`)
+   - All 7 corresponding `WANOTIFIER_*_PARAM_COUNT` guards (`2, 2, 2, 5, 4, 4, 4`)
+   - Remove deprecated `WANOTIFIER_FUNNEL_WEBHOOK_URL`, `WANOTIFIER_FUNNEL_VAR_KEYS`, `WANOTIFIER_FUNNEL_PARAM_COUNT`, plus any `AISENSY_*`, `WHATSAPP_PROVIDER`, or DL `WANOTIFIER_*` env vars.
    - Verify `FUNNEL_WHATSAPP_NUMBER` and `/admin` Settings -> WhatsApp number match the retained WABA number (no `+`).
 2. Validate config without echoing secrets:
    ```bash
    npm run config:validate:wanotifier
    ```
-   Confirm `checkedWorkflows: 8` and `valid: true`.
+   Confirm `checkedWorkflows: 8`, `sessionReplyWorkflows: 1`, `templateWorkflows: 7`, and `valid: true`.
 
 ### Step 8 — Test Inbound Webhook
 1. Send a controlled WhatsApp message from a developer/test phone to Crestline's WhatsApp number containing `[Ref:<valid-member-id>]`.

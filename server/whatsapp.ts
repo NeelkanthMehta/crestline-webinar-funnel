@@ -19,6 +19,12 @@ import {
   validateWorkflowVariables,
 } from './leadWhatsAppWorkflows.ts';
 import { sendViaWaNotifier } from './wanotifier.ts';
+import {
+  evaluateServiceWindowEligibility,
+  type InboundServiceWindowEvidence,
+  sendViaWaNotifierMessagingApi,
+  type WaNotifierMessagingSendInput,
+} from './wanotifierMessaging.ts';
 
 export type WhatsAppDeliveryState =
   | 'accepted'
@@ -65,6 +71,7 @@ export interface WhatsAppSendRequest<W extends LeadWhatsAppWorkflowId = LeadWhat
   jobId?: number | null;
   jobKey?: string | null;
   skipOptOutCheck?: boolean;
+  serviceWindow?: InboundServiceWindowEvidence | null;
 }
 
 export interface WhatsAppSendResult {
@@ -95,6 +102,7 @@ export interface WhatsAppAdapterInput {
   timeoutMs: number;
   fetchImpl: typeof fetch;
   env: Record<string, string | undefined>;
+  serviceWindow?: InboundServiceWindowEvidence | null;
 }
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 8_000;
@@ -123,6 +131,7 @@ export function normalizeWhatsAppRecipient(rawPhone: unknown): RecipientNormaliz
 
 export interface WhatsAppServiceDeps {
   getEnv?: () => Record<string, string | undefined>;
+  getNowMs?: () => number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   maxAttempts?: number;
@@ -139,6 +148,9 @@ export interface WhatsAppServiceDeps {
   }>;
   logAttempt?: (entry: WhatsAppMessageLogEntry) => Promise<number | null>;
   sendAdapter?: (input: WhatsAppAdapterInput) => Promise<Omit<WhatsAppSendResult, 'attempts'>>;
+  sendSessionAdapter?: (
+    input: WaNotifierMessagingSendInput
+  ) => Promise<Omit<WhatsAppSendResult, 'attempts'>>;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -156,12 +168,14 @@ function maskPhone(phone: string | null): string {
  */
 export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
   const getEnv = deps.getEnv ?? (() => process.env);
+  const getNowMs = deps.getNowMs ?? (() => Date.now());
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
   const timeoutMs = Math.max(100, deps.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   const maxAttempts = Math.max(1, Math.trunc(deps.maxAttempts ?? DEFAULT_MAX_ATTEMPTS));
   const retryDelayMs = Math.max(0, deps.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
   const sleep = deps.sleep ?? defaultSleep;
   const sendAdapter = deps.sendAdapter ?? sendViaWaNotifier;
+  const sendSessionAdapter = deps.sendSessionAdapter ?? sendViaWaNotifierMessagingApi;
 
   // Fail closed on DB errors so opted-out Leads are never messaged during transient DB issues.
   const checkOptOut =
@@ -416,22 +430,66 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
     }
 
     const template = resolveLeadWorkflowTemplate(request.workflow, request.variables, env);
-    const recipientName = (request.recipientName || '').trim() || template.defaultRecipientName;
+    const isSessionReply = workflowCfg.messageKind === 'session_reply';
+    const rawRecipientName = (request.recipientName || '').trim();
+    const recipientName = isSessionReply
+      ? rawRecipientName
+      : rawRecipientName || template.defaultRecipientName;
 
     let lastResult: Omit<WhatsAppSendResult, 'attempts'> | null = null;
     let totalAttempts = 0;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      // Re-check 24-hour customer service window immediately before EVERY dispatch attempt
+      // so retries or delays can never extend the original inbound event window.
+      if (workflowCfg.requiresActiveServiceWindow) {
+        const windowCheck = evaluateServiceWindowEligibility(request.serviceWindow, getNowMs());
+        if (!windowCheck.eligible) {
+          lastResult = {
+            ok: false,
+            accepted: false,
+            deliveryConfirmed: false,
+            reconciliationRequired: false,
+            state: 'rejected_permanent',
+            retryable: false,
+            provider: 'wanotifier',
+            workflow: request.workflow,
+            recipientPhone: recipientResult.recipient.digits,
+            httpStatus: null,
+            providerMessageId: null,
+            providerResponse: null,
+            errorCategory: 'invalid_request_error',
+            errorCode: windowCheck.errorCode,
+            errorMessage: windowCheck.errorMessage,
+          };
+          break;
+        }
+      }
+
       totalAttempts = attempt;
-      const current = await sendAdapter({
-        workflow: request.workflow,
-        recipient: recipientResult.recipient,
-        recipientName,
-        template,
-        timeoutMs,
-        fetchImpl,
-        env,
-      });
+      const current = isSessionReply
+        ? await sendSessionAdapter({
+            recipient: recipientResult.recipient,
+            recipientName,
+            trackedUrl: String(
+              (request.variables as { trackedUrl?: unknown }).trackedUrl ?? ''
+            ),
+            serviceWindow: request.serviceWindow,
+            timeoutMs,
+            fetchImpl,
+            env,
+            nowMs: getNowMs(),
+          })
+        : await sendAdapter({
+            workflow: request.workflow,
+            recipient: recipientResult.recipient,
+            recipientName,
+            template,
+            timeoutMs,
+            fetchImpl,
+            env,
+            serviceWindow: request.serviceWindow,
+          });
       lastResult = current;
 
       if (current.accepted || !current.retryable) {

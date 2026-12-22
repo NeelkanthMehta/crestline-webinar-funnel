@@ -7,8 +7,8 @@ import { createWhatsAppService } from '../whatsapp.ts';
 
 const MOCK_WANOTIFIER_ENV: Record<string, string> = {
   NODE_ENV: 'production',
+  WANOTIFIER_API_KEY: 'wn_mock_api_key_123456',
   WANOTIFIER_PAYLOAD_MODE: 'custom',
-  WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/mock-funnel',
   WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/mock-nudge-1',
   WANOTIFIER_NUDGE_02_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/mock-nudge-2',
   WANOTIFIER_NUDGE_03_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/mock-nudge-3',
@@ -18,8 +18,18 @@ const MOCK_WANOTIFIER_ENV: Record<string, string> = {
   WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/mock-rem-final',
 };
 
+function makeFreshServiceWindow(deliveryId = 'deliv-mock-1') {
+  return {
+    isAuthenticatedInbound: true,
+    sourceEventId: deliveryId,
+    inboundTimestampIso: new Date(Date.now() - 60_000).toISOString(),
+    inboundTimestampSource: 'data.message.created_datetime',
+    replyPurpose: 'requested_funnel_link_reply' as const,
+  };
+}
+
 describe('WANotifier exclusive Lead WhatsApp outbound notifications', () => {
-  it('mocks Lead notification endpoints and verifies exact outbound JSON payloads', async () => {
+  it('mocks Messaging API session reply and template endpoints and verifies exact outbound JSON payloads', async () => {
     const capturedCalls: Array<{
       url: string;
       body: Record<string, unknown>;
@@ -33,7 +43,7 @@ describe('WANotifier exclusive Lead WhatsApp outbound notifications', () => {
         capturedCalls.push({ url, body });
         return new Response(
           JSON.stringify({
-            success: true,
+            error: false,
             message_id: `wamid.mock.${capturedCalls.length}`,
           }),
           { status: 201 }
@@ -44,9 +54,10 @@ describe('WANotifier exclusive Lead WhatsApp outbound notifications', () => {
     const res1 = await svc.sendNotification({
       workflow: 'funnel_link_reply',
       destinationPhone: '+91 9876543210',
-      recipientName: 'Prospect',
+      recipientName: 'Rahul Sharma',
+      serviceWindow: makeFreshServiceWindow('deliv-1'),
       variables: {
-        recipientName: 'Prospect',
+        recipientName: 'Rahul Sharma',
         trackedUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301',
       },
     });
@@ -97,27 +108,26 @@ describe('WANotifier exclusive Lead WhatsApp outbound notifications', () => {
     assert.deepEqual(
       capturedCalls.map((c) => c.url),
       [
-        'https://app.wanotifier.com/webhooks/mock-funnel',
+        'https://app.wanotifier.com/api/v1/messages?key=wn_mock_api_key_123456',
         'https://app.wanotifier.com/webhooks/mock-nudge-1',
         'https://app.wanotifier.com/webhooks/mock-booking-lead',
         'https://app.wanotifier.com/webhooks/mock-rem-final',
       ]
     );
     assert.deepEqual(capturedCalls[0].body, {
-      workflow: 'funnel_link_reply',
       recipient: {
-        phone: '919876543210',
         whatsapp_number: '+919876543210',
-        name: 'Prospect',
       },
-      variables: {
-        recipientName: 'Prospect',
-        trackedUrl: 'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301',
+      message: {
+        type: 'text',
+        text: {
+          body:
+            'Hi Rahul Sharma, thank you for reaching out! Here is the link to view the introductory information and reserve your session seat:\n\n' +
+            'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301\n\n' +
+            'Thanks,\nRajiv Mehta',
+          preview_url: false,
+        },
       },
-      templateParams: [
-        'Prospect',
-        'https://crestline-webinar-funnel.onrender.com/?phone=9876543210&ref=910000847301',
-      ],
     });
   });
 
@@ -149,18 +159,18 @@ describe('WANotifier exclusive Lead WhatsApp outbound notifications', () => {
       assert.equal(blocked.errorCode, 'CHANNEL_MISMATCH');
     }
 
-    // Insecure http:// URL rejected at runtime in production
+    // Insecure http:// URL rejected at runtime in production (for template workflows)
     const insecureSvc = createWhatsAppService({
       getEnv: () => ({
         NODE_ENV: 'production',
-        WANOTIFIER_FUNNEL_WEBHOOK_URL: 'http://app.wanotifier.com/webhooks/insecure',
+        WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'http://app.wanotifier.com/webhooks/insecure',
       }),
       fetchImpl: mockFetch,
     });
     const insecureRes = await insecureSvc.sendNotification({
-      workflow: 'funnel_link_reply',
+      workflow: 'crestline_nudge_01_gentle',
       destinationPhone: '9876543210',
-      variables: { recipientName: 'Prospect', trackedUrl: 'https://x.test' },
+      variables: { firstName: 'Prospect', resumeUrl: 'https://x.test' },
     });
     assert.equal(insecureRes.accepted, false);
     assert.equal(insecureRes.state, 'rejected_permanent');
@@ -313,9 +323,14 @@ describe('WANotifier exclusive Lead WhatsApp outbound notifications', () => {
       }) as typeof fetch,
     });
     const res500 = await svc500.sendNotification({
-      workflow: 'funnel_link_reply',
+      workflow: 'crestline_reminder_event_day',
       destinationPhone: '9876543210',
-      variables: { recipientName: 'Prospect', trackedUrl: 'https://crestline-webinar-funnel.onrender.com/' },
+      variables: {
+        leadName: 'Rahul',
+        eventDate: 'Fri',
+        eventTime: '7 PM IST',
+        joinUrl: 'https://crestline-webinar-funnel.onrender.com/',
+      },
     });
     assert.equal(calls500, 2);
     assert.equal(res500.accepted, true);
