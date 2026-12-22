@@ -3,7 +3,7 @@
 **Repository:** `NeelkanthMehta/crestline-webinar-funnel`  
 **Branch:** `feature/wanotifier-migration` (post-`669ec45` refactor)  
 **Revision Date:** 2026-12-21  
-**Timezone Standard:** `Asia/Kolkata` (IST, UTC+05:30 fixed offset) for calendar-day calculations & display; UTC stored persistently in PostgreSQL (`TIMESTAMPTZ`).  
+**Timezone Standard:** `Asia/Kolkata` (IST, UTC+05:30 fixed offset) is a permanent project requirement for calendar-day calculations, display, and interpreting offset-free WANotifier incoming webhook timestamps (WANotifier **My Accounts** timezone must remain permanently aligned with IST; not configurable via env/admin). UTC is stored persistently in PostgreSQL (`TIMESTAMPTZ` / ISO-8601 `Z`).  
 **AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER` selector, no AiSensy adapter/webhook/rollback).  
 **Status Classification:** **AiSensy retirement, consent isolation, security fixes, channel-aware outbox refactoring, Telegram Bot API staging verification, and booking/reminder/reschedule corrections are IMPLEMENTED on this branch.** Only live WANotifier incoming/outgoing support escalation and production cutover remain pending.
 

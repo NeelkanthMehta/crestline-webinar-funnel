@@ -58,7 +58,7 @@ See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specificat
 | **Approved External Template Status** | Meta-approved **Marketing** template retained externally in WANotifier dashboard; **inactive in application automation** (no fallback) |
 | **Message Structure** | `Hi <recipientName or "there">, thank you for reaching out! Here is the link to view the introductory information and reserve your session seat:\n\n<trackedUrl>\n\nThanks,\nRajiv Mehta` |
 | **Sender Identity** | Always `Rajiv Mehta` (never substituted for recipient name) |
-| **Service Window Rule** | Verified authenticated inbound event timestamp only; `nowMs < inboundMs + 24h` (naive offset-free timestamps fail closed until timezone is confirmed) |
+| **Service Window Rule** | Verified authenticated inbound event timestamp only; `nowMs < inboundMs + 24h`. Offset-free WANotifier timestamps are permanently interpreted as fixed `Asia/Kolkata` (IST, UTC+05:30) and normalized to UTC (WANotifier **My Accounts** timezone must remain IST; not env-configurable) |
 | **Consent & Suppression Rule** | Blocked for opted-out, suppressed, or explicitly declined-consent (`opt_in_status = FALSE`) contacts; unknown consent allowed once without setting general marketing opt-in |
 | **Delivery Honesty & Retries** | `error: false` means provider accepted (not delivered); HTTP 429 retryable (window re-checked); 5xx/timeout/malformed/ambiguous outcomes mark `uncertain_timeout` with zero blind auto-retries |
 

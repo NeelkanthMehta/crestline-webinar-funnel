@@ -29,8 +29,8 @@ Every claim in this contract explicitly distinguishes between four verification 
    - Automated Utility and Marketing template delivery passed live Postman verification.
    - Free-form Messaging API (`POST /api/v1/messages?key=<WANOTIFIER_API_KEY>`) passed all 5 live Postman verification checks (response includes `error: false`).
 4. **Still awaiting provider / account-side evidence:**
-   - Whether `data.message.created_datetime` in live `message.received` webhooks uses UTC or the account's configured timezone when omitting an explicit offset.
    - Actual Advanced plan commercial terms and whether asynchronous delivery-status webhooks (`delivered` / `read` / `failed` / Meta `131049`) are supported.
+   - *(Resolved 2026-12-22 — Confirmed by WANotifier support & owner: offset-free incoming webhook timestamps follow the timezone configured in **My Accounts**. Indian Standard Time (`Asia/Kolkata`, UTC+05:30) is a permanent project requirement, and the WANotifier account timezone must remain permanently aligned to IST.)*
 
 ---
 
@@ -62,7 +62,7 @@ Every claim in this contract explicitly distinguishes between four verification 
 
 | Workflow | Dispatch Mechanism / Meta Category | Recipient Role | Credential / URL Env Var | Code-Supplied Params (Order) | Param Count Env Var | Verification Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `funnel_link_reply` | **Free-form Session Reply** (`POST /api/v1/messages`, Messaging API) — *externally approved Marketing template retained inactive* | Inbound Contact | `WANOTIFIER_API_KEY` (`WANOTIFIER_FUNNEL_WEBHOOK_URL` retired/ignored) | Free-form text (`recipientName` optional neutral greeting, `trackedUrl`, sender `Rajiv Mehta`, `preview_url: false`) | *(retired — `WANOTIFIER_FUNNEL_PARAM_COUNT` ignored)* | Messaging API verified in Postman (5/5) + Option A automated tests; live webhook timestamp timezone pending confirmation |
+| `funnel_link_reply` | **Free-form Session Reply** (`POST /api/v1/messages`, Messaging API) — *externally approved Marketing template retained inactive* | Inbound Contact | `WANOTIFIER_API_KEY` (`WANOTIFIER_FUNNEL_WEBHOOK_URL` retired/ignored) | Free-form text (`recipientName` optional neutral greeting, `trackedUrl`, sender `Rajiv Mehta`, `preview_url: false`) | *(retired — `WANOTIFIER_FUNNEL_PARAM_COUNT` ignored)* | Messaging API verified in Postman (5/5) + Option A automated tests; offset-free timestamps interpreted as fixed IST (`Asia/Kolkata`) |
 | `downline_lead_alert` *(EXCLUDED -> Telegram)* | Telegram Bot API | Downline Leader (DL) | *(none — moved to `server/dlTelegramWorkflows.ts`)* | `[leadName, age, location]` (3) | *(none)* | **Telegram-only** (unchanged) |
 | `crestline_nudge_01_gentle` | Template / Marketing | Unbooked Lead (30m) | `WANOTIFIER_NUDGE_01_WEBHOOK_URL` | `[firstName, resumeUrl]` (2) | `WANOTIFIER_NUDGE_01_PARAM_COUNT` | Template approved; live delivery verified |
 | `crestline_nudge_02_interest` | Template / Marketing | Unbooked Lead (24h) | `WANOTIFIER_NUDGE_02_WEBHOOK_URL` | `[firstName, resumeUrl]` (2) | `WANOTIFIER_NUDGE_02_PARAM_COUNT` | Template approved; live delivery verified |
@@ -207,11 +207,11 @@ Every claim in this contract explicitly distinguishes between four verification 
   - **Reliability trade-off:** Favors **at-most-once** dispatch (preventing duplicate free-form messages) over automatic retry whenever provider acceptance is uncertain. Exactly-once delivery is not claimed because WANotifier exposes no documented idempotency key for `/api/v1/messages`.
 - **24-Hour Customer Service Window Enforcement (`server/wanotifierMessaging.ts`):**
   - Strictly requires an authenticated user-initiated `message.received` event with a valid, plausible timestamp (`data.message.created_datetime` or `data.message.timestamp`).
-  - Naive timestamps without an explicit timezone offset fail closed (`INBOUND_TIMESTAMP_TIMEZONE_UNVERIFIED`) until live account timezone semantics are verified.
-  - Window expires strictly at `inboundTimestampMs + 24h` (`nowMs >= expiresAtMs` is expired). Webhook arrival time, recovery time, and retries never fabricate or extend the window.
+  - **Permanent Fixed IST Requirement:** WANotifier support confirmed that offset-free incoming webhook timestamps follow the timezone configured in the account's **My Accounts** section. The project permanently requires **`Asia/Kolkata` (IST, UTC+05:30, no DST)**, defined as a fixed code constant (`WANOTIFIER_ACCOUNT_TIMEZONE`) with no configurable environment variable, selector, or admin setting. The WANotifier account timezone must remain permanently aligned with IST.
+  - Valid offset-free timestamps (e.g., `2026-12-22 15:30:00`) are interpreted in `Asia/Kolkata` and normalized to UTC (`2026-12-22T10:00:00.000Z`, service-window expiry `2026-12-23T10:00:00.000Z`). ISO-8601 timestamps with explicit offsets and valid Unix epoch integers are preserved without applying IST conversion twice. Strict calendar validation, plausibility checks, and fail-closed handling of missing/malformed timestamps remain enforced.
+  - Window expires strictly at `inboundTimestampMs + 24h` (`nowMs >= expiresAtMs` is expired). `evaluateServiceWindowEligibility()` requires an already-normalized explicit-offset timestamp so dispatch and delayed recovery never double-convert or extend the window using webhook arrival, recovery, or retry time.
   - No documented programmatic service-window lookup endpoint exists; WANotifier's final acceptance/rejection remains authoritative.
-- **Scoped Inbound Audit Evidence:** Stored in `webhook_events.recovery_payload.audit` (`sourceEventId`, `sourceMessageId`, `inboundTimestampRaw`, `inboundTimestampIso`, `inboundTimestampSource`, `serviceWindowExpiresAtIso`, `replyPurpose: 'requested_funnel_link_reply'`, `recoverable`, `outcome`, `providerAccepted`, `deliveryConfirmed: false`).
+- **Scoped Inbound Audit Evidence:** Stored in `webhook_events.recovery_payload.audit` (`sourceEventId`, `sourceMessageId`, `inboundTimestampRaw`, `inboundTimestampIso`, `inboundTimestampSource`, `inboundTimestampTimezoneSource`, `serviceWindowExpiresAtIso`, `replyPurpose: 'requested_funnel_link_reply'`, `recoverable`, `outcome`, `providerAccepted`, `deliveryConfirmed: false`).
 - **Unresolved Provider Contract Limitations:**
-  - Timezone semantics of offset-free `data.message.created_datetime` strings in live `message.received` webhooks.
   - Actual Advanced plan commercial terms and pricing commitments.
   - Availability and schema of asynchronous delivery-status webhooks (`sent`/`delivered`/`read`/`failed`/Meta `131049`).

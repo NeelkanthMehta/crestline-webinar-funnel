@@ -35,6 +35,7 @@ import {
   FUNNEL_LINK_REPLY_PURPOSE,
   type InboundServiceWindowEvidence,
   parseInboundEventTimestamp,
+  type TimestampTimezoneSource,
 } from './wanotifierMessaging.ts';
 import { suppressPendingJobsForPhone } from './notificationScheduler.ts';
 
@@ -52,6 +53,7 @@ interface InboundAuditEvidence {
   inboundTimestampRaw: string | null;
   inboundTimestampIso: string | null;
   inboundTimestampSource: string | null;
+  inboundTimestampTimezoneSource: TimestampTimezoneSource | null;
   serviceWindowExpiresAtIso: string | null;
   replyPurpose: typeof FUNNEL_LINK_REPLY_PURPOSE;
   recoverable: boolean;
@@ -225,6 +227,7 @@ function buildInboundAuditRecord(
     inboundTimestampRaw: string | null;
     inboundTimestampIso: string | null;
     inboundTimestampSource: string | null;
+    inboundTimestampTimezoneSource: TimestampTimezoneSource | null;
     serviceWindowExpiresAtIso: string | null;
   },
   overrides: {
@@ -255,6 +258,7 @@ function buildInboundAuditRecord(
       inboundTimestampRaw: base.inboundTimestampRaw,
       inboundTimestampIso: base.inboundTimestampIso,
       inboundTimestampSource: base.inboundTimestampSource,
+      inboundTimestampTimezoneSource: base.inboundTimestampTimezoneSource,
       serviceWindowExpiresAtIso: base.serviceWindowExpiresAtIso,
       replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
       recoverable: overrides.recoverable,
@@ -519,6 +523,7 @@ async function dispatchFencedInboundFunnelReply(
     inboundTimestampRaw: string | null;
     inboundTimestampIso: string | null;
     inboundTimestampSource: string | null;
+    inboundTimestampTimezoneSource: TimestampTimezoneSource | null;
     serviceWindowExpiresAtIso: string | null;
   },
   effectiveRefId: string,
@@ -750,14 +755,21 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
       ? parseInboundEventTimestamp(rawTimestampInfo?.raw, nowMs)
       : null;
 
+    const inboundTimestampRaw =
+      rawTimestampInfo?.raw !== undefined && rawTimestampInfo?.raw !== null
+        ? String(rawTimestampInfo.raw).slice(0, 64)
+        : null;
+
     const serviceWindowEvidence: InboundServiceWindowEvidence | null =
       isInboundMessageEvent && parsedTimestamp?.ok
         ? {
             isAuthenticatedInbound: true,
             sourceEventId: deliveryId,
             sourceMessageId: messageId || null,
+            inboundTimestampRaw,
             inboundTimestampIso: parsedTimestamp.timestampIso,
             inboundTimestampSource: rawTimestampInfo?.source || 'unknown',
+            inboundTimestampTimezoneSource: parsedTimestamp.timezoneSource,
             serviceWindowExpiresAtIso: parsedTimestamp.expiresAtIso,
             replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
           }
@@ -766,12 +778,10 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
     const auditBase = {
       sourceEventId: deliveryId,
       sourceMessageId: messageId || null,
-      inboundTimestampRaw:
-        rawTimestampInfo?.raw !== undefined && rawTimestampInfo?.raw !== null
-          ? String(rawTimestampInfo.raw).slice(0, 64)
-          : null,
+      inboundTimestampRaw,
       inboundTimestampIso: parsedTimestamp?.ok ? parsedTimestamp.timestampIso : null,
       inboundTimestampSource: rawTimestampInfo?.source ?? null,
+      inboundTimestampTimezoneSource: parsedTimestamp?.ok ? parsedTimestamp.timezoneSource : null,
       serviceWindowExpiresAtIso: parsedTimestamp?.ok ? parsedTimestamp.expiresAtIso : null,
     };
 
@@ -1153,13 +1163,22 @@ function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
       typeof sw.inboundTimestampIso === 'string' &&
       sw.inboundTimestampIso.trim()
     ) {
+      const tzSource =
+        sw.inboundTimestampTimezoneSource === 'explicit_offset' ||
+        sw.inboundTimestampTimezoneSource === 'fixed_account_timezone:Asia/Kolkata' ||
+        sw.inboundTimestampTimezoneSource === 'unix_epoch_utc'
+          ? sw.inboundTimestampTimezoneSource
+          : null;
       serviceWindow = {
         isAuthenticatedInbound: true,
         sourceEventId: sw.sourceEventId.trim(),
         sourceMessageId: typeof sw.sourceMessageId === 'string' ? sw.sourceMessageId : null,
+        inboundTimestampRaw:
+          typeof sw.inboundTimestampRaw === 'string' ? sw.inboundTimestampRaw : null,
         inboundTimestampIso: sw.inboundTimestampIso.trim(),
         inboundTimestampSource:
           typeof sw.inboundTimestampSource === 'string' ? sw.inboundTimestampSource : 'unknown',
+        inboundTimestampTimezoneSource: tzSource,
         serviceWindowExpiresAtIso:
           typeof sw.serviceWindowExpiresAtIso === 'string' ? sw.serviceWindowExpiresAtIso : null,
         replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
@@ -1258,11 +1277,16 @@ export async function recoverPendingWaNotifierWebhooks(
     const auditBase = {
       sourceEventId: recoveryInput.audit?.sourceEventId || recoveryInput.deliveryId || row.delivery_id,
       sourceMessageId: recoveryInput.audit?.sourceMessageId ?? recoveryInput.serviceWindow?.sourceMessageId ?? null,
-      inboundTimestampRaw: recoveryInput.audit?.inboundTimestampRaw ?? null,
+      inboundTimestampRaw:
+        recoveryInput.audit?.inboundTimestampRaw ?? recoveryInput.serviceWindow?.inboundTimestampRaw ?? null,
       inboundTimestampIso:
         recoveryInput.audit?.inboundTimestampIso ?? recoveryInput.serviceWindow?.inboundTimestampIso ?? null,
       inboundTimestampSource:
         recoveryInput.audit?.inboundTimestampSource ?? recoveryInput.serviceWindow?.inboundTimestampSource ?? null,
+      inboundTimestampTimezoneSource:
+        recoveryInput.audit?.inboundTimestampTimezoneSource ??
+        recoveryInput.serviceWindow?.inboundTimestampTimezoneSource ??
+        null,
       serviceWindowExpiresAtIso:
         recoveryInput.audit?.serviceWindowExpiresAtIso ??
         recoveryInput.serviceWindow?.serviceWindowExpiresAtIso ??

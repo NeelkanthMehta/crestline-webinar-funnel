@@ -35,12 +35,14 @@ import { sendViaWaNotifier } from '../wanotifier.ts';
 import { validateWaNotifierConfig } from '../wanotifierConfigValidator.ts';
 import {
   evaluateServiceWindowEligibility,
+  FIXED_ACCOUNT_TIMEZONE_SOURCE,
   formatFunnelLinkSessionReplyBody,
   FUNNEL_LINK_REPLY_PURPOSE,
   type InboundServiceWindowEvidence,
   parseInboundEventTimestamp,
   sendViaWaNotifierMessagingApi,
   SERVICE_WINDOW_DURATION_MS,
+  WANOTIFIER_ACCOUNT_TIMEZONE,
   WANOTIFIER_MESSAGING_API_URL,
 } from '../wanotifierMessaging.ts';
 import {
@@ -400,7 +402,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     }
   });
 
-  it('enforces the exact 24-hour expiry boundary and rejects missing, malformed, naive, or implausible timestamps', () => {
+  it('enforces the exact 24-hour expiry boundary and rejects missing, malformed, or implausible timestamps', () => {
     const inboundIso = '2026-12-21T10:00:00.000Z';
     const inboundMs = Date.parse(inboundIso);
     const exactExpiryMs = inboundMs + SERVICE_WINDOW_DURATION_MS;
@@ -423,28 +425,390 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     // Unix seconds accepted
     const unixSec = parseInboundEventTimestamp(Math.floor((BASE_NOW_MS - 30_000) / 1000), BASE_NOW_MS);
     assert.equal(unixSec.ok, true);
+    if (unixSec.ok) assert.equal(unixSec.timezoneSource, 'unix_epoch_utc');
 
-    // Explicit timezone offset accepted
+    // Explicit timezone offset accepted without IST re-conversion
     const istOffset = parseInboundEventTimestamp('2026-12-22T15:25:00+05:30', BASE_NOW_MS);
     assert.equal(istOffset.ok, true);
+    if (istOffset.ok) {
+      assert.equal(istOffset.timestampIso, '2026-12-22T09:55:00.000Z');
+      assert.equal(istOffset.timezoneSource, 'explicit_offset');
+    }
 
-    // Missing / malformed / ambiguous unit / offset-free / future / pre-2020 -> fail closed
+    // Missing / malformed / ambiguous unit / future / pre-2020 -> fail closed
     assert.equal(parseInboundEventTimestamp('', BASE_NOW_MS).ok, false);
+    assert.equal(parseInboundEventTimestamp('   ', BASE_NOW_MS).ok, false);
     assert.equal(parseInboundEventTimestamp(null, BASE_NOW_MS).ok, false);
+    assert.equal(parseInboundEventTimestamp(undefined, BASE_NOW_MS).ok, false);
     assert.equal(parseInboundEventTimestamp('not-a-date', BASE_NOW_MS).ok, false);
     assert.equal(parseInboundEventTimestamp('2026-02-30T10:00:00Z', BASE_NOW_MS).ok, false);
+    assert.equal(parseInboundEventTimestamp('2026-02-30 15:30:00', BASE_NOW_MS).ok, false);
+    assert.equal(parseInboundEventTimestamp('2026-02-29 15:30:00', BASE_NOW_MS).ok, false);
+    assert.equal(parseInboundEventTimestamp('2026-12-22 24:00:00', BASE_NOW_MS).ok, false);
+    assert.equal(parseInboundEventTimestamp('2026-12-22 12:60:00', BASE_NOW_MS).ok, false);
     assert.equal(parseInboundEventTimestamp(12345, BASE_NOW_MS).ok, false);
-    assert.equal(parseInboundEventTimestamp('2026-12-22 10:00:00', BASE_NOW_MS).ok, false);
-    const naiveRes = parseInboundEventTimestamp('2026-12-22 10:00:00', BASE_NOW_MS);
-    if (!naiveRes.ok) assert.equal(naiveRes.errorCode, 'INBOUND_TIMESTAMP_TIMEZONE_UNVERIFIED');
 
     const pre2020 = parseInboundEventTimestamp('2019-12-31T23:59:59Z', BASE_NOW_MS);
     assert.equal(pre2020.ok, false);
     if (!pre2020.ok) assert.equal(pre2020.errorCode, 'INBOUND_TIMESTAMP_IMPLAUSIBLE');
 
+    const pre2020Ist = parseInboundEventTimestamp('2020-01-01 05:29:59', BASE_NOW_MS);
+    assert.equal(pre2020Ist.ok, false);
+    if (!pre2020Ist.ok) assert.equal(pre2020Ist.errorCode, 'INBOUND_TIMESTAMP_IMPLAUSIBLE');
+
+    const exact2020Ist = parseInboundEventTimestamp('2020-01-01 05:30:00', BASE_NOW_MS);
+    assert.equal(exact2020Ist.ok, true);
+    if (exact2020Ist.ok) {
+      assert.equal(exact2020Ist.timestampIso, '2020-01-01T00:00:00.000Z');
+      assert.equal(exact2020Ist.timezoneSource, FIXED_ACCOUNT_TIMEZONE_SOURCE);
+    }
+
     const future = parseInboundEventTimestamp(new Date(BASE_NOW_MS + 10 * 60_000).toISOString(), BASE_NOW_MS);
     assert.equal(future.ok, false);
     if (!future.ok) assert.equal(future.errorCode, 'INBOUND_TIMESTAMP_IN_FUTURE');
+
+    const futureIst = parseInboundEventTimestamp('2026-12-22 15:36:00', BASE_NOW_MS);
+    assert.equal(futureIst.ok, false);
+    if (!futureIst.ok) assert.equal(futureIst.errorCode, 'INBOUND_TIMESTAMP_IN_FUTURE');
+  });
+
+  it('interprets offset-free WANotifier timestamps strictly in fixed Asia/Kolkata (UTC+05:30), handles rollover, and never double-converts', () => {
+    assert.equal(WANOTIFIER_ACCOUNT_TIMEZONE, 'Asia/Kolkata');
+    assert.equal(FIXED_ACCOUNT_TIMEZONE_SOURCE, 'fixed_account_timezone:Asia/Kolkata');
+
+    // Illustrative case from owner specification
+    const illustrative = parseInboundEventTimestamp('2026-12-22 15:30:00', BASE_NOW_MS);
+    assert.equal(illustrative.ok, true);
+    if (illustrative.ok) {
+      assert.equal(illustrative.rawValue, '2026-12-22 15:30:00');
+      assert.equal(illustrative.unit, 'iso8601_local_ist');
+      assert.equal(illustrative.timezoneSource, 'fixed_account_timezone:Asia/Kolkata');
+      assert.equal(illustrative.timestampIso, '2026-12-22T10:00:00.000Z');
+      assert.equal(illustrative.expiresAtIso, '2026-12-23T10:00:00.000Z');
+    }
+
+    // Re-parsing normalized UTC output must NOT apply IST conversion twice
+    if (illustrative.ok) {
+      const reparsed = parseInboundEventTimestamp(illustrative.timestampIso, BASE_NOW_MS);
+      assert.equal(reparsed.ok, true);
+      if (reparsed.ok) {
+        assert.equal(reparsed.unit, 'iso8601_offset');
+        assert.equal(reparsed.timezoneSource, 'explicit_offset');
+        assert.equal(reparsed.timestampIso, '2026-12-22T10:00:00.000Z');
+        assert.equal(reparsed.expiresAtIso, '2026-12-23T10:00:00.000Z');
+      }
+    }
+
+    // T-separator and fractional seconds
+    const withTAndFrac = parseInboundEventTimestamp('2026-12-22T15:30:00.25', BASE_NOW_MS);
+    assert.equal(withTAndFrac.ok, true);
+    if (withTAndFrac.ok) {
+      assert.equal(withTAndFrac.timestampIso, '2026-12-22T10:00:00.250Z');
+      assert.equal(withTAndFrac.expiresAtIso, '2026-12-23T10:00:00.250Z');
+    }
+
+    // Day rollover: early morning IST -> previous UTC calendar date
+    const dayRollover = parseInboundEventTimestamp('2026-12-22 02:15:00', BASE_NOW_MS);
+    assert.equal(dayRollover.ok, true);
+    if (dayRollover.ok) {
+      assert.equal(dayRollover.timestampIso, '2026-12-21T20:45:00.000Z');
+      assert.equal(dayRollover.expiresAtIso, '2026-12-22T20:45:00.000Z');
+    }
+
+    // Year rollover: 2027-01-01 00:30:00 IST -> 2026-12-31T19:00:00.000Z
+    const yearNowMs = Date.parse('2026-12-31T19:05:00.000Z');
+    const yearRollover = parseInboundEventTimestamp('2027-01-01 00:30:00', yearNowMs);
+    assert.equal(yearRollover.ok, true);
+    if (yearRollover.ok) {
+      assert.equal(yearRollover.timestampIso, '2026-12-31T19:00:00.000Z');
+      assert.equal(yearRollover.expiresAtIso, '2027-01-01T19:00:00.000Z');
+    }
+
+    // Leap day rollover: 2028-02-29 01:00:00 IST -> 2028-02-28T19:30:00.000Z
+    const leapNowMs = Date.parse('2028-02-28T19:35:00.000Z');
+    const leapRollover = parseInboundEventTimestamp('2028-02-29 01:00:00', leapNowMs);
+    assert.equal(leapRollover.ok, true);
+    if (leapRollover.ok) {
+      assert.equal(leapRollover.timestampIso, '2028-02-28T19:30:00.000Z');
+      assert.equal(leapRollover.expiresAtIso, '2028-02-29T19:30:00.000Z');
+    }
+
+    // Explicit offsets (-05:00, Z, +0530) preserve their declared offsets
+    const utcZ = parseInboundEventTimestamp('2026-12-22T10:00:00Z', BASE_NOW_MS);
+    const est = parseInboundEventTimestamp('2026-12-22T05:00:00-05:00', BASE_NOW_MS);
+    const compactIst = parseInboundEventTimestamp('2026-12-22T15:30:00+0530', BASE_NOW_MS);
+    for (const res of [utcZ, est, compactIst]) {
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.unit, 'iso8601_offset');
+        assert.equal(res.timezoneSource, 'explicit_offset');
+        assert.equal(res.timestampIso, '2026-12-22T10:00:00.000Z');
+        assert.equal(res.expiresAtIso, '2026-12-23T10:00:00.000Z');
+      }
+    }
+
+    // Unix milliseconds (integer and numeric string)
+    const unixMs = parseInboundEventTimestamp(BASE_NOW_MS, BASE_NOW_MS);
+    const unixMsStr = parseInboundEventTimestamp(String(BASE_NOW_MS), BASE_NOW_MS);
+    for (const res of [unixMs, unixMsStr]) {
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.unit, 'unix_milliseconds');
+        assert.equal(res.timezoneSource, 'unix_epoch_utc');
+        assert.equal(res.timestampIso, '2026-12-22T10:00:00.000Z');
+        assert.equal(res.expiresAtIso, '2026-12-23T10:00:00.000Z');
+      }
+    }
+
+    // evaluateServiceWindowEligibility requires already-normalized offset timestamp
+    const unnormalizedCheck = evaluateServiceWindowEligibility(
+      makeEvidence({ inboundTimestampIso: '2026-12-22 15:30:00' }),
+      BASE_NOW_MS
+    );
+    assert.equal(unnormalizedCheck.eligible, false);
+    if (!unnormalizedCheck.eligible) {
+      assert.equal(unnormalizedCheck.errorCode, 'INBOUND_TIMESTAMP_INVALID_FORMAT');
+    }
+
+    // Exact 24h boundary from illustrative normalized timestamp
+    const normalizedEvidence = makeEvidence({
+      inboundTimestampRaw: '2026-12-22 15:30:00',
+      inboundTimestampIso: '2026-12-22T10:00:00.000Z',
+      inboundTimestampTimezoneSource: 'fixed_account_timezone:Asia/Kolkata',
+      serviceWindowExpiresAtIso: '2026-12-23T10:00:00.000Z',
+    });
+    assert.equal(
+      evaluateServiceWindowEligibility(normalizedEvidence, Date.parse('2026-12-23T09:59:59.999Z')).eligible,
+      true
+    );
+    const atExpiry = evaluateServiceWindowEligibility(
+      normalizedEvidence,
+      Date.parse('2026-12-23T10:00:00.000Z')
+    );
+    assert.equal(atExpiry.eligible, false);
+    if (!atExpiry.eligible) assert.equal(atExpiry.errorCode, 'SERVICE_WINDOW_EXPIRED');
+
+    // Ignores any external WANOTIFIER_ACCOUNT_TIMEZONE env variable if accidentally set
+    const prevEnv = process.env.WANOTIFIER_ACCOUNT_TIMEZONE;
+    try {
+      process.env.WANOTIFIER_ACCOUNT_TIMEZONE = 'UTC';
+      const ignoredEnvRes = parseInboundEventTimestamp('2026-12-22 15:30:00', BASE_NOW_MS);
+      assert.equal(ignoredEnvRes.ok, true);
+      if (ignoredEnvRes.ok) {
+        assert.equal(ignoredEnvRes.timestampIso, '2026-12-22T10:00:00.000Z');
+        assert.equal(ignoredEnvRes.timezoneSource, 'fixed_account_timezone:Asia/Kolkata');
+      }
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.WANOTIFIER_ACCOUNT_TIMEZONE;
+      } else {
+        process.env.WANOTIFIER_ACCOUNT_TIMEZONE = prevEnv;
+      }
+    }
+  });
+
+  it('persists IST timezone audit evidence on delayed webhook arrival and uses original normalized timestamp during recovery', async () => {
+    const db = createOptionAMockDb();
+    let clockMs = Date.parse('2026-12-22T12:00:00.000Z'); // Arrived 2 hours late
+    let sendCalls = 0;
+
+    const svc = createWhatsAppService({
+      getEnv: () => ({ WANOTIFIER_API_KEY: TEST_API_KEY }),
+      getNowMs: () => clockMs,
+      maxAttempts: 1,
+      checkOptOut: async () => false,
+      checkConsent: async () => ({ allowed: true, reasonCode: null, reasonMessage: null }),
+      logAttempt: async () => 1,
+      fetchImpl: (async () => {
+        sendCalls += 1;
+        return new Response(JSON.stringify({ error: false, id: `wn_ist_${sendCalls}` }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const app = express();
+    app.post(
+      '/api/webhooks/wanotifier',
+      express.raw({ type: '*/*', limit: '1mb' }),
+      (req: Request, res: Response) => {
+        void createWaNotifierWebhookHandler({
+          getWebhookSecret: () => TEST_WEBHOOK_SECRET,
+          getNowMs: () => clockMs,
+          claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
+          claimLogicalMessageKey: (p, m, w) => claimLogicalInboundMessageKey(p, m, w, db.runner),
+          acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
+          updateEventStatus: (id, updates) => updateDurableWebhookEventStatus(id, updates, db.runner),
+          upsertWhatsAppReferral: (p, r) => upsertWhatsAppReferral(p, r, db.runner),
+          findWhatsAppReferralByPhone: (p) => findWhatsAppReferralByPhone(p, db.runner),
+          sendWhatsAppNotification: (reqPayload) => svc.sendNotification(reqPayload),
+        })(req, res);
+      }
+    );
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    assert(addr && typeof addr === 'object');
+    serversToClose.push(
+      () => new Promise<void>((resolve, reject) => srv.close((e) => (e ? reject(e) : resolve())))
+    );
+
+    const payload = JSON.stringify({
+      event: 'message.received',
+      data: {
+        message: {
+          from: '+919876543299',
+          wa_message_id: 'wamid.ist.audit.1',
+          created_datetime: '2026-12-22 15:30:00',
+          message: { body: 'Send link [Ref:910000847301]' },
+        },
+        contact: { whatsapp_number: '+919876543299' },
+      },
+    });
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/webhooks/wanotifier`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Notifier-Event': 'message.received',
+        'X-Notifier-Delivery-Id': 'deliv-ist-audit-1',
+        'X-Notifier-Signature': sign(payload),
+      },
+      body: payload,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(sendCalls, 1);
+
+    const audit = (db.webhookEvents[0].recovery_payload as { audit?: Record<string, unknown> }).audit;
+    assert.ok(audit);
+    assert.equal(audit.inboundTimestampRaw, '2026-12-22 15:30:00');
+    assert.equal(audit.inboundTimestampIso, '2026-12-22T10:00:00.000Z');
+    assert.equal(audit.inboundTimestampSource, 'data.message.created_datetime');
+    assert.equal(audit.inboundTimestampTimezoneSource, 'fixed_account_timezone:Asia/Kolkata');
+    assert.equal(audit.serviceWindowExpiresAtIso, '2026-12-23T10:00:00.000Z');
+
+    // Delayed recovery 1 ms before expiry (still before 2026-12-23T10:00:00.000Z) -> succeeds
+    db.webhookEvents.push({
+      id: 201,
+      provider: 'wanotifier',
+      delivery_id: 'deliv-ist-rec-ok',
+      event_type: 'message.received',
+      phone_key: '9876500201',
+      ref_id: 'DIRECT',
+      recovery_payload: {
+        phoneKey: '9876500201',
+        rawPhone: '+919876500201',
+        recipientName: '',
+        parsedRefId: 'DIRECT',
+        optAction: null,
+        deliveryId: 'deliv-ist-rec-ok',
+        recoverable: true,
+        dispatchState: 'pending',
+        serviceWindow: {
+          isAuthenticatedInbound: true,
+          sourceEventId: 'deliv-ist-rec-ok',
+          inboundTimestampRaw: '2026-12-22 15:30:00',
+          inboundTimestampIso: '2026-12-22T10:00:00.000Z',
+          inboundTimestampSource: 'data.message.created_datetime',
+          inboundTimestampTimezoneSource: 'fixed_account_timezone:Asia/Kolkata',
+          serviceWindowExpiresAtIso: '2026-12-23T10:00:00.000Z',
+          replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
+        },
+        audit: {
+          sourceEventId: 'deliv-ist-rec-ok',
+          sourceMessageId: null,
+          inboundTimestampRaw: '2026-12-22 15:30:00',
+          inboundTimestampIso: '2026-12-22T10:00:00.000Z',
+          inboundTimestampSource: 'data.message.created_datetime',
+          inboundTimestampTimezoneSource: 'fixed_account_timezone:Asia/Kolkata',
+          serviceWindowExpiresAtIso: '2026-12-23T10:00:00.000Z',
+          replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
+          recoverable: true,
+        },
+      },
+      status: 'failed',
+      error_details: 'PRE_DISPATCH_CRASH',
+      attempts: 1,
+      received_at: '2026-12-22T12:00:00.000Z', // 2h late arrival must NOT extend expiry
+      processed_at: null,
+    });
+
+    clockMs = Date.parse('2026-12-23T09:59:59.999Z');
+    const okRecovery = await recoverPendingWaNotifierWebhooks({
+      getNowMs: () => clockMs,
+      findRecoverableEvents: (p, l) => findRecoverableWebhookEvents(p, l, db.runner),
+      claimRecoverableEvent: (id) => claimRecoverableWebhookEvent(id, db.runner),
+      acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
+      markStaleUncertainEvents: (p, l) => markStaleDispatchedWebhookEventsUncertain(p, l, db.runner),
+      updateEventStatus: (id, u) => updateDurableWebhookEventStatus(id, u, db.runner),
+      upsertWhatsAppReferral: (p, r) => upsertWhatsAppReferral(p, r, db.runner),
+      findWhatsAppReferralByPhone: (p) => findWhatsAppReferralByPhone(p, db.runner),
+      sendWhatsAppNotification: (reqPayload) => svc.sendNotification(reqPayload),
+    });
+    assert.deepEqual(okRecovery, { attempted: 1, recovered: 1, expired: 0, markedUncertain: 0 });
+    assert.equal(sendCalls, 2);
+
+    const recOkAudit = (db.webhookEvents.find((r) => r.id === 201)!.recovery_payload as { audit?: Record<string, unknown> }).audit;
+    assert.equal(recOkAudit?.inboundTimestampRaw, '2026-12-22 15:30:00');
+    assert.equal(recOkAudit?.inboundTimestampIso, '2026-12-22T10:00:00.000Z');
+    assert.equal(recOkAudit?.inboundTimestampTimezoneSource, 'fixed_account_timezone:Asia/Kolkata');
+    assert.equal(recOkAudit?.serviceWindowExpiresAtIso, '2026-12-23T10:00:00.000Z');
+
+    // Delayed recovery at exact expiry (2026-12-23T10:00:00.000Z, even though webhook arrived at 12:00Z!) -> expired
+    db.webhookEvents.push({
+      id: 202,
+      provider: 'wanotifier',
+      delivery_id: 'deliv-ist-rec-exp',
+      event_type: 'message.received',
+      phone_key: '9876500202',
+      ref_id: 'DIRECT',
+      recovery_payload: {
+        phoneKey: '9876500202',
+        rawPhone: '+919876500202',
+        recipientName: '',
+        parsedRefId: 'DIRECT',
+        optAction: null,
+        deliveryId: 'deliv-ist-rec-exp',
+        recoverable: true,
+        dispatchState: 'pending',
+        serviceWindow: {
+          isAuthenticatedInbound: true,
+          sourceEventId: 'deliv-ist-rec-exp',
+          inboundTimestampRaw: '2026-12-22 15:30:00',
+          inboundTimestampIso: '2026-12-22T10:00:00.000Z',
+          inboundTimestampSource: 'data.message.created_datetime',
+          inboundTimestampTimezoneSource: 'fixed_account_timezone:Asia/Kolkata',
+          serviceWindowExpiresAtIso: '2026-12-23T10:00:00.000Z',
+          replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
+        },
+      },
+      status: 'failed',
+      error_details: 'PRE_DISPATCH_CRASH',
+      attempts: 1,
+      received_at: '2026-12-22T12:00:00.000Z',
+      processed_at: null,
+    });
+
+    clockMs = Date.parse('2026-12-23T10:00:00.000Z');
+    const expRecovery = await recoverPendingWaNotifierWebhooks({
+      getNowMs: () => clockMs,
+      findRecoverableEvents: (p, l) => findRecoverableWebhookEvents(p, l, db.runner),
+      claimRecoverableEvent: (id) => claimRecoverableWebhookEvent(id, db.runner),
+      acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
+      markStaleUncertainEvents: (p, l) => markStaleDispatchedWebhookEventsUncertain(p, l, db.runner),
+      updateEventStatus: (id, u) => updateDurableWebhookEventStatus(id, u, db.runner),
+      upsertWhatsAppReferral: (p, r) => upsertWhatsAppReferral(p, r, db.runner),
+      findWhatsAppReferralByPhone: (p) => findWhatsAppReferralByPhone(p, db.runner),
+      sendWhatsAppNotification: (reqPayload) => svc.sendNotification(reqPayload),
+    });
+    assert.deepEqual(expRecovery, { attempted: 1, recovered: 0, expired: 1, markedUncertain: 0 });
+    assert.equal(sendCalls, 2);
+
+    const recExpRow = db.webhookEvents.find((r) => r.id === 202)!;
+    assert.match(recExpRow.error_details || '', /SERVICE_WINDOW_EXPIRED/);
+    const recExpAudit = (recExpRow.recovery_payload as { audit?: Record<string, unknown> }).audit;
+    assert.equal(recExpAudit?.inboundTimestampRaw, '2026-12-22 15:30:00');
+    assert.equal(recExpAudit?.inboundTimestampIso, '2026-12-22T10:00:00.000Z');
+    assert.equal(recExpAudit?.inboundTimestampTimezoneSource, 'fixed_account_timezone:Asia/Kolkata');
+    assert.equal(recExpAudit?.serviceWindowExpiresAtIso, '2026-12-23T10:00:00.000Z');
+    assert.equal(recExpAudit?.recoverable, false);
   });
 
   it('never falls back to Marketing template webhook on missing credentials, expiry, or API failure', async () => {

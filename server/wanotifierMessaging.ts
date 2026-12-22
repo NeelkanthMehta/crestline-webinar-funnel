@@ -18,6 +18,16 @@ import type { NormalizedWhatsAppRecipient, WhatsAppSendResult } from './whatsapp
 export const WANOTIFIER_MESSAGING_API_URL = 'https://app.wanotifier.com/api/v1/messages';
 export const WANOTIFIER_API_KEY_ENV_VAR = 'WANOTIFIER_API_KEY';
 
+/**
+ * Permanent project requirement: the WANotifier account timezone (My Accounts)
+ * is permanently configured as Indian Standard Time (Asia/Kolkata, UTC+05:30, no DST).
+ * Offset-free incoming webhook timestamps are interpreted strictly in this fixed
+ * timezone and normalized to UTC. Do not make this configurable via env/admin.
+ */
+export const WANOTIFIER_ACCOUNT_TIMEZONE = 'Asia/Kolkata' as const;
+export const WANOTIFIER_ACCOUNT_UTC_OFFSET_MINUTES = 330;
+export const WANOTIFIER_ACCOUNT_UTC_OFFSET_MS = WANOTIFIER_ACCOUNT_UTC_OFFSET_MINUTES * 60 * 1000;
+
 export const SERVICE_WINDOW_DURATION_MS = 24 * 60 * 60 * 1000;
 export const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 export const MIN_PLAUSIBLE_EPOCH_MS = Date.parse('2020-01-01T00:00:00.000Z');
@@ -25,12 +35,22 @@ export const MIN_PLAUSIBLE_EPOCH_MS = Date.parse('2020-01-01T00:00:00.000Z');
 export const FUNNEL_LINK_REPLY_SENDER_NAME = 'Rajiv Mehta';
 export const FUNNEL_LINK_REPLY_PURPOSE = 'requested_funnel_link_reply';
 
+export type TimestampTimezoneSource =
+  | 'explicit_offset'
+  | 'fixed_account_timezone:Asia/Kolkata'
+  | 'unix_epoch_utc';
+
+export const FIXED_ACCOUNT_TIMEZONE_SOURCE: TimestampTimezoneSource =
+  `fixed_account_timezone:${WANOTIFIER_ACCOUNT_TIMEZONE}`;
+
 export interface InboundServiceWindowEvidence {
   isAuthenticatedInbound: boolean;
   sourceEventId: string;
   sourceMessageId?: string | null;
+  inboundTimestampRaw?: string | null;
   inboundTimestampIso: string;
   inboundTimestampSource: string;
+  inboundTimestampTimezoneSource?: TimestampTimezoneSource | null;
   serviceWindowExpiresAtIso?: string | null;
   replyPurpose: typeof FUNNEL_LINK_REPLY_PURPOSE;
 }
@@ -43,7 +63,8 @@ export type TimestampParseResult =
       expiresAtMs: number;
       expiresAtIso: string;
       rawValue: string;
-      unit: 'iso8601_offset' | 'unix_seconds' | 'unix_milliseconds';
+      unit: 'iso8601_offset' | 'iso8601_local_ist' | 'unix_seconds' | 'unix_milliseconds';
+      timezoneSource: TimestampTimezoneSource;
     }
   | {
       ok: false;
@@ -51,7 +72,6 @@ export type TimestampParseResult =
         | 'INBOUND_TIMESTAMP_MISSING'
         | 'INBOUND_TIMESTAMP_INVALID_FORMAT'
         | 'INBOUND_TIMESTAMP_INVALID_UNIT'
-        | 'INBOUND_TIMESTAMP_TIMEZONE_UNVERIFIED'
         | 'INBOUND_TIMESTAMP_IMPLAUSIBLE'
         | 'INBOUND_TIMESTAMP_IN_FUTURE';
       errorMessage: string;
@@ -73,7 +93,6 @@ export type ServiceWindowCheckResult =
         | 'INBOUND_TIMESTAMP_MISSING'
         | 'INBOUND_TIMESTAMP_INVALID_FORMAT'
         | 'INBOUND_TIMESTAMP_INVALID_UNIT'
-        | 'INBOUND_TIMESTAMP_TIMEZONE_UNVERIFIED'
         | 'INBOUND_TIMESTAMP_IMPLAUSIBLE'
         | 'INBOUND_TIMESTAMP_IN_FUTURE'
         | 'SERVICE_WINDOW_EXPIRED';
@@ -118,29 +137,21 @@ function redactSecretDeep(value: unknown, secret: string, depth = 0): unknown {
   return out;
 }
 
-function parseIsoWithExplicitOffset(raw: string): number | null {
-  // Require explicit timezone offset: Z or ±HH:MM / ±HHMM.
-  const match =
-    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:?\d{2})$/i.exec(
-      raw
-    );
-  if (!match) return null;
-
-  const year = Number.parseInt(match[1], 10);
-  const month = Number.parseInt(match[2], 10);
-  const day = Number.parseInt(match[3], 10);
-  const hour = Number.parseInt(match[4], 10);
-  const minute = Number.parseInt(match[5], 10);
-  const second = Number.parseInt(match[6], 10);
-  const fracRaw = match[7] || '0';
-  const ms = Number.parseInt(fracRaw.slice(0, 3).padEnd(3, '0'), 10);
-  const tz = match[8].toUpperCase();
-
+function parseCalendarDateTimeUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  fracRaw: string | undefined
+): number | null {
+  const ms = Number.parseInt((fracRaw || '0').slice(0, 3).padEnd(3, '0'), 10);
   if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
     return null;
   }
 
-  // Validate real calendar date (rejects e.g. 2026-02-30)
+  // Validate real calendar date (rejects e.g. 2026-02-30 and non-leap 2026-02-29)
   const calendarCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
   if (
     calendarCheck.getUTCFullYear() !== year ||
@@ -150,6 +161,29 @@ function parseIsoWithExplicitOffset(raw: string): number | null {
     return null;
   }
 
+  return calendarCheck.getTime();
+}
+
+function parseIsoWithExplicitOffset(raw: string): number | null {
+  // Require explicit timezone offset: Z or ±HH:MM / ±HHMM.
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:?\d{2})$/i.exec(
+      raw
+    );
+  if (!match) return null;
+
+  const baseUtcMs = parseCalendarDateTimeUtcMs(
+    Number.parseInt(match[1], 10),
+    Number.parseInt(match[2], 10),
+    Number.parseInt(match[3], 10),
+    Number.parseInt(match[4], 10),
+    Number.parseInt(match[5], 10),
+    Number.parseInt(match[6], 10),
+    match[7]
+  );
+  if (baseUtcMs === null) return null;
+
+  const tz = match[8].toUpperCase();
   let offsetMinutes = 0;
   if (tz !== 'Z') {
     const sign = tz.startsWith('-') ? -1 : 1;
@@ -160,16 +194,37 @@ function parseIsoWithExplicitOffset(raw: string): number | null {
     offsetMinutes = sign * (offH * 60 + offM);
   }
 
-  return calendarCheck.getTime() - offsetMinutes * 60 * 1000;
+  return baseUtcMs - offsetMinutes * 60 * 1000;
+}
+
+function parseOffsetFreeIstTimestamp(raw: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$/.exec(raw);
+  if (!match) return null;
+
+  const localAsUtcMs = parseCalendarDateTimeUtcMs(
+    Number.parseInt(match[1], 10),
+    Number.parseInt(match[2], 10),
+    Number.parseInt(match[3], 10),
+    Number.parseInt(match[4], 10),
+    Number.parseInt(match[5], 10),
+    Number.parseInt(match[6], 10),
+    match[7]
+  );
+  if (localAsUtcMs === null) return null;
+
+  // Interpret strictly as fixed Asia/Kolkata (UTC+05:30) and normalize to UTC.
+  return localAsUtcMs - WANOTIFIER_ACCOUNT_UTC_OFFSET_MS;
 }
 
 /**
  * Strictly parses a documented inbound message timestamp without falling back
  * to webhook arrival time, server time, or recovery time.
  *
- * Naive datetime strings without a timezone offset (e.g. "2026-04-30 12:46:00")
- * fail closed as INBOUND_TIMESTAMP_TIMEZONE_UNVERIFIED until live account
- * timezone semantics are verified.
+ * - ISO-8601 strings with explicit offsets (Z, ±HH:MM, ±HHMM) use their declared offset.
+ * - Valid Unix epoch integers (seconds or milliseconds) are interpreted as UTC.
+ * - Valid offset-free WANotifier timestamps (e.g. "2026-12-22 15:30:00") are interpreted
+ *   using the permanent fixed WANotifier account timezone Asia/Kolkata (UTC+05:30)
+ *   and normalized to UTC (e.g. "2026-12-22T10:00:00.000Z").
  */
 export function parseInboundEventTimestamp(
   raw: unknown,
@@ -184,7 +239,8 @@ export function parseInboundEventTimestamp(
   }
 
   let timestampMs: number | null = null;
-  let unit: 'iso8601_offset' | 'unix_seconds' | 'unix_milliseconds' | null = null;
+  let unit: 'iso8601_offset' | 'iso8601_local_ist' | 'unix_seconds' | 'unix_milliseconds' | null = null;
+  let timezoneSource: TimestampTimezoneSource | null = null;
   const rawValue = String(raw).trim();
 
   if (typeof raw === 'number' || /^\d+$/.test(rawValue)) {
@@ -200,9 +256,11 @@ export function parseInboundEventTimestamp(
     if (numeric >= 1_000_000_000 && numeric < 10_000_000_000) {
       timestampMs = numeric * 1000;
       unit = 'unix_seconds';
+      timezoneSource = 'unix_epoch_utc';
     } else if (numeric >= 1_000_000_000_000 && numeric < 10_000_000_000_000) {
       timestampMs = numeric;
       unit = 'unix_milliseconds';
+      timezoneSource = 'unix_epoch_utc';
     } else {
       return {
         ok: false,
@@ -215,29 +273,31 @@ export function parseInboundEventTimestamp(
     if (parsedIso !== null) {
       timestampMs = parsedIso;
       unit = 'iso8601_offset';
-    } else if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/.test(rawValue)) {
-      return {
-        ok: false,
-        errorCode: 'INBOUND_TIMESTAMP_TIMEZONE_UNVERIFIED',
-        errorMessage:
-          'Inbound timestamp omits a timezone offset; refusing to guess UTC vs account timezone for the 24-hour service window.',
-      };
+      timezoneSource = 'explicit_offset';
     } else {
-      return {
-        ok: false,
-        errorCode: 'INBOUND_TIMESTAMP_INVALID_FORMAT',
-        errorMessage: 'Inbound message timestamp format is invalid or unsupported.',
-      };
+      const parsedIst = parseOffsetFreeIstTimestamp(rawValue);
+      if (parsedIst !== null) {
+        timestampMs = parsedIst;
+        unit = 'iso8601_local_ist';
+        timezoneSource = FIXED_ACCOUNT_TIMEZONE_SOURCE;
+      } else {
+        return {
+          ok: false,
+          errorCode: 'INBOUND_TIMESTAMP_INVALID_FORMAT',
+          errorMessage: 'Inbound message timestamp format is invalid or unsupported.',
+        };
+      }
     }
   } else {
     return {
       ok: false,
       errorCode: 'INBOUND_TIMESTAMP_INVALID_FORMAT',
-      errorMessage: 'Inbound message timestamp must be an ISO-8601 string with timezone offset or a Unix epoch integer.',
+      errorMessage:
+        'Inbound message timestamp must be an ISO-8601 string (explicit offset or offset-free Asia/Kolkata) or a Unix epoch integer.',
     };
   }
 
-  if (timestampMs === null || unit === null || !Number.isFinite(timestampMs)) {
+  if (timestampMs === null || unit === null || timezoneSource === null || !Number.isFinite(timestampMs)) {
     return {
       ok: false,
       errorCode: 'INBOUND_TIMESTAMP_INVALID_FORMAT',
@@ -270,6 +330,7 @@ export function parseInboundEventTimestamp(
     expiresAtIso: new Date(expiresAtMs).toISOString(),
     rawValue,
     unit,
+    timezoneSource,
   };
 }
 
@@ -300,7 +361,30 @@ export function evaluateServiceWindowEligibility(
     };
   }
 
-  const parsed = parseInboundEventTimestamp(evidence.inboundTimestampIso, nowMs);
+  // Evidence must carry the already-normalized UTC/offset timestamp so IST
+  // conversion is never applied twice during dispatch or delayed recovery.
+  const rawNormalized = typeof evidence.inboundTimestampIso === 'string'
+    ? evidence.inboundTimestampIso.trim()
+    : '';
+  if (!rawNormalized) {
+    return {
+      eligible: false,
+      errorCode: 'INBOUND_TIMESTAMP_MISSING',
+      errorMessage: 'Inbound message timestamp is missing; refusing to fabricate a 24-hour service window.',
+    };
+  }
+
+  const explicitMs = parseIsoWithExplicitOffset(rawNormalized);
+  if (explicitMs === null) {
+    return {
+      eligible: false,
+      errorCode: 'INBOUND_TIMESTAMP_INVALID_FORMAT',
+      errorMessage:
+        'Normalized inbound timestamp must be a valid ISO-8601 timestamp with an explicit offset.',
+    };
+  }
+
+  const parsed = parseInboundEventTimestamp(rawNormalized, nowMs);
   if (!parsed.ok) {
     return {
       eligible: false,
