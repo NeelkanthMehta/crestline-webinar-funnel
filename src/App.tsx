@@ -11,6 +11,7 @@ import {
   resolvePersistedUrlContext,
 } from './lib/funnel';
 import ProspectFunnel from './pages/ProspectFunnel';
+import PrivacyNotice from './pages/PrivacyNotice';
 import AdminDashboard, { type AdminTab } from './pages/AdminDashboard';
 
 export default function App() {
@@ -43,6 +44,7 @@ export default function App() {
 
   const urlContext = resolvePersistedUrlContext(search);
   const isAdminRoute = pathname.startsWith('/admin');
+  const isPrivacyRoute = pathname === '/privacy' || pathname === '/privacy/';
   const adminParams = new URLSearchParams(search);
   const tabParam = adminParams.get('tab');
   const validAdminTabs: AdminTab[] = [
@@ -62,7 +64,7 @@ export default function App() {
         : undefined;
 
   useEffect(() => {
-    if (!isAdminRoute && urlContext.mode === 'partner') {
+    if (!isAdminRoute && !isPrivacyRoute && urlContext.mode === 'partner') {
       const nextParams = new URLSearchParams();
       nextParams.set('tab', 'partner');
       if (urlContext.rawRef) nextParams.set('ref', urlContext.rawRef);
@@ -71,7 +73,7 @@ export default function App() {
       setPathname('/admin');
       setSearch(`?${nextParams.toString()}`);
     }
-  }, [isAdminRoute, urlContext.mode, urlContext.rawRef]);
+  }, [isAdminRoute, isPrivacyRoute, urlContext.mode, urlContext.rawRef]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--color-bg-canvas)] text-[var(--color-text-secondary)]">
@@ -102,7 +104,7 @@ export default function App() {
                 navigate('/');
               }}
               className={`pb-1 border-b-2 transition-colors duration-150 whitespace-nowrap shrink-0 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-[3px] ${
-                !isAdminRoute
+                !isAdminRoute && !isPrivacyRoute
                   ? 'border-[var(--color-brand-black)] text-[var(--color-text-primary)]'
                   : 'border-transparent hover:text-[var(--color-accent-teal)] hover:border-[var(--color-accent-teal)]'
               }`}
@@ -138,6 +140,8 @@ export default function App() {
             onNavigate={navigate}
             onConfigUpdated={setConfig}
           />
+        ) : isPrivacyRoute ? (
+          <PrivacyNotice onNavigate={navigate} />
         ) : (
           <ProspectFunnel config={config} urlContext={urlContext} />
         )}

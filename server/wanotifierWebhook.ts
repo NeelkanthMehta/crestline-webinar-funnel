@@ -38,6 +38,10 @@ import {
   type TimestampTimezoneSource,
 } from './wanotifierMessaging.ts';
 import { suppressPendingJobsForPhone } from './notificationScheduler.ts';
+import {
+  updateLatestLeadLastMeaningfulInteractionByPhone,
+  type MeaningfulInteractionSource,
+} from './privacyInteraction.ts';
 
 const DEFAULT_OUTBOUND_WAIT_BUDGET_MS = 6_500;
 
@@ -99,6 +103,12 @@ export interface WaNotifierWebhookDeps {
   suppressPendingJobs?: (rawPhone: string, reason: string) => Promise<number | void>;
   syncContactSubscription?: typeof syncProviderContactSubscription;
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
+  recordMeaningfulInteractionByPhone?: (input: {
+    phoneKey: string;
+    eventAt: unknown;
+    source: MeaningfulInteractionSource;
+    nowMs?: number;
+  }) => Promise<unknown>;
 }
 
 function firstHeaderValue(value: unknown): string {
@@ -655,6 +665,16 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         });
   const syncContactSubscription = deps.syncContactSubscription ?? syncProviderContactSubscription;
   const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
+  const recordMeaningfulInteractionByPhone =
+    deps.recordMeaningfulInteractionByPhone ??
+    ((process.env.DATABASE_URL || '').trim() && !deps.recordOptOut
+      ? (input: {
+          phoneKey: string;
+          eventAt: unknown;
+          source: MeaningfulInteractionSource;
+          nowMs?: number;
+        }) => updateLatestLeadLastMeaningfulInteractionByPhone(input)
+      : null);
 
   return async (req: Request, res: Response): Promise<void> => {
     const rawBody = extractRawBodyBuffer(req);
@@ -969,6 +989,26 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           deliveryConfirmed: false,
         });
         return;
+      }
+
+      // Record meaningful interaction only for verified, non-duplicate, non-opt-out inbound messages
+      // using the authoritative inbound timestamp (never webhook arrival time).
+      if (
+        recordMeaningfulInteractionByPhone &&
+        parsedTimestamp?.ok &&
+        contactSubStatus !== 'unsubscribed'
+      ) {
+        await recordMeaningfulInteractionByPhone({
+          phoneKey: phoneCandidate.phoneKey,
+          eventAt: parsedTimestamp.timestampIso,
+          source:
+            optAction === 'opt_in' ? 'inbound_whatsapp_reactivation' : 'inbound_whatsapp_enquiry',
+          nowMs,
+        }).catch((err) => {
+          console.warn(
+            `[WANotifier Webhook] Meaningful interaction timestamp update failed (non-blocking): ${sanitizeErrorText((err as Error).message)}`
+          );
+        });
       }
 
       // Sync contact.subscription="unsubscribed" on inbound messages unless user explicitly sent START/RESTART

@@ -246,8 +246,9 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
           utm_source, utm_campaign, utm_content, booking_status, created_at,
           whatsapp_opt_in, whatsapp_opt_in_at,
           whatsapp_consent_source, whatsapp_consent_version, whatsapp_consent_text,
-          whatsapp_opt_out, whatsapp_opt_out_at, whatsapp_suppressed, nudge_anchor_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17, $18, 'lead', $19, $20, $21, $22, $23, $24, $25, $26, $27, $28::timestamptz)
+          whatsapp_opt_out, whatsapp_opt_out_at, whatsapp_suppressed, nudge_anchor_at,
+          last_meaningful_interaction_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17, $18, 'lead', $19, $20, $21, $22, $23, $24, $25, $26, $27, $28::timestamptz, $29::timestamptz)
         RETURNING id`,
         [
           sessionId,
@@ -278,6 +279,7 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
           consentResolution.effectiveOptOutAt,
           consentResolution.suppressed,
           preservedAnchorIso,
+          now,
         ]
       );
 

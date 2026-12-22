@@ -3,6 +3,11 @@ import {
   TELEGRAM_STAGE1_CONSTRAINTS_AND_TRIGGER_SQL,
   TELEGRAM_STAGE1_TABLES_SQL,
 } from './telegramMigration.ts';
+import {
+  PRIVACY_STAGE3A_ALTER_SQL,
+  PRIVACY_STAGE3A_INDEXES_AND_TRIGGER_SQL,
+  PRIVACY_STAGE3A_TABLES_SQL,
+} from './privacyMigration.ts';
 
 let poolInstance: Pool | null = null;
 
@@ -165,13 +170,15 @@ export async function initDb(): Promise<void> {
         last_morning_reminder_date TEXT DEFAULT NULL,
         attended_at TEXT,
         closed_at TEXT,
+        last_meaningful_interaction_at TIMESTAMPTZ DEFAULT NULL,
+        relationship_active BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS telemetry_events (
         id SERIAL PRIMARY KEY,
         session_id TEXT NOT NULL,
-        lead_id INTEGER REFERENCES leads(id),
+        lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
         event_type TEXT NOT NULL,
         video_duration_sec DOUBLE PRECISION,
         time_to_unlock_sec DOUBLE PRECISION,
@@ -346,6 +353,7 @@ export async function initDb(): Promise<void> {
       );
 
 ${TELEGRAM_STAGE1_TABLES_SQL}
+${PRIVACY_STAGE3A_TABLES_SQL}
     `);
 
     // Safe idempotent column migrations for pre-existing tables
@@ -404,6 +412,7 @@ ${TELEGRAM_STAGE1_TABLES_SQL}
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS recipient_role TEXT NOT NULL DEFAULT 'lead';
       ALTER TABLE whatsapp_message_logs ADD COLUMN IF NOT EXISTS destination_ref TEXT DEFAULT NULL;
+${PRIVACY_STAGE3A_ALTER_SQL}
     `);
 
     await client.query(`
@@ -473,6 +482,7 @@ ${TELEGRAM_STAGE1_TABLES_SQL}
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_status_start ON webinar_registrations(status, webinar_start_utc);
       CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received ON webhook_events(status, received_at);
 ${TELEGRAM_STAGE1_CONSTRAINTS_AND_TRIGGER_SQL}
+${PRIVACY_STAGE3A_INDEXES_AND_TRIGGER_SQL}
     `);
 
     // Attach a serial sequence on pre-existing downlines tables.

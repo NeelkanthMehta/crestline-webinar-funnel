@@ -937,7 +937,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   </p>
                 </div>
 
-                <div className="border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] rounded-none p-3.5">
+                <div className="border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] rounded-none p-3.5 space-y-2">
                   <label
                     htmlFor="lead-whatsapp-opt-in"
                     className="flex items-start gap-3 cursor-pointer select-none"
@@ -958,6 +958,18 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       <span className="text-[var(--color-text-muted)]">(Optional)</span>
                     </span>
                   </label>
+                  <div className="pl-7 text-xs sm:text-sm">
+                    <a
+                      href="/privacy"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[var(--color-accent-teal)] hover:text-[var(--color-text-primary)] underline underline-offset-4 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 transition-colors duration-150"
+                    >
+                      <span>Privacy Notice</span>
+                      <span className="sr-only"> (opens in a new tab)</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    </a>
+                  </div>
                 </div>
 
                 <div className="pt-2">

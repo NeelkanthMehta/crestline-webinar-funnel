@@ -49,6 +49,10 @@ import {
 } from './server/wanotifierWebhook.ts';
 import { createLeadCaptureHandler } from './server/leadCapture.ts';
 import {
+  isSubstantiveTelemetryEngagement,
+  updateLeadLastMeaningfulInteraction,
+} from './server/privacyInteraction.ts';
+import {
   getTelegramConfigSummary,
   logTelegramConfigStatus,
 } from './server/telegramConfig.ts';
@@ -423,6 +427,24 @@ async function startServer() {
         );
       }
 
+      // Advance last_meaningful_interaction_at only for verified substantive non-scrubbed engagement.
+      // Passive landing-page visits (`lpv`) and scrubbed unlocks NEVER extend retention.
+      if (leadId !== null && isSubstantiveTelemetryEngagement(eventType, isScrubber)) {
+        const interactionSource =
+          eventType === 'video_start'
+            ? 'video_start'
+            : eventType === 'cta_unlock'
+              ? 'cta_unlock'
+              : eventType === 'booking_click'
+                ? 'booking_click'
+                : 'video_milestone';
+        await updateLeadLastMeaningfulInteraction({
+          leadId,
+          eventAt: now,
+          source: interactionSource,
+        });
+      }
+
       res.json({ ok: true, is_scrubber: isScrubber === 1 });
     })
   );
@@ -655,6 +677,14 @@ async function startServer() {
             matchedLead!.id,
             eventTitle,
           ]
+        );
+        await updateLeadLastMeaningfulInteraction(
+          {
+            leadId: matchedLead!.id,
+            eventAt: now,
+            source: isCalRescheduled ? 'booking_rescheduled' : 'booking_created',
+          },
+          client
         );
         return routing;
       });
@@ -1156,6 +1186,14 @@ async function startServer() {
             matchedLead.id,
             matchedTitle,
           ]
+        );
+        await updateLeadLastMeaningfulInteraction(
+          {
+            leadId: matchedLead.id,
+            eventAt: now,
+            source: 'webinar_registered',
+          },
+          client
         );
       }
 

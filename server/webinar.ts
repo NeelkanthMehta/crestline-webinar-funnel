@@ -19,6 +19,10 @@ import {
   rescheduleWebinarRegistrationAndReminders,
   sanitizeDlWebinarJoinUrl,
 } from './notificationScheduler.ts';
+import {
+  updateLeadLastMeaningfulInteraction,
+  validateAuthoritativeTimestamp,
+} from './privacyInteraction.ts';
 
 const WEBINAR_API_BASE = (
   process.env.WEBINAR_GG_API_BASE || 'https://webinar-api.webinar.gg/api/v1'
@@ -600,6 +604,15 @@ export async function handleRegisterWebinar(req: Request, res: Response): Promis
       ]
     );
 
+    await updateLeadLastMeaningfulInteraction(
+      {
+        leadId: matchedLead!.id,
+        eventAt: now,
+        source: 'webinar_registered',
+      },
+      client
+    );
+
     const existingRegRes = await client.query<{
       id: number;
       webinar_start_utc: Date | string | null;
@@ -1005,6 +1018,18 @@ export async function handleWebinarWebhook(req: Request, res: Response): Promise
         [watchSeconds, cleanWebinarId, email]
       );
 
+      const rawAttendanceTime =
+        rec.attendedAt ??
+        rec.attended_at ??
+        rec.joinedAt ??
+        rec.joined_at ??
+        nestedAttendee.attendedAt ??
+        nestedAttendee.joinedAt;
+      const validatedAttendanceTime = validateAuthoritativeTimestamp(rawAttendanceTime);
+      const attendanceInteractionIso = validatedAttendanceTime.ok
+        ? validatedAttendanceTime.iso
+        : now;
+
       for (const row of updateRes.rows) {
         count += 1;
         if (row.lead_id !== null) {
@@ -1017,6 +1042,14 @@ export async function handleWebinarWebhook(req: Request, res: Response): Promise
                  attended_at = COALESCE(attended_at, $1::text)
              WHERE id = $2`,
             [now, row.lead_id]
+          );
+          await updateLeadLastMeaningfulInteraction(
+            {
+              leadId: row.lead_id,
+              eventAt: attendanceInteractionIso,
+              source: 'webinar_attended',
+            },
+            client
           );
         }
       }

@@ -533,3 +533,15 @@ Follows existing uppercase `PREFIX_PURPOSE` convention (matching `WANOTIFIER_*`,
 8. **Static Webinar.gg slots (`slot_1` / `slot_2`):** *(Resolved 2026-12-21)* Static registrations now resolve authoritative Webinar.gg `startUtc` metadata (`GET /webinar/:id`) whenever available to format IST date/time separately and schedule approved reminders; when unavailable, no timestamp is invented and no reminders are scheduled.
 9. **Database schema naming:** Prefer extending `whatsapp_outbound_jobs` & `whatsapp_message_logs` in place with a `channel` column (lowest migration risk) or creating new `notification_outbound_jobs` / `notification_message_logs` tables?
 10. **Non-prod WANotifier/Telegram webhook secret policy:** Confirm staging should also fail closed (`503`) if webhook secrets are unset, matching production.
+
+---
+
+## 14. Stage 2 Privacy, Retention, Erasure & Reactivation Alignment Note (22 December 2026)
+
+*(Historical Phase 1–6 sections above are preserved untouched for audit traceability. See [`docs/privacy-retention-erasure-architecture.md`](./privacy-retention-erasure-architecture.md) for the authoritative closed Stage 2 architecture.)*
+
+- **Closed Owner Decisions (OD-1–OD-6):** Permanent hard deletion (90d inactive Leads / webinars post-event / messaging logs / terminal jobs; 30d resolved raw webhook payloads), keyed HMAC-SHA256 suppression (pseudonymous, no plaintext phone post-erasure), fresh Lead re-entry after erasure, `manual_review` for missing legacy timestamps, individual named admin accounts + step-up auth, and AiSensy permanently retired (zero exports/spreadsheets exist).
+- **Revised CP-03 Reactivation (Stage 3B — pending):** Authorises reactivation via **(A)** explicit inbound keywords (`START`/`RESTART`/`UNSTOP`/`SUBSCRIBE`) **or (B)** verified fresh affirmative web consent with phone-control verification, monotonic `consent_decision_at` (`STOP` wins ties), and fail-closed WANotifier provider subscription reconciliation.
+- **Option B Mandatory Consent Gate:** Owner-preferred mandatory affirmative consent is **not** implemented and remains gated on formal compliance review (India DPDP Act 2023 Sec 6(1), Phase 3 effective 13 May 2027 + Meta WhatsApp Business Messaging Policy).
+- **Unchanged Messaging Architecture:** Lead WA exclusively via WANotifier (Option A Messaging API `funnel_link_reply` + 7 template workflows), 3 private Telegram DL workflows (no WA fallback), fixed `Asia/Kolkata` timezone, Option A dispatch fences, and logical inbound message deduplication.
+- **Coordinated Concurrency (Stage 3C):** Schedulers, retry workers, Option A dispatch, inbound/booking webhooks, and erasure will share one subject-keyed advisory lock hierarchy so erased PII cannot be dispatched or silently recreated by stale events.
