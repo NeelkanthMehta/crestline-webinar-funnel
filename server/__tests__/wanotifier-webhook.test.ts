@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { after, describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
+
+const _origWaEnabled = process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED;
+before(() => {
+  process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED = 'true';
+});
+after(() => {
+  if (_origWaEnabled === undefined) delete process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED;
+  else process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED = _origWaEnabled;
+});
 import express, { type Request, type Response } from 'express';
 import {
   acquireWebhookDispatchFence,

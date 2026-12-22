@@ -1,5 +1,10 @@
 import { isLeadWhatsAppWorkflowId } from './leadWhatsAppWorkflows.ts';
 import type { WhatsAppAdapterInput, WhatsAppSendResult } from './whatsapp.ts';
+import {
+  isWhatsAppLeadNotificationsEnabled,
+  WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+  WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+} from './whatsappConfig.ts';
 import { postProviderJson } from './whatsappHttp.ts';
 
 type WaNotifierPayloadMode = 'custom' | 'default';
@@ -168,6 +173,27 @@ export async function sendViaWaNotifier(
     );
   }
 
+  // Global outbound WhatsApp kill switch (authoritative transport boundary guard).
+  if (!isWhatsAppLeadNotificationsEnabled(input.env)) {
+    return {
+      ok: false,
+      accepted: false,
+      deliveryConfirmed: false,
+      reconciliationRequired: false,
+      state: 'provider_unavailable',
+      retryable: false,
+      provider: 'wanotifier',
+      workflow: input.workflow,
+      recipientPhone: input.recipient.digits,
+      httpStatus: null,
+      providerMessageId: null,
+      providerResponse: null,
+      errorCategory: 'configuration_error',
+      errorCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+      errorMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+    };
+  }
+
   const rawWebhookUrl = input.template.wanotifierWebhookUrl;
   if (!rawWebhookUrl) {
     return buildPermanentConfigError(
@@ -228,5 +254,6 @@ export async function sendViaWaNotifier(
     body: payloadResult.body,
     timeoutMs: input.timeoutMs,
     fetchImpl: input.fetchImpl,
+    env: input.env,
   });
 }

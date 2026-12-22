@@ -46,6 +46,11 @@
 - [x] **Channel-Aware Outbox Schema & Routing (Completed on `feature/wanotifier-migration`):**
   - Extended `whatsapp_outbound_jobs` & `whatsapp_message_logs` additively (`channel`, `recipient_role`, `destination_ref`) in `server/db.ts`, `schema.sql`, and `server/notificationJobs.ts`.
   - Renamed `leadWhatsAppWorkflows.ts`, `notificationJobs.ts`, `notificationScheduler.ts`, and extracted `webhookUtils.ts`.
+- [x] **Permanent Messaging Safety Hardening (Option B, 2026-12-22):**
+  - Added authoritative global kill switch `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` (`server/whatsappConfig.ts`), fail-closed (only exact `"true"` enables sending across all 8 Lead WhatsApp workflows). Enforced across `whatsappHttp.ts`, `wanotifier.ts`, `wanotifierMessaging.ts`, `whatsapp.ts`, `notificationJobs.ts`, `notificationScheduler.ts`, `cronJobs.ts`, and `wanotifierWebhook.ts` (pre-fence + post-fence).
+  - Reuses `blocked_provider_unavailable` (`attempts=0`, `last_error_code='WHATSAPP_NOTIFICATIONS_DISABLED'`) and `webhook_events` terminal `outcome='whatsapp_notifications_disabled'` (`recoverable=false`, `dispatchState='completed'`) so disabled items never enter retry loops, never look like provider failures or `uncertain_timeout`, and never auto-release on re-enablement. Preserves inbound `STOP`/consent/dedup, `confirm_sent` reconciliation on `uncertain_timeout`, and Telegram DL channel isolation.
+  - Hardened `POST /api/webinar-webhook` (`server/webinar.ts`) to fail closed with HTTP `503` in `NODE_ENV=production` when `WEBINAR_GG_WEBHOOK_SECRET` is missing, empty, or whitespace-only, and reject missing/invalid signatures with `401` before any DB/API side effects.
+  - **Staging config:** Keep `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"`. **Warning:** deploying without setting `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="true"` disables all application-originated WhatsApp messaging.
 - [ ] **Phase 3 — DL Telegram Bot Integration (Not Yet Implemented):**
   - Add `dl_telegram_accounts`, `dl_telegram_verification_tokens`, `dl_telegram_audit_events`, and verification rate-limit tables.
   - Implement `server/telegram.ts`, `server/telegramVerification.ts`, `server/telegramWebhook.ts` (`POST /api/webhooks/telegram`), and Admin UI activation link/status/rebind controls.

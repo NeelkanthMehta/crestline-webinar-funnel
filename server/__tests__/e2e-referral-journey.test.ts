@@ -284,6 +284,7 @@ async function startE2EServer(db: InMemoryDb, webhookSecret: string) {
   const telegramCalls: TelegramSendRequest[] = [];
   const whatsappSvc = createWhatsAppService({
     getEnv: () => ({
+      WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
       WANOTIFIER_API_KEY: 'wn_e2e_ref_api_key',
       WANOTIFIER_PAYLOAD_MODE: 'custom',
     }),
@@ -296,6 +297,7 @@ async function startE2EServer(db: InMemoryDb, webhookSecret: string) {
   const webhookEvents = new Map<string, number>();
   const webhookHandler = createWaNotifierWebhookHandler({
     getWebhookSecret: () => webhookSecret,
+    getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
     claimEvent: async (input) => {
       const key = `${input.provider}:${input.deliveryId}`;
       if (webhookEvents.has(key)) {

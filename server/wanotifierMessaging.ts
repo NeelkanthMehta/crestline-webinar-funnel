@@ -5,6 +5,11 @@ import {
   sanitizeErrorText,
 } from './whatsappHttp.ts';
 import type { NormalizedWhatsAppRecipient, WhatsAppSendResult } from './whatsapp.ts';
+import {
+  isWhatsAppLeadNotificationsEnabled,
+  WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+  WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+} from './whatsappConfig.ts';
 
 /**
  * Authoritative WANotifier Messaging API endpoint for free-form session replies
@@ -571,6 +576,27 @@ function buildBlockedResult(
 export async function sendViaWaNotifierMessagingApi(
   input: WaNotifierMessagingSendInput
 ): Promise<Omit<WhatsAppSendResult, 'attempts'>> {
+  // Global outbound WhatsApp kill switch (authoritative Messaging API transport boundary guard).
+  if (!isWhatsAppLeadNotificationsEnabled(input.env)) {
+    return {
+      ok: false,
+      accepted: false,
+      deliveryConfirmed: false,
+      reconciliationRequired: false,
+      state: 'provider_unavailable',
+      retryable: false,
+      provider: 'wanotifier',
+      workflow: 'funnel_link_reply',
+      recipientPhone: input.recipient.digits,
+      httpStatus: null,
+      providerMessageId: null,
+      providerResponse: null,
+      errorCategory: 'configuration_error',
+      errorCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+      errorMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+    };
+  }
+
   const nowMs = input.nowMs ?? Date.now();
   const apiKey = (input.env[WANOTIFIER_API_KEY_ENV_VAR] || '').trim();
 

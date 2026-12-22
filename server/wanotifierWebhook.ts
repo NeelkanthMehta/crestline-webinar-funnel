@@ -29,6 +29,11 @@ import {
   type WebhookEventRow,
 } from './db.ts';
 import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
+import {
+  isWhatsAppLeadNotificationsEnabled,
+  WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+  WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+} from './whatsappConfig.ts';
 import { sanitizeErrorText } from './whatsappHttp.ts';
 import {
   evaluateServiceWindowEligibility,
@@ -88,6 +93,7 @@ export interface WaNotifierWebhookDeps {
   isProduction?: () => boolean;
   getAppUrl?: () => string | undefined;
   getNowMs?: () => number;
+  getEnv?: () => Record<string, string | undefined>;
   outboundWaitBudgetMs?: number;
   claimEvent?: typeof claimDurableWebhookEvent;
   claimLogicalMessageKey?: typeof claimLogicalInboundMessageKey;
@@ -411,6 +417,25 @@ function classifyOutboundOutcome(sendResult: WhatsAppSendResult): {
     };
   }
 
+  if (sendResult.state === 'provider_unavailable') {
+    const isDisabled = sendResult.errorCode === WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE;
+    return {
+      templateSent: false,
+      sessionReplySent: false,
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      suppressed: false,
+      reconciliationRequired: false,
+      queuedForRecovery: false,
+      eventStatus: 'processed',
+      clearRecoveryPayload: true,
+      outcomeLabel: isDisabled ? 'whatsapp_notifications_disabled' : 'provider_unavailable',
+      errorDetails: sanitizeErrorText(
+        `${sendResult.errorCode || 'PROVIDER_UNAVAILABLE'}: ${sendResult.errorMessage || 'Outbound messaging disabled'}`
+      ).slice(0, 300),
+    };
+  }
+
   if (sendResult.state === 'suppressed_opt_out' || sendResult.state === 'suppressed_no_consent') {
     return {
       templateSent: false,
@@ -542,6 +567,7 @@ async function dispatchFencedInboundFunnelReply(
     acquireDispatchFence: typeof acquireWebhookDispatchFence;
     getAppUrl: () => string | undefined;
     getNowMs: () => number;
+    getEnv: () => Record<string, string | undefined>;
   }
 ): Promise<DispatchOutcome> {
   const windowCheck = evaluateServiceWindowEligibility(input.serviceWindow, deps.getNowMs());
@@ -558,6 +584,31 @@ async function dispatchFencedInboundFunnelReply(
       clearRecoveryPayload: true,
       outcomeLabel: 'service_window_blocked',
       errorDetails: `${windowCheck.errorCode}: ${windowCheck.errorMessage}`.slice(0, 300),
+      dispatchFenceBlocked: false,
+      dispatchOwner: null,
+      dispatchStartedAtIso: null,
+    };
+  }
+
+  // Global outbound WhatsApp kill switch check BEFORE acquiring dispatch_started fence.
+  // Preserves original inbound timestamps/serviceWindow metadata unchanged and never
+  // creates false dispatch_started, ambiguous-send, or retryable backlog records.
+  if (!isWhatsAppLeadNotificationsEnabled(deps.getEnv())) {
+    return {
+      templateSent: false,
+      sessionReplySent: false,
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      suppressed: false,
+      reconciliationRequired: false,
+      queuedForRecovery: false,
+      eventStatus: 'processed',
+      clearRecoveryPayload: true,
+      outcomeLabel: 'whatsapp_notifications_disabled',
+      errorDetails: `${WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE}: ${WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE}`.slice(
+        0,
+        300
+      ),
       dispatchFenceBlocked: false,
       dispatchOwner: null,
       dispatchStartedAtIso: null,
@@ -643,6 +694,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
   const getWebhookSecret = deps.getWebhookSecret ?? (() => process.env.WANOTIFIER_WEBHOOK_SECRET);
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
   const getNowMs = deps.getNowMs ?? (() => Date.now());
+  const getEnv = deps.getEnv ?? (() => process.env);
   const outboundWaitBudgetMs = Math.max(
     50,
     Math.min(9_000, deps.outboundWaitBudgetMs ?? DEFAULT_OUTBOUND_WAIT_BUDGET_MS)
@@ -1081,7 +1133,7 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         inboundInput,
         auditBase,
         stateOutcome.effectiveRefId,
-        { notifyWhatsApp, acquireDispatchFence, getAppUrl, getNowMs }
+        { notifyWhatsApp, acquireDispatchFence, getAppUrl, getNowMs, getEnv }
       ).then(async (outcome) => {
         // If we never acquired the dispatch fence (another worker owns it or DB commit
         // was ambiguous), NEVER overwrite the row in webhook_events.
@@ -1162,6 +1214,9 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         deliveryConfirmed: false,
         serviceWindowEligible: true,
         ...(outcome.dispatchFenceBlocked ? { dispatchFenceBlocked: true } : {}),
+        ...(outcome.outcomeLabel === 'whatsapp_notifications_disabled'
+          ? { notificationsDisabled: true, reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE }
+          : {}),
         ...(outcome.suppressed ? { suppressed: true } : {}),
         ...(outcome.reconciliationRequired ? { reconciliationRequired: true } : {}),
         ...(outcome.queuedForRecovery ? { queuedForRecovery: true } : {}),
@@ -1287,6 +1342,7 @@ export async function recoverPendingWaNotifierWebhooks(
   const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
   const getNowMs = deps.getNowMs ?? (() => Date.now());
+  const getEnv = deps.getEnv ?? (() => process.env);
 
   // 1. First transition stale dispatch_started & ambiguous legacy processing rows to manual review.
   const markedUncertain = await markStaleUncertain('wanotifier', limit);
@@ -1428,6 +1484,7 @@ export async function recoverPendingWaNotifierWebhooks(
           acquireDispatchFence,
           getAppUrl,
           getNowMs,
+          getEnv,
         }
       );
 

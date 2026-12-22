@@ -7,6 +7,7 @@ import { createWhatsAppService } from '../whatsapp.ts';
 
 const MOCK_WANOTIFIER_ENV: Record<string, string> = {
   NODE_ENV: 'production',
+  WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
   WANOTIFIER_API_KEY: 'wn_mock_api_key_123456',
   WANOTIFIER_PAYLOAD_MODE: 'custom',
   WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/mock-nudge-1',
@@ -163,6 +164,7 @@ describe('WANotifier exclusive Lead WhatsApp outbound notifications', () => {
     const insecureSvc = createWhatsAppService({
       getEnv: () => ({
         NODE_ENV: 'production',
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'http://app.wanotifier.com/webhooks/insecure',
       }),
       fetchImpl: mockFetch,
@@ -178,7 +180,7 @@ describe('WANotifier exclusive Lead WhatsApp outbound notifications', () => {
 
     // Missing URL
     const noUrlSvc = createWhatsAppService({
-      getEnv: () => ({}),
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
       fetchImpl: mockFetch,
     });
     const noUrlRes = await noUrlSvc.sendNotification({

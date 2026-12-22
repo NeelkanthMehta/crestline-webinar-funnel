@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
+
+const _origWaEnabled = process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED;
+before(() => {
+  process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED = 'true';
+});
+after(() => {
+  if (_origWaEnabled === undefined) delete process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED;
+  else process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED = _origWaEnabled;
+});
 import {
   normalizePhoneKey,
   WHATSAPP_CONSENT_TEXT as DB_CONSENT_TEXT,

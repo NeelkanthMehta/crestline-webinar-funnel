@@ -6,6 +6,11 @@ import {
 } from './webinarGg.ts';
 import { normalizeWhatsAppRecipient, sendWhatsAppNotification } from './whatsapp.ts';
 import {
+  isWhatsAppLeadNotificationsEnabled,
+  WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+  WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+} from './whatsappConfig.ts';
+import {
   cancelOutboundJobById,
   claimExistingDueJob,
   enqueueAndDispatchWhatsAppJob,
@@ -16,6 +21,7 @@ import {
   type OutboundJobStatus,
   parseJobPayload,
   reconcileAcceptedJobFlags,
+  recordBlockedOutboundJob,
   recoverStaleProcessingJobs,
   type TelegramSendRequest,
   type WhatsAppOutboundJobRow,
@@ -74,6 +80,7 @@ export interface WhatsAppCronDeps {
   checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
   fetchWebinarOccurrenceMetadata?: typeof fetchWebinarOccurrenceMetadata;
   getNowMs?: () => number;
+  getEnv?: () => Record<string, string | undefined>;
   getAppUrl?: () => string | undefined;
   getCalIdUrl?: () => string;
   getWebinarUrl?: () => string;
@@ -136,11 +143,12 @@ async function checkCandidateBeforeDispatch(
   runner: QueryRunner,
   sentMorningPhonesToday: Set<string>,
   dispatchedNudgeLeadIds: Set<number>,
-  checkDlTelegram: NonNullable<BookingNotificationDeps['checkDownlineTelegramEligible']> = isDownlineTelegramEligible
+  checkDlTelegram: NonNullable<BookingNotificationDeps['checkDownlineTelegramEligible']> = isDownlineTelegramEligible,
+  whatsappEnabled = true
 ): Promise<
   | { action: 'dispatch' }
   | { action: 'cancel'; reason: string; status: 'cancelled' | 'suppressed' }
-  | { action: 'block_unavailable'; reason: string; message: string }
+  | { action: 'block_unavailable'; reason: string; message: string; provider: 'telegram' | 'wanotifier' }
   | { action: 'defer' }
 > {
   if (candidate.expires_at) {
@@ -174,6 +182,7 @@ async function checkCandidateBeforeDispatch(
           message:
             dlEligibility.reasonMessage ||
             'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+          provider: 'telegram',
         };
       }
       return {
@@ -342,6 +351,7 @@ async function checkCandidateBeforeDispatch(
             message:
               dlEligibility.reasonMessage ||
               'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+            provider: 'telegram',
           };
         }
         return {
@@ -405,6 +415,19 @@ async function checkCandidateBeforeDispatch(
     }
   }
 
+  // Check global WhatsApp lead outbound kill switch AFTER expiry/cancel/opt-out checks
+  // so stale/cancelled/opted-out rows still transition cleanly without affecting Telegram DL jobs.
+  const isTelegramJob =
+    candidate.channel === 'telegram' || isDownlineTelegramWorkflowId(candidate.workflow);
+  if (!isTelegramJob && !whatsappEnabled) {
+    return {
+      action: 'block_unavailable',
+      reason: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+      message: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+      provider: 'wanotifier',
+    };
+  }
+
   return { action: 'dispatch' };
 }
 
@@ -420,6 +443,7 @@ export async function reconcilePendingWebinarSchedules(
     fetchWebinarOccurrenceMetadata?: typeof fetchWebinarOccurrenceMetadata;
     checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
     getNowMs?: () => number;
+    getEnv?: () => Record<string, string | undefined>;
     limit?: number;
   } = {}
 ): Promise<number> {
@@ -429,6 +453,8 @@ export async function reconcilePendingWebinarSchedules(
   }
 
   const runner = deps.runner ?? getPool();
+  const getEnv = deps.getEnv ?? (() => process.env);
+  const whatsappEnabled = isWhatsAppLeadNotificationsEnabled(getEnv());
   const nowMs = deps.getNowMs ? deps.getNowMs() : Date.now();
   const limit = Math.max(1, Math.min(200, Math.trunc(deps.limit ?? 50)));
 
@@ -535,7 +561,10 @@ export async function reconcilePendingWebinarSchedules(
           webinarId: reg.webinar_id,
         },
         runner,
-        { checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible }
+        {
+          checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+          getEnv: deps.getEnv,
+        }
       );
     }
   }
@@ -547,6 +576,8 @@ export async function runWhatsAppCronCycle(
   deps: WhatsAppCronDeps = {}
 ): Promise<CronCycleSummary> {
   const runner = deps.runner ?? getPool();
+  const getEnv = deps.getEnv ?? (() => process.env);
+  const whatsappEnabled = isWhatsAppLeadNotificationsEnabled(getEnv());
   const nowMs = deps.getNowMs ? deps.getNowMs() : Date.now();
   const appUrl = deps.getAppUrl ? deps.getAppUrl() : process.env.APP_URL;
   const calIdFallback = deps.getCalIdUrl
@@ -596,7 +627,8 @@ export async function runWhatsAppCronCycle(
       runner,
       sentMorningPhonesToday,
       dispatchedNudgeLeadIds,
-      checkDlTelegram
+      checkDlTelegram,
+      whatsappEnabled
     );
     if (decision.action === 'cancel') {
       const changed = await cancelOutboundJobById(
@@ -616,7 +648,8 @@ export async function runWhatsAppCronCycle(
         candidate.id,
         decision.reason,
         decision.message,
-        runner
+        runner,
+        decision.provider
       );
       if (changed) {
         summary.blockedUnavailable += 1;
@@ -635,6 +668,7 @@ export async function runWhatsAppCronCycle(
       sendWhatsAppNotification: deps.sendWhatsAppNotification,
       sendTelegramNotification: deps.sendTelegramNotification,
       getNowMs: deps.getNowMs,
+      getEnv,
     });
     tallyOutcome(summary, outcome.finalStatus, claimed.workflow, claimed.attempts > 1);
 
@@ -697,6 +731,7 @@ export async function runWhatsAppCronCycle(
            AND (
              j.status = 'suppressed'
              OR (j.status = 'dead_letter' AND COALESCE(j.last_error_code, '') <> '131049')
+             OR (j.status = 'blocked_provider_unavailable' AND COALESCE(j.last_error_code, '') = 'WHATSAPP_NOTIFICATIONS_DISABLED')
            )
        )
        AND NOT EXISTS (
@@ -738,35 +773,53 @@ export async function runWhatsAppCronCycle(
     const def = evalOutcome.stageDef;
     const scheduledFor = new Date(anchorMs + def.delayMs);
     const expiresAt = new Date(anchorMs + def.expiresAfterAnchorMs);
+    const nudgeInput = {
+      jobKey: `${def.workflow}:lead:${lead.id}`,
+      workflow: def.workflow,
+      destinationPhone: lead.phone,
+      recipientName: lead.name,
+      leadId: lead.id,
+      scheduledFor,
+      expiresAt,
+      variables: {
+        firstName: extractLeadFirstName(lead.name),
+        resumeUrl: buildLeadResumeUrl(lead.phone, lead.ref_id, appUrl),
+      },
+      flagSync: {
+        table: 'leads' as const,
+        id: lead.id,
+        column: 'dropoff_nudge_sent' as const,
+        nudgeStage: def.stage,
+      },
+      metadata: {
+        stage: def.stage,
+        anchorIso: new Date(anchorMs).toISOString(),
+      },
+    };
+
+    if (!whatsappEnabled) {
+      const blocked = await recordBlockedOutboundJob(
+        {
+          ...nudgeInput,
+          channel: 'whatsapp',
+          recipientRole: 'lead',
+          provider: 'wanotifier',
+          reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+          reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+        },
+        runner
+      );
+      if (blocked) summary.blockedUnavailable += 1;
+      continue;
+    }
 
     const outcome = await enqueueAndDispatchWhatsAppJob(
-      {
-        jobKey: `${def.workflow}:lead:${lead.id}`,
-        workflow: def.workflow,
-        destinationPhone: lead.phone,
-        recipientName: lead.name,
-        leadId: lead.id,
-        scheduledFor,
-        expiresAt,
-        variables: {
-          firstName: extractLeadFirstName(lead.name),
-          resumeUrl: buildLeadResumeUrl(lead.phone, lead.ref_id, appUrl),
-        },
-        flagSync: {
-          table: 'leads',
-          id: lead.id,
-          column: 'dropoff_nudge_sent',
-          nudgeStage: def.stage,
-        },
-        metadata: {
-          stage: def.stage,
-          anchorIso: new Date(anchorMs).toISOString(),
-        },
-      },
+      nudgeInput,
       {
         runner,
         sendWhatsAppNotification: deps.sendWhatsAppNotification,
         getNowMs: deps.getNowMs,
+        getEnv,
       }
     );
 
@@ -866,38 +919,57 @@ export async function runWhatsAppCronCycle(
         }
       }
 
-      const outcome = await enqueueAndDispatchWhatsAppJob(
-        {
-          jobKey: `${rem.workflow}:lead:${booking.id}:cal:${startEpochSec}:${rem.istDateKey}`,
-          workflow: rem.workflow,
-          destinationPhone: booking.phone,
-          recipientName: booking.name,
-          leadId: booking.id,
-          scheduledFor: rem.scheduledForUtc,
-          expiresAt: rem.expiresAtUtc,
-          sentIstDate: rem.istDateKey,
-          variables: {
-            leadName: booking.name,
-            eventDate,
-            eventTime,
-            joinUrl,
-          },
-          flagSync: {
-            table: 'leads',
-            id: booking.id,
-            column: 'reminder_24h_sent',
-            morningIstDate: rem.istDateKey,
-          },
-          metadata: {
-            bookingType: 'cal_id',
-            eventStartUtc: new Date(eventStartMs).toISOString(),
-            istDateKey: rem.istDateKey,
-          },
+      const calMorningInput = {
+        jobKey: `${rem.workflow}:lead:${booking.id}:cal:${startEpochSec}:${rem.istDateKey}`,
+        workflow: rem.workflow,
+        destinationPhone: booking.phone,
+        recipientName: booking.name,
+        leadId: booking.id,
+        scheduledFor: rem.scheduledForUtc,
+        expiresAt: rem.expiresAtUtc,
+        sentIstDate: rem.istDateKey,
+        variables: {
+          leadName: booking.name,
+          eventDate,
+          eventTime,
+          joinUrl,
         },
+        flagSync: {
+          table: 'leads' as const,
+          id: booking.id,
+          column: 'reminder_24h_sent' as const,
+          morningIstDate: rem.istDateKey,
+        },
+        metadata: {
+          bookingType: 'cal_id',
+          eventStartUtc: new Date(eventStartMs).toISOString(),
+          istDateKey: rem.istDateKey,
+        },
+      };
+
+      if (!whatsappEnabled) {
+        const blocked = await recordBlockedOutboundJob(
+          {
+            ...calMorningInput,
+            channel: 'whatsapp',
+            recipientRole: 'lead',
+            provider: 'wanotifier',
+            reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+            reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+          },
+          runner
+        );
+        if (blocked) summary.blockedUnavailable += 1;
+        continue;
+      }
+
+      const outcome = await enqueueAndDispatchWhatsAppJob(
+        calMorningInput,
         {
           runner,
           sendWhatsAppNotification: deps.sendWhatsAppNotification,
           getNowMs: deps.getNowMs,
+          getEnv,
         }
       );
 
@@ -915,39 +987,56 @@ export async function runWhatsAppCronCycle(
       nowMs < plan.final60m.expiresAtUtc.getTime() &&
       !booking.reminder_1h_sent
     ) {
-      const leadFinalOutcome = await enqueueAndDispatchWhatsAppJob(
-        {
-          jobKey: `crestline_reminder_final_lead:lead:${booking.id}:cal:${startEpochSec}`,
-          workflow: 'crestline_reminder_final_lead',
-          destinationPhone: booking.phone,
-          recipientName: booking.name,
-          leadId: booking.id,
-          scheduledFor: plan.final60m.scheduledForUtc,
-          expiresAt: plan.final60m.expiresAtUtc,
-          variables: {
-            leadName: booking.name,
-            eventDate,
-            eventTime,
-            joinUrl,
-          },
-          flagSync: {
-            table: 'leads',
-            id: booking.id,
-            column: 'reminder_1h_sent',
-          },
-          metadata: {
-            bookingType: 'cal_id',
-            eventStartUtc: new Date(eventStartMs).toISOString(),
-          },
+      const calFinalLeadInput = {
+        jobKey: `crestline_reminder_final_lead:lead:${booking.id}:cal:${startEpochSec}`,
+        workflow: 'crestline_reminder_final_lead' as const,
+        destinationPhone: booking.phone,
+        recipientName: booking.name,
+        leadId: booking.id,
+        scheduledFor: plan.final60m.scheduledForUtc,
+        expiresAt: plan.final60m.expiresAtUtc,
+        variables: {
+          leadName: booking.name,
+          eventDate,
+          eventTime,
+          joinUrl,
         },
-        {
-          runner,
-          sendWhatsAppNotification: deps.sendWhatsAppNotification,
-          getNowMs: deps.getNowMs,
+        flagSync: {
+          table: 'leads' as const,
+          id: booking.id,
+          column: 'reminder_1h_sent' as const,
+        },
+        metadata: {
+          bookingType: 'cal_id',
+          eventStartUtc: new Date(eventStartMs).toISOString(),
+        },
+      };
+      if (!whatsappEnabled) {
+        const blocked = await recordBlockedOutboundJob(
+          {
+            ...calFinalLeadInput,
+            channel: 'whatsapp',
+            recipientRole: 'lead',
+            provider: 'wanotifier',
+            reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+            reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+          },
+          runner
+        );
+        if (blocked) summary.blockedUnavailable += 1;
+      } else {
+        const leadFinalOutcome = await enqueueAndDispatchWhatsAppJob(
+          calFinalLeadInput,
+          {
+            runner,
+            sendWhatsAppNotification: deps.sendWhatsAppNotification,
+            getNowMs: deps.getNowMs,
+            getEnv,
+          }
+        );
+        if (leadFinalOutcome.claimed) {
+          tallyOutcome(summary, leadFinalOutcome.finalStatus, 'crestline_reminder_final_lead');
         }
-      );
-      if (leadFinalOutcome.claimed) {
-        tallyOutcome(summary, leadFinalOutcome.finalStatus, 'crestline_reminder_final_lead');
       }
 
       if (booking.assigned_downline_id) {
@@ -998,6 +1087,7 @@ export async function runWhatsAppCronCycle(
       fetchWebinarOccurrenceMetadata: deps.fetchWebinarOccurrenceMetadata,
       checkDownlineTelegramEligible: checkDlTelegram,
       getNowMs: deps.getNowMs,
+      getEnv,
     });
   }
 
@@ -1102,40 +1192,59 @@ export async function runWhatsAppCronCycle(
         }
       }
 
-      const outcome = await enqueueAndDispatchWhatsAppJob(
-        {
-          jobKey: `${rem.workflow}:webinar:${booking.id}:${webinarKeyId}:${startEpochSec}:${rem.istDateKey}`,
-          workflow: rem.workflow,
-          destinationPhone: booking.phone,
-          recipientName: booking.full_name,
-          leadId: booking.lead_id,
-          webinarRegistrationId: booking.id,
-          scheduledFor: rem.scheduledForUtc,
-          expiresAt: rem.expiresAtUtc,
-          sentIstDate: rem.istDateKey,
-          variables: {
-            leadName: booking.full_name,
-            eventDate,
-            eventTime,
-            joinUrl,
-          },
-          flagSync: {
-            table: 'webinar_registrations',
-            id: booking.id,
-            column: 'reminder_24h_sent',
-            morningIstDate: rem.istDateKey,
-          },
-          metadata: {
-            bookingType: 'webinar_gg',
-            webinarId: booking.webinar_id,
-            eventStartUtc: new Date(eventStartMs).toISOString(),
-            istDateKey: rem.istDateKey,
-          },
+      const webMorningInput = {
+        jobKey: `${rem.workflow}:webinar:${booking.id}:${webinarKeyId}:${startEpochSec}:${rem.istDateKey}`,
+        workflow: rem.workflow,
+        destinationPhone: booking.phone,
+        recipientName: booking.full_name,
+        leadId: booking.lead_id,
+        webinarRegistrationId: booking.id,
+        scheduledFor: rem.scheduledForUtc,
+        expiresAt: rem.expiresAtUtc,
+        sentIstDate: rem.istDateKey,
+        variables: {
+          leadName: booking.full_name,
+          eventDate,
+          eventTime,
+          joinUrl,
         },
+        flagSync: {
+          table: 'webinar_registrations' as const,
+          id: booking.id,
+          column: 'reminder_24h_sent' as const,
+          morningIstDate: rem.istDateKey,
+        },
+        metadata: {
+          bookingType: 'webinar_gg',
+          webinarId: booking.webinar_id,
+          eventStartUtc: new Date(eventStartMs).toISOString(),
+          istDateKey: rem.istDateKey,
+        },
+      };
+
+      if (!whatsappEnabled) {
+        const blocked = await recordBlockedOutboundJob(
+          {
+            ...webMorningInput,
+            channel: 'whatsapp',
+            recipientRole: 'lead',
+            provider: 'wanotifier',
+            reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+            reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+          },
+          runner
+        );
+        if (blocked) summary.blockedUnavailable += 1;
+        continue;
+      }
+
+      const outcome = await enqueueAndDispatchWhatsAppJob(
+        webMorningInput,
         {
           runner,
           sendWhatsAppNotification: deps.sendWhatsAppNotification,
           getNowMs: deps.getNowMs,
+          getEnv,
         }
       );
 
@@ -1153,41 +1262,58 @@ export async function runWhatsAppCronCycle(
       nowMs < plan.final60m.expiresAtUtc.getTime() &&
       !booking.reminder_1h_sent
     ) {
-      const leadFinalOutcome = await enqueueAndDispatchWhatsAppJob(
-        {
-          jobKey: `crestline_reminder_final_lead:webinar:${booking.id}:${webinarKeyId}:${startEpochSec}`,
-          workflow: 'crestline_reminder_final_lead',
-          destinationPhone: booking.phone,
-          recipientName: booking.full_name,
-          leadId: booking.lead_id,
-          webinarRegistrationId: booking.id,
-          scheduledFor: plan.final60m.scheduledForUtc,
-          expiresAt: plan.final60m.expiresAtUtc,
-          variables: {
-            leadName: booking.full_name,
-            eventDate,
-            eventTime,
-            joinUrl,
-          },
-          flagSync: {
-            table: 'webinar_registrations',
-            id: booking.id,
-            column: 'reminder_1h_sent',
-          },
-          metadata: {
-            bookingType: 'webinar_gg',
-            webinarId: booking.webinar_id,
-            eventStartUtc: new Date(eventStartMs).toISOString(),
-          },
+      const webFinalLeadInput = {
+        jobKey: `crestline_reminder_final_lead:webinar:${booking.id}:${webinarKeyId}:${startEpochSec}`,
+        workflow: 'crestline_reminder_final_lead' as const,
+        destinationPhone: booking.phone,
+        recipientName: booking.full_name,
+        leadId: booking.lead_id,
+        webinarRegistrationId: booking.id,
+        scheduledFor: plan.final60m.scheduledForUtc,
+        expiresAt: plan.final60m.expiresAtUtc,
+        variables: {
+          leadName: booking.full_name,
+          eventDate,
+          eventTime,
+          joinUrl,
         },
-        {
-          runner,
-          sendWhatsAppNotification: deps.sendWhatsAppNotification,
-          getNowMs: deps.getNowMs,
+        flagSync: {
+          table: 'webinar_registrations' as const,
+          id: booking.id,
+          column: 'reminder_1h_sent' as const,
+        },
+        metadata: {
+          bookingType: 'webinar_gg',
+          webinarId: booking.webinar_id,
+          eventStartUtc: new Date(eventStartMs).toISOString(),
+        },
+      };
+      if (!whatsappEnabled) {
+        const blocked = await recordBlockedOutboundJob(
+          {
+            ...webFinalLeadInput,
+            channel: 'whatsapp',
+            recipientRole: 'lead',
+            provider: 'wanotifier',
+            reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+            reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+          },
+          runner
+        );
+        if (blocked) summary.blockedUnavailable += 1;
+      } else {
+        const leadFinalOutcome = await enqueueAndDispatchWhatsAppJob(
+          webFinalLeadInput,
+          {
+            runner,
+            sendWhatsAppNotification: deps.sendWhatsAppNotification,
+            getNowMs: deps.getNowMs,
+            getEnv,
+          }
+        );
+        if (leadFinalOutcome.claimed) {
+          tallyOutcome(summary, leadFinalOutcome.finalStatus, 'crestline_reminder_final_lead');
         }
-      );
-      if (leadFinalOutcome.claimed) {
-        tallyOutcome(summary, leadFinalOutcome.finalStatus, 'crestline_reminder_final_lead');
       }
 
       if (booking.assigned_downline_id) {

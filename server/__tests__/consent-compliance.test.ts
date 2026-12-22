@@ -397,6 +397,7 @@ function createProviderTestService(db: ReturnType<typeof createPhase6Db>) {
   const networkCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
   const service = createWhatsAppService({
     getEnv: () => ({
+      WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
       WANOTIFIER_PAYLOAD_MODE: 'custom',
       WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/funnel',
       WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',

@@ -26,9 +26,12 @@ Execute incident containment immediately if any of the following occur and canno
 
 ## Step-by-Step Incident Containment & Recovery Procedure
 
-### Step 1 — Pause External Cron (Lead / DL Outbound Pause)
-1. Pause the external scheduler calling `GET /api/cron/run` so no new scheduled jobs fire while diagnosing.
-2. Wait 30–60 seconds for any active advisory lock in `/api/cron/run` to release.
+### Step 1 — Pause Outbound Messaging (Global Kill Switch & External Cron)
+1. **Immediate WhatsApp Lead outbound pause:** Set `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"` (or remove/unset it) in Render and restart/redeploy.
+   - **Warning:** Only exact `"true"` enables outbound Lead WhatsApp messaging across all 8 workflows (`funnel_link_reply`, `crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, `crestline_nudge_03_action`, `crestline_booking_confirmation_lead`, `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`). Deploying without `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED=true` disables all application-originated WhatsApp messaging.
+   - **In-flight request behavior:** Requests that already transmitted an HTTP call to WANotifier before the restart/flip may still be accepted by WANotifier and must be reconciled via **WANotifier Dashboard -> Analytics & Reports -> Notifications** (`confirm_sent` remains enabled on `uncertain_timeout` jobs even while disabled). Retry attempt 2 halts immediately if the switch flips off mid-flight, and post-fence blocks finish cleanly without recording a false HTTP attempt or `uncertain_manual_review`.
+   - **Inbound consent stays active:** Webhook signature verification, `STOP`/opt-out recording, consent audit history, and authorized reactivation continue running normally while outbound messaging is disabled.
+2. Pause the external scheduler calling `GET /api/cron/run` so no new scheduled jobs fire while diagnosing, and wait 30–60 seconds for any active advisory lock in `/api/cron/run` to release.
 3. *(Post-Phase 3, DL-only pause)* To halt faulty outbound DL Telegram notifications without affecting Leads, set `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"` in Render. **Never** fall back to WhatsApp for DLs.
 
 ### Step 2 — Verify WANotifier Configuration & Secrets
@@ -61,7 +64,19 @@ Execute incident containment immediately if any of the following occur and canno
 3. For expired pending `funnel_link_reply` session replies (`SERVICE_WINDOW_EXPIRED` or `INBOUND_TIMESTAMP_*`), verify audit metadata in `webhook_events.recovery_payload.audit`. They are transitioned to terminal non-recoverable state (`recoverable: false`) and must **not** be retried indefinitely or redirected to the Marketing template.
 4. For `DISPATCH_INTERRUPTED_UNCERTAIN`, `LEGACY_PROCESSING_UNCERTAIN`, or `LEGACY_PENDING_UNCERTAIN` webhook events (`dispatchState = 'uncertain_manual_review'`, `recoverable = false`), inspect **WANotifier Dashboard -> Analytics & Reports -> Notifications** before taking any manual action. Do **not** blindly resend — the pre-dispatch fence intentionally trades automatic retry for at-most-once protection against duplicate free-form session replies.
 
-### Step 5 — Resume Cron Safely & Preserve Audit History
-1. Re-enable the external cron scheduler calling `GET /api/cron/run`.
-2. Confirm HTTP `200` and monitor `retriesRecovered`, `deadLettered`, `uncertainTimeouts`, and `acceptedFlagsSynced`.
-3. **Never** truncate or drop `whatsapp_outbound_jobs`, `whatsapp_message_logs`, `webhook_events`, `whatsapp_consents`, `whatsapp_opt_outs`, or historical `provider = 'aisensy'` audit rows.
+### Step 5 — Safe Re-Enablement, Backlog Inspection & Resuming Cron
+1. **Disabled-state & backlog semantics:**
+   - Outbox jobs created or discovered while `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` is disabled are recorded in `blocked_provider_unavailable` (`provider='wanotifier'`, `attempts=0`, `last_error_code='WHATSAPP_NOTIFICATIONS_DISABLED'`) and **cannot** auto-dispatch when re-enabled or be marked `confirm_sent`.
+   - Pre-existing due `pending`/`failed_retryable` WhatsApp jobs seen by `/api/cron/run` while disabled transition to `blocked_provider_unavailable` (`WHATSAPP_NOTIFICATIONS_DISABLED`) without consuming attempts.
+   - Pre-existing `pending` inbound `funnel_link_reply` webhook events transition to `status='processed'`, `recoverable=false`, `dispatchState='completed'`, `outcome='whatsapp_notifications_disabled'` without entering `dispatch_started` or extending the original 24-hour window.
+   - **Important residual limitation:** Because the database schema has no persistent pause-epoch column, if `pending` or `failed_retryable` WhatsApp jobs existed *before* disabling and `/api/cron/run` did **not** run while disabled (or their `next_attempt_at` is still in the future), inspect them before re-enabling:
+     ```sql
+     SELECT id, workflow, status, scheduled_for, expires_at, next_attempt_at, last_error_code
+     FROM whatsapp_outbound_jobs
+     WHERE channel = 'whatsapp' AND status IN ('pending', 'failed_retryable')
+     ORDER BY next_attempt_at ASC;
+     ```
+     Verify relevance/consent/expiry so stale or unwanted pre-pause jobs are cancelled before setting `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="true"`.
+2. Re-enable `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="true"` only after separate owner approval, then re-enable the external cron scheduler calling `GET /api/cron/run`.
+3. Confirm HTTP `200` and monitor `retriesRecovered`, `deadLettered`, `uncertainTimeouts`, `blockedUnavailable`, and `acceptedFlagsSynced`.
+4. **Never** truncate or drop `whatsapp_outbound_jobs`, `whatsapp_message_logs`, `webhook_events`, `whatsapp_consents`, `whatsapp_opt_outs`, or historical `provider = 'aisensy'` audit rows.

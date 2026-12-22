@@ -1,5 +1,10 @@
 import type { WhatsAppErrorCategory, WhatsAppSendResult } from './whatsapp.ts';
 import type { LeadWhatsAppWorkflowId } from './leadWhatsAppWorkflows.ts';
+import {
+  isWhatsAppLeadNotificationsEnabled,
+  WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+  WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+} from './whatsappConfig.ts';
 
 const TEMPLATE_META_ERROR_CODES = new Set(['131047', '132000', '132001']);
 // Recipient-level marketing ecosystem frequency cap (Meta 131049): do not immediately retry,
@@ -195,7 +200,31 @@ export async function postProviderJson(input: {
   body: unknown;
   timeoutMs: number;
   fetchImpl: typeof fetch;
+  env?: Record<string, string | undefined>;
 }): Promise<Omit<WhatsAppSendResult, 'attempts'>> {
+  if (
+    input.provider === 'wanotifier' &&
+    !isWhatsAppLeadNotificationsEnabled(input.env ?? process.env)
+  ) {
+    return {
+      ok: false,
+      accepted: false,
+      deliveryConfirmed: false,
+      reconciliationRequired: false,
+      state: 'provider_unavailable',
+      retryable: false,
+      provider: input.provider,
+      workflow: input.workflow,
+      recipientPhone: input.recipientPhone,
+      httpStatus: null,
+      providerMessageId: null,
+      providerResponse: null,
+      errorCategory: 'configuration_error',
+      errorCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+      errorMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+    };
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), input.timeoutMs);
 

@@ -339,6 +339,7 @@ describe('Atomic Pre-Dispatch Fence & Crash-Recovery Duplicate Prevention', () =
   ) {
     const waSvc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_API_KEY: API_KEY,
         WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/retired-never-call',
       }),
@@ -358,6 +359,7 @@ describe('Atomic Pre-Dispatch Fence & Crash-Recovery Duplicate Prevention', () =
         void createWaNotifierWebhookHandler({
           getWebhookSecret: () => SECRET,
           getNowMs: db.getNowMs,
+          getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
           claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
           claimLogicalMessageKey: (p, m, w) => claimLogicalInboundMessageKey(p, m, w, db.runner),
           acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
@@ -539,6 +541,7 @@ describe('Atomic Pre-Dispatch Fence & Crash-Recovery Duplicate Prevention', () =
     // Case 6: Run recovery — case 3 recovers (1 send); case 4/5 transitions to uncertain_manual_review (0 sends!)
     const recovery = await recoverPendingWaNotifierWebhooks({
       getNowMs: db.getNowMs,
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
       markStaleUncertainEvents: (p, l) => markStaleDispatchedWebhookEventsUncertain(p, l, db.runner),
       findRecoverableEvents: (p, l) => findRecoverableWebhookEvents(p, l, db.runner),
       claimRecoverableEvent: (id) => claimRecoverableWebhookEvent(id, db.runner),
@@ -610,7 +613,7 @@ describe('Atomic Pre-Dispatch Fence & Crash-Recovery Duplicate Prevention', () =
 
     // Timeout / HTTP 429 never auto-retry
     const noRetrySvc = createWhatsAppService({
-      getEnv: () => ({ WANOTIFIER_API_KEY: API_KEY }),
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true', WANOTIFIER_API_KEY: API_KEY }),
       getNowMs: () => clockMs,
       maxAttempts: 3,
       checkOptOut: async () => false,
@@ -640,7 +643,7 @@ describe('Atomic Pre-Dispatch Fence & Crash-Recovery Duplicate Prevention', () =
     // Definitive pre-send rejection cannot retry when retry fence is denied
     let mockAttempts = 0;
     const deniedRetrySvc = createWhatsAppService({
-      getEnv: () => ({ WANOTIFIER_API_KEY: API_KEY }),
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true', WANOTIFIER_API_KEY: API_KEY }),
       getNowMs: () => clockMs,
       maxAttempts: 2,
       retryDelayMs: 0,
@@ -778,6 +781,7 @@ describe('Atomic Pre-Dispatch Fence & Crash-Recovery Duplicate Prevention', () =
 
     const res = await recoverPendingWaNotifierWebhooks({
       getNowMs: db.getNowMs,
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
       markStaleUncertainEvents: (p, l) => markStaleDispatchedWebhookEventsUncertain(p, l, db.runner),
       findRecoverableEvents: (p, l) => findRecoverableWebhookEvents(p, l, db.runner),
       claimRecoverableEvent: (id) => claimRecoverableWebhookEvent(id, db.runner),

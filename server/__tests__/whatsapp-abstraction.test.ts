@@ -110,7 +110,7 @@ describe('WANotifier exclusive Lead WhatsApp service reliability', () => {
     }) as typeof fetch;
 
     const noUrlSvc = createWhatsAppService({
-      getEnv: () => ({}),
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
       fetchImpl: mockFetch,
     });
     const noUrlRes = await noUrlSvc.sendNotification({
@@ -129,6 +129,7 @@ describe('WANotifier exclusive Lead WhatsApp service reliability', () => {
 
     const missingVarKeysSvc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_PAYLOAD_MODE: 'default',
         WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',
       }),
@@ -157,6 +158,7 @@ describe('WANotifier exclusive Lead WhatsApp service reliability', () => {
     const defaultRequests: Array<Record<string, unknown>> = [];
     const defaultSvc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_PAYLOAD_MODE: 'default',
         WANOTIFIER_BOOKING_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/booking-lead',
         WANOTIFIER_BOOKING_LEAD_VAR_KEYS: 'v1,v2,v3,v4,v5',
@@ -201,6 +203,7 @@ describe('WANotifier exclusive Lead WhatsApp service reliability', () => {
     let authAttempts = 0;
     const authFailSvc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-1',
       }),
       maxAttempts: 3,
@@ -223,6 +226,7 @@ describe('WANotifier exclusive Lead WhatsApp service reliability', () => {
     let transientAttempts = 0;
     const transientRecoverSvc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/rem-1',
       }),
       maxAttempts: 2,
@@ -252,6 +256,7 @@ describe('WANotifier exclusive Lead WhatsApp service reliability', () => {
   it('aborts hung provider requests after bounded timeout and marks uncertain_timeout', async () => {
     const svc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/nudge-timeout',
       }),
       timeoutMs: 100,
@@ -310,6 +315,7 @@ describe('Inbound WANotifier webhook & Lead capture channel routing', () => {
       express.raw({ type: '*/*', limit: '1mb' }),
       createWaNotifierWebhookHandler({
         getWebhookSecret: () => secret,
+        getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
         claimEvent: async () => ({ claimed: true, id: 1 }),
         claimLogicalMessageKey: async () => ({ claimed: true, winnerDeliveryId: 'del-abs-1' }),
         acquireDispatchFence: async () => true,

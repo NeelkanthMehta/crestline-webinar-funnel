@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
+
+const _origWaEnabled = process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED;
+before(() => {
+  process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED = 'true';
+});
+after(() => {
+  if (_origWaEnabled === undefined) delete process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED;
+  else process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED = _origWaEnabled;
+});
 import express from 'express';
 import { runWhatsAppCronCycle } from '../cronJobs.ts';
 import {
@@ -1281,6 +1290,7 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
 
 function createPhase1WhatsAppEnv(extra: Record<string, string> = {}): Record<string, string | undefined> {
   return {
+    WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
     WANOTIFIER_PAYLOAD_MODE: 'custom',
     WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://wn.example/funnel',
     WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://wn.example/nudge1',

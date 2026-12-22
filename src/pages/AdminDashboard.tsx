@@ -286,6 +286,8 @@ export default function AdminDashboard({
   } | null>(null);
   const [whatsappJobs, setWhatsappJobs] = useState<WhatsAppJobRow[]>([]);
   const [telegramIntegrationStatus, setTelegramIntegrationStatus] = useState<string>('unconfigured');
+  const [whatsappLeadNotificationsEnabled, setWhatsappLeadNotificationsEnabled] =
+    useState<boolean>(false);
   const [whatsappReconcileFeedback, setWhatsappReconcileFeedback] = useState<string>('');
   const [reconcilingJobId, setReconcilingJobId] = useState<number | null>(null);
   const [activeTelegramDownline, setActiveTelegramDownline] = useState<{
@@ -422,12 +424,18 @@ export default function AdminDashboard({
       if (whatsappJobsRes.ok) {
         const wJson = (await whatsappJobsRes.json()) as {
           jobs?: WhatsAppJobRow[];
-          reconciliationPolicy?: { telegramIntegrationStatus?: string };
+          reconciliationPolicy?: {
+            telegramIntegrationStatus?: string;
+            whatsappLeadNotificationsEnabled?: boolean;
+          };
         };
         setWhatsappJobs(wJson.jobs || []);
         if (wJson.reconciliationPolicy?.telegramIntegrationStatus) {
           setTelegramIntegrationStatus(wJson.reconciliationPolicy.telegramIntegrationStatus);
         }
+        setWhatsappLeadNotificationsEnabled(
+          wJson.reconciliationPolicy?.whatsappLeadNotificationsEnabled === true
+        );
       }
     } catch (err) {
       setDataError((err as Error).message || 'Error loading analytics.');
@@ -2989,9 +2997,45 @@ export default function AdminDashboard({
                   </div>
                 )}
 
-                {whatsappJobs.some((j) => j.status === 'blocked_provider_unavailable') && (
+                {!whatsappLeadNotificationsEnabled && (
                   <div className="text-xs rounded-none px-4 py-2.5 border border-[#854d0e]/40 bg-[#fefce8] text-[#854d0e]">
-                    {whatsappJobs.filter((j) => j.status === 'blocked_provider_unavailable').length}{' '}
+                    Outbound Lead WhatsApp notifications are currently{' '}
+                    <span className="font-mono font-semibold">DISABLED</span> (
+                    <span className="font-mono">WHATSAPP_LEAD_NOTIFICATIONS_ENABLED</span> is not
+                    explicitly set to <span className="font-mono">true</span>). Inbound consent /
+                    STOP processing and delivery reconciliation for previously dispatched messages
+                    remain active. Requeue and retry actions for WhatsApp jobs are locked.
+                  </div>
+                )}
+
+                {whatsappJobs.some(
+                  (j) => j.channel !== 'telegram' && j.status === 'blocked_provider_unavailable'
+                ) && (
+                  <div className="text-xs rounded-none px-4 py-2.5 border border-[#854d0e]/40 bg-[#fefce8] text-[#854d0e]">
+                    {
+                      whatsappJobs.filter(
+                        (j) =>
+                          j.channel !== 'telegram' && j.status === 'blocked_provider_unavailable'
+                      ).length
+                    }{' '}
+                    Lead WhatsApp notification(s) are currently retained in{' '}
+                    <span className="font-mono font-semibold">blocked_provider_unavailable</span>{' '}
+                    state (<span className="font-mono">WHATSAPP_NOTIFICATIONS_DISABLED</span>). No
+                    outbound HTTP request was attempted; jobs were not delivered and will not
+                    auto-dispatch if messaging is later enabled.
+                  </div>
+                )}
+
+                {whatsappJobs.some(
+                  (j) => j.channel === 'telegram' && j.status === 'blocked_provider_unavailable'
+                ) && (
+                  <div className="text-xs rounded-none px-4 py-2.5 border border-[#854d0e]/40 bg-[#fefce8] text-[#854d0e]">
+                    {
+                      whatsappJobs.filter(
+                        (j) =>
+                          j.channel === 'telegram' && j.status === 'blocked_provider_unavailable'
+                      ).length
+                    }{' '}
                     private DL Telegram notification(s) are currently retained in{' '}
                     <span className="font-mono font-semibold">blocked_provider_unavailable</span>{' '}
                     state because Telegram outbound delivery is currently unavailable. Blocked jobs
@@ -3076,7 +3120,10 @@ export default function AdminDashboard({
                               </td>
                               <td className={`py-2.5 px-3 font-mono ${s.blockedUnavailable ? 'text-[#854d0e]' : 'text-[var(--color-error)]'}`}>
                                 {s.blockedUnavailable
-                                  ? job.last_error_code || 'TELEGRAM_NOT_IMPLEMENTED'
+                                  ? job.last_error_code ||
+                                    (job.channel === 'telegram'
+                                      ? 'TELEGRAM_NOT_IMPLEMENTED'
+                                      : 'WHATSAPP_NOTIFICATIONS_DISABLED')
                                   : s.messageFailed
                                     ? job.last_error_code || job.status
                                     : '—'}
@@ -3096,11 +3143,21 @@ export default function AdminDashboard({
                                     </button>
                                     <button
                                       type="button"
-                                      disabled={reconcilingJobId === job.id}
+                                      disabled={
+                                        reconcilingJobId === job.id ||
+                                        (job.channel !== 'telegram' &&
+                                          !whatsappLeadNotificationsEnabled)
+                                      }
                                       onClick={() =>
                                         void handleReconcileWhatsappJob(job.id, 'requeue_retry')
                                       }
-                                      className="px-2 py-1 border border-[var(--color-border-hairline)] hover:border-[var(--color-brand-black)] text-[11px] font-semibold cursor-pointer"
+                                      className="px-2 py-1 border border-[var(--color-border-hairline)] hover:border-[var(--color-brand-black)] disabled:opacity-50 disabled:cursor-not-allowed text-[11px] font-semibold cursor-pointer"
+                                      title={
+                                        job.channel !== 'telegram' &&
+                                        !whatsappLeadNotificationsEnabled
+                                          ? 'Retry unlocks only when WHATSAPP_LEAD_NOTIFICATIONS_ENABLED=true'
+                                          : 'Requeue for retry'
+                                      }
                                     >
                                       Retry
                                     </button>
@@ -3110,16 +3167,22 @@ export default function AdminDashboard({
                                     type="button"
                                     disabled={
                                       reconcilingJobId === job.id ||
-                                      telegramIntegrationStatus !== 'operational'
+                                      (job.channel === 'telegram'
+                                        ? telegramIntegrationStatus !== 'operational'
+                                        : !whatsappLeadNotificationsEnabled)
                                     }
                                     onClick={() =>
                                       void handleReconcileWhatsappJob(job.id, 'requeue_retry')
                                     }
                                     className="px-2 py-1 border border-[var(--color-border-hairline)] hover:border-[var(--color-brand-black)] disabled:opacity-50 disabled:cursor-not-allowed text-[11px] font-semibold cursor-pointer"
                                     title={
-                                      telegramIntegrationStatus !== 'operational'
-                                        ? 'Requeue unlocks only when Telegram config is valid and TELEGRAM_DL_NOTIFICATIONS_ENABLED=true'
-                                        : 'Requeue for Telegram delivery'
+                                      job.channel === 'telegram'
+                                        ? telegramIntegrationStatus !== 'operational'
+                                          ? 'Requeue unlocks only when Telegram config is valid and TELEGRAM_DL_NOTIFICATIONS_ENABLED=true'
+                                          : 'Requeue for Telegram delivery'
+                                        : !whatsappLeadNotificationsEnabled
+                                          ? 'Requeue unlocks only when WHATSAPP_LEAD_NOTIFICATIONS_ENABLED=true'
+                                          : 'Requeue for WhatsApp delivery'
                                     }
                                   >
                                     Requeue

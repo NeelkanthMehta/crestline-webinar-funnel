@@ -19,7 +19,8 @@
 | :--- | :--- | :--- |
 | **HTTPS Endpoint Availability** | Terminated by Render on `APP_URL` (`https://crestline-webinar-funnel.onrender.com`) | `render.yaml`, `docs/wanotifier-api-contract.md` |
 | **Health Check** | `GET /api/health` executes `SELECT 1` and returns `{ ok: true, database: 'postgresql' }` | `server.ts` |
-| **Webhook Signature Verification** | `POST /api/webhooks/wanotifier` mounted with `express.raw` verifies `X-Notifier-Signature` via `crypto.timingSafeEqual` and fails closed (`503`) whenever `WANOTIFIER_WEBHOOK_SECRET` is unset (all environments) | `server.ts`, `server/wanotifierWebhook.ts` |
+| **Webhook Signature Verification** | `POST /api/webhooks/wanotifier` mounted with `express.raw` verifies `X-Notifier-Signature` via `crypto.timingSafeEqual` and fails closed (`503`) whenever `WANOTIFIER_WEBHOOK_SECRET` is unset (all environments). `POST /api/webinar-webhook` fails closed (`503`) in `NODE_ENV=production` whenever `WEBINAR_GG_WEBHOOK_SECRET` is missing, empty, or whitespace-only (before any DB or API call). | `server.ts`, `server/wanotifierWebhook.ts`, `server/webinar.ts` |
+| **Global WhatsApp Outbound Kill Switch** | `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` defaults fail-closed (only exact `"true"` enables outbound sending across all 8 Lead WhatsApp workflows). **Warning:** deploying without setting `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED=true` disables all application-originated WhatsApp messaging. | `server/whatsappConfig.ts`, `server/whatsapp.ts`, `server/wanotifier.ts`, `server/wanotifierMessaging.ts`, `server/whatsappHttp.ts` |
 | **Schema Initialization & Migrations** | Idempotent additive migrations in `initDb()`, `npm run db:init`, `npm run db:migrate:webhooks`, `npm run db:migrate:consent`, `npm run db:migrate:jobs` | `schema.sql`, `server/db.ts`, `scripts/*.ts` |
 | **Cron Authentication & Concurrency** | `GET /api/cron/run` requires `CRON_SECRET` (`503` unset / `401` mismatch) + PostgreSQL advisory lock (`pg_try_advisory_lock(724190317::bigint)`) + durable `whatsapp_outbound_jobs` queue | `server.ts`, `server/cronJobs.ts`, `server/notificationJobs.ts` |
 | **Outbound Notification Config** | `WANOTIFIER_API_KEY` (for `funnel_link_reply` Messaging API session reply) + 7 template `WANOTIFIER_*_WEBHOOK_URL` + `WANOTIFIER_PAYLOAD_MODE=custom` validated safely by `npm run config:validate:wanotifier` without printing secrets (warns on deprecated Funnel template & DL vars) | `server/wanotifier.ts`, `server/wanotifierMessaging.ts`, `server/wanotifierConfigValidator.ts` |
@@ -77,6 +78,9 @@
 
 ### Step 7 — Confirm Render Environment Variables (No `WHATSAPP_PROVIDER` Selector)
 1. In Render **Environment**, confirm (never commit to Git; keep `sync: false` in `render.yaml`):
+   - **Staging default:** Keep `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"`.
+   - **Production cutover:** Explicitly set `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="true"` **only after separate owner approval** and inspecting `whatsapp_outbound_jobs` for any pre-existing `pending`/`failed_retryable` rows created before a pause (deploying without exact `"true"` disables all application-originated WhatsApp messaging).
+   - `WEBINAR_GG_WEBHOOK_SECRET="<signing secret matching Webinar.gg>"` *(mandatory in `NODE_ENV=production`; missing/empty/whitespace fails closed with HTTP `503`)*
    - `WANOTIFIER_API_KEY="<WANotifier REST API key for Option A session reply>"`
    - `WANOTIFIER_PAYLOAD_MODE="custom"` *(for the 7 template-based notifications)*
    - `WANOTIFIER_WEBHOOK_SECRET="<signing secret from Step 4>"`

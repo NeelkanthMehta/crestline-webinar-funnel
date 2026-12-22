@@ -25,6 +25,11 @@ import {
   sendViaWaNotifierMessagingApi,
   type WaNotifierMessagingSendInput,
 } from './wanotifierMessaging.ts';
+import {
+  isWhatsAppLeadNotificationsEnabled,
+  WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+  WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+} from './whatsappConfig.ts';
 
 export type WhatsAppDeliveryState =
   | 'accepted'
@@ -334,6 +339,53 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
     const workflowCfg = getLeadWorkflowConfig(request.workflow);
     const requiresExplicitConsent = workflowCfg.requiresExplicitConsent;
 
+    // Global outbound WhatsApp kill switch (service-layer guard before opt-out/consent/dispatch).
+    // Disabled sends never consume an HTTP attempt, never look like provider failures, and never retry.
+    if (!isWhatsAppLeadNotificationsEnabled(env)) {
+      const disabledResult: WhatsAppSendResult = {
+        ok: false,
+        accepted: false,
+        deliveryConfirmed: false,
+        reconciliationRequired: false,
+        state: 'provider_unavailable',
+        retryable: false,
+        provider: 'wanotifier',
+        workflow: request.workflow,
+        recipientPhone: recipientResult.recipient.digits,
+        httpStatus: null,
+        providerMessageId: null,
+        providerResponse: null,
+        errorCategory: 'configuration_error',
+        errorCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+        errorMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+        attempts: 0,
+      };
+      console.info(
+        `[WhatsApp:wanotifier] Blocked workflow="${request.workflow}" recipient=${maskPhone(recipientResult.recipient.phoneKey)} (${WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE})`
+      );
+      await logAttempt({
+        jobId: request.jobId ?? null,
+        jobKey: request.jobKey ?? null,
+        channel: 'whatsapp',
+        recipientRole: workflowCfg.recipientRole,
+        workflow: request.workflow,
+        provider: 'wanotifier',
+        phoneKey: recipientResult.recipient.phoneKey,
+        leadId: request.leadId ?? null,
+        webinarRegistrationId: request.webinarRegistrationId ?? null,
+        downlineId: null,
+        sentIstDate: request.sentIstDate ?? null,
+        status: disabledResult.state,
+        accepted: false,
+        deliveryConfirmed: false,
+        retryable: false,
+        errorCode: disabledResult.errorCode,
+        errorMessage: disabledResult.errorMessage,
+        attempts: 0,
+      });
+      return disabledResult;
+    }
+
     if (!request.skipOptOutCheck) {
       if (await checkOptOut(recipientResult.recipient.phoneKey)) {
         const suppressedResult: WhatsAppSendResult = {
@@ -445,6 +497,29 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
     let totalAttempts = 0;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      // Re-evaluate global kill switch immediately before EVERY attempt (including retries).
+      const attemptEnv = attempt === 1 ? env : getEnv();
+      if (!isWhatsAppLeadNotificationsEnabled(attemptEnv)) {
+        lastResult = {
+          ok: false,
+          accepted: false,
+          deliveryConfirmed: false,
+          reconciliationRequired: false,
+          state: 'provider_unavailable',
+          retryable: false,
+          provider: 'wanotifier',
+          workflow: request.workflow,
+          recipientPhone: recipientResult.recipient.digits,
+          httpStatus: null,
+          providerMessageId: null,
+          providerResponse: null,
+          errorCategory: 'configuration_error',
+          errorCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+          errorMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+        };
+        break;
+      }
+
       // Re-check 24-hour customer service window immediately before EVERY dispatch attempt
       // so retries or delays can never extend the original inbound event window.
       if (workflowCfg.requiresActiveServiceWindow) {
@@ -569,7 +644,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
             serviceWindow: request.serviceWindow,
             timeoutMs,
             fetchImpl,
-            env,
+            env: attemptEnv,
             nowMs: getNowMs(),
           })
         : await sendAdapter({
@@ -579,9 +654,15 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
             template,
             timeoutMs,
             fetchImpl,
-            env,
+            env: attemptEnv,
             serviceWindow: request.serviceWindow,
           });
+      if (
+        current.state === 'provider_unavailable' &&
+        current.errorCode === WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE
+      ) {
+        totalAttempts = Math.max(0, attempt - 1);
+      }
       lastResult = current;
 
       if (current.accepted || !current.retryable || current.reconciliationRequired) {

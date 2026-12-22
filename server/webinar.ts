@@ -781,290 +781,333 @@ function verifyWebinarWebhookSignature(req: Request, rawBody: Buffer, secret: st
   return false;
 }
 
-export async function handleWebinarWebhook(req: Request, res: Response): Promise<void> {
-  const rawBody = Buffer.isBuffer(req.body)
-    ? req.body
-    : Buffer.from(
-        typeof req.body === 'string'
-          ? req.body
-          : req.body && typeof req.body === 'object'
-            ? JSON.stringify(req.body)
-            : ''
+export interface WebinarWebhookDeps {
+  getWebhookSecret?: () => string | undefined;
+  isProduction?: () => boolean;
+  queryFn?: typeof query;
+  withTransactionFn?: typeof withTransaction;
+  cancelWebinar?: typeof cancelWebinarRegistrationAndReminders;
+  rescheduleWebinar?: typeof rescheduleWebinarRegistrationAndReminders;
+  fetchImpl?: typeof fetch;
+  getToken?: typeof getWebinarGgToken;
+}
+
+export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
+  const getWebhookSecret = deps.getWebhookSecret ?? (() => process.env.WEBINAR_GG_WEBHOOK_SECRET);
+  const isProduction = deps.isProduction ?? (() => process.env.NODE_ENV === 'production');
+  const queryFn = deps.queryFn ?? query;
+  const withTransactionFn = deps.withTransactionFn ?? withTransaction;
+  const cancelWebinar = deps.cancelWebinar ?? cancelWebinarRegistrationAndReminders;
+  const rescheduleWebinar = deps.rescheduleWebinar ?? rescheduleWebinarRegistrationAndReminders;
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  const getToken = deps.getToken ?? getWebinarGgToken;
+
+  return async function handleWebinarWebhookRequest(req: Request, res: Response): Promise<void> {
+    const rawBody = Buffer.isBuffer(req.body)
+      ? req.body
+      : Buffer.from(
+          typeof req.body === 'string'
+            ? req.body
+            : req.body && typeof req.body === 'object'
+              ? JSON.stringify(req.body)
+              : ''
+        );
+
+    const secret = (getWebhookSecret() || '').trim();
+    if (!secret && isProduction()) {
+      console.error(
+        '[Webinar.gg Webhook] WEBINAR_GG_WEBHOOK_SECRET is not configured in production; failing closed.'
       );
-
-  const secret = (process.env.WEBINAR_GG_WEBHOOK_SECRET || '').trim();
-  if (secret && !verifyWebinarWebhookSignature(req, rawBody, secret)) {
-    res.status(401).json({ error: 'Invalid Webinar.gg webhook signature.' });
-    return;
-  }
-
-  let payload: Record<string, unknown>;
-  try {
-    payload = JSON.parse(rawBody.toString('utf8') || '{}') as Record<string, unknown>;
-  } catch {
-    res.status(400).json({ error: 'Invalid JSON payload.' });
-    return;
-  }
-
-  const eventType = String(
-    payload.event || payload.type || payload.triggerEvent || req.headers['x-webinar-event'] || ''
-  )
-    .trim()
-    .toLowerCase();
-
-  const isAttendance = eventType === 'webinar.attendance.ready';
-  const isCancelled = eventType === 'webinar.cancelled' || eventType === 'webinar.canceled';
-  const isRescheduled = eventType === 'webinar.rescheduled' || eventType === 'webinar.updated';
-
-  if (!isAttendance && !isCancelled && !isRescheduled) {
-    res.json({ ok: true, event: eventType || 'unknown', ignored: true });
-    return;
-  }
-
-  const dataObj =
-    payload.data && typeof payload.data === 'object'
-      ? (payload.data as Record<string, unknown>)
-      : {};
-  const nestedWebinar =
-    dataObj.webinar && typeof dataObj.webinar === 'object'
-      ? (dataObj.webinar as Record<string, unknown>)
-      : payload.webinar && typeof payload.webinar === 'object'
-        ? (payload.webinar as Record<string, unknown>)
-        : {};
-
-  const rawWebinarId =
-    getStringField(payload, ['webinarId']) ||
-    getStringField(dataObj, ['webinarId', 'id']) ||
-    getStringField(nestedWebinar, ['id', 'webinarId']);
-
-  const cleanWebinarId = normalizeWebinarResourceId(rawWebinarId);
-  if (!cleanWebinarId || !isValidWebinarOccurrenceId(cleanWebinarId)) {
-    res.status(400).json({ error: 'Missing or invalid webinarId in webhook payload.' });
-    return;
-  }
-
-  if (isCancelled) {
-    const regs = await query<{ id: number }>(
-      `SELECT id FROM webinar_registrations
-       WHERE webinar_id = $1 AND COALESCE(status, 'confirmed') IN ('confirmed', 'pending_schedule') AND cancelled_at IS NULL`,
-      [cleanWebinarId]
-    );
-    let totalCancelledJobs = 0;
-    for (const reg of regs.rows) {
-      const outcome = await cancelWebinarRegistrationAndReminders({
-        registrationId: reg.id,
-        reason: eventType,
-      });
-      totalCancelledJobs += outcome.cancelledJobs;
-    }
-    res.json({
-      ok: true,
-      event: eventType,
-      webinarId: cleanWebinarId,
-      cancelledRegistrations: regs.rows.length,
-      cancelledJobs: totalCancelledJobs,
-    });
-    return;
-  }
-
-  if (isRescheduled) {
-    const newStartRaw =
-      getStringField(nestedWebinar, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
-      getStringField(dataObj, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
-      getStringField(payload, ['dateTime', 'startTime', 'start_time', 'scheduledAt']);
-    const parsedStart = newStartRaw ? Date.parse(newStartRaw) : NaN;
-    if (!Number.isFinite(parsedStart)) {
-      res.json({ ok: true, event: eventType, webinarId: cleanWebinarId, ignored: true });
+      res.status(503).json({ error: 'WEBINAR_GG_WEBHOOK_SECRET is not configured.' });
       return;
     }
-    const newStartUtc = new Date(parsedStart).toISOString();
-    const regs = await query<{
-      id: number;
-      lead_id: number | null;
-      webinar_title: string;
-      webinar_start_utc: string | Date | null;
-      webinar_url: string;
-      email: string;
-      phone: string;
-      full_name: string;
-      assigned_downline_id: number | null;
-      whatsapp_opt_in: boolean | null;
-      whatsapp_opt_out: boolean | null;
-      whatsapp_suppressed: boolean | null;
-    }>(
-      `SELECT wr.id, wr.lead_id, wr.webinar_title, wr.webinar_start_utc, wr.webinar_url,
-              wr.email, wr.phone, wr.full_name,
-              l.assigned_downline_id, l.whatsapp_opt_in, l.whatsapp_opt_out,
-              COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed
-       FROM webinar_registrations wr
-       LEFT JOIN leads l ON l.id = wr.lead_id
-       WHERE wr.webinar_id = $1 AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule') AND wr.cancelled_at IS NULL`,
-      [cleanWebinarId]
-    );
-    let reconciled = 0;
-    let unchanged = 0;
-    for (const reg of regs.rows) {
-      if (!reg.lead_id) continue;
-      const previousStartIso = reg.webinar_start_utc
-        ? new Date(reg.webinar_start_utc).toISOString()
-        : null;
-      if (previousStartIso && previousStartIso === newStartUtc) {
-        unchanged += 1;
-        continue;
+
+    if (secret) {
+      const sigHeader = String(
+        req.headers['x-webinar-signature'] || req.headers['x-hub-signature-256'] || ''
+      ).trim();
+      if (!sigHeader) {
+        console.warn('[Webinar.gg Webhook] Rejected request with missing webhook signature.');
+        res.status(401).json({ error: 'Missing Webinar.gg webhook signature.' });
+        return;
       }
-      const outcome = await rescheduleWebinarRegistrationAndReminders({
-        registrationId: reg.id,
-        lead: {
-          id: reg.lead_id,
-          name: reg.full_name,
-          phone: reg.phone,
-          email: reg.email,
-          whatsapp_opt_in: reg.whatsapp_opt_in,
-          whatsapp_opt_out: Boolean(reg.whatsapp_opt_out),
-          whatsapp_suppressed: Boolean(reg.whatsapp_suppressed),
-        },
-        downlineId: reg.assigned_downline_id,
-        webinarId: cleanWebinarId,
-        webinarTitle: reg.webinar_title,
-        newStartUtc,
-        newLeadJoinUrl: reg.webinar_url,
-        previousStartIso,
-        bookingRef: `WEB-${cleanWebinarId}-${reg.id}`,
-      });
-      if (outcome.skipped) {
-        unchanged += 1;
-      } else {
-        reconciled += 1;
+      if (!verifyWebinarWebhookSignature(req, rawBody, secret)) {
+        console.warn('[Webinar.gg Webhook] Rejected request with invalid webhook signature.');
+        res.status(401).json({ error: 'Invalid Webinar.gg webhook signature.' });
+        return;
       }
     }
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawBody.toString('utf8') || '{}') as Record<string, unknown>;
+    } catch {
+      res.status(400).json({ error: 'Invalid JSON payload.' });
+      return;
+    }
+
+    const eventType = String(
+      payload.event || payload.type || payload.triggerEvent || req.headers['x-webinar-event'] || ''
+    )
+      .trim()
+      .toLowerCase();
+
+    const isAttendance = eventType === 'webinar.attendance.ready';
+    const isCancelled = eventType === 'webinar.cancelled' || eventType === 'webinar.canceled';
+    const isRescheduled = eventType === 'webinar.rescheduled' || eventType === 'webinar.updated';
+
+    if (!isAttendance && !isCancelled && !isRescheduled) {
+      res.json({ ok: true, event: eventType || 'unknown', ignored: true });
+      return;
+    }
+
+    const dataObj =
+      payload.data && typeof payload.data === 'object'
+        ? (payload.data as Record<string, unknown>)
+        : {};
+    const nestedWebinar =
+      dataObj.webinar && typeof dataObj.webinar === 'object'
+        ? (dataObj.webinar as Record<string, unknown>)
+        : payload.webinar && typeof payload.webinar === 'object'
+          ? (payload.webinar as Record<string, unknown>)
+          : {};
+
+    const rawWebinarId =
+      getStringField(payload, ['webinarId']) ||
+      getStringField(dataObj, ['webinarId', 'id']) ||
+      getStringField(nestedWebinar, ['id', 'webinarId']);
+
+    const cleanWebinarId = normalizeWebinarResourceId(rawWebinarId);
+    if (!cleanWebinarId || !isValidWebinarOccurrenceId(cleanWebinarId)) {
+      res.status(400).json({ error: 'Missing or invalid webinarId in webhook payload.' });
+      return;
+    }
+
+    if (isCancelled) {
+      const regs = await queryFn<{ id: number }>(
+        `SELECT id FROM webinar_registrations
+         WHERE webinar_id = $1 AND COALESCE(status, 'confirmed') IN ('confirmed', 'pending_schedule') AND cancelled_at IS NULL`,
+        [cleanWebinarId]
+      );
+      let totalCancelledJobs = 0;
+      for (const reg of regs.rows) {
+        const outcome = await cancelWebinar({
+          registrationId: reg.id,
+          reason: eventType,
+        });
+        totalCancelledJobs += outcome.cancelledJobs;
+      }
+      res.json({
+        ok: true,
+        event: eventType,
+        webinarId: cleanWebinarId,
+        cancelledRegistrations: regs.rows.length,
+        cancelledJobs: totalCancelledJobs,
+      });
+      return;
+    }
+
+    if (isRescheduled) {
+      const newStartRaw =
+        getStringField(nestedWebinar, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
+        getStringField(dataObj, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
+        getStringField(payload, ['dateTime', 'startTime', 'start_time', 'scheduledAt']);
+      const parsedStart = newStartRaw ? Date.parse(newStartRaw) : NaN;
+      if (!Number.isFinite(parsedStart)) {
+        res.json({ ok: true, event: eventType, webinarId: cleanWebinarId, ignored: true });
+        return;
+      }
+      const newStartUtc = new Date(parsedStart).toISOString();
+      const regs = await queryFn<{
+        id: number;
+        lead_id: number | null;
+        webinar_title: string;
+        webinar_start_utc: string | Date | null;
+        webinar_url: string;
+        email: string;
+        phone: string;
+        full_name: string;
+        assigned_downline_id: number | null;
+        whatsapp_opt_in: boolean | null;
+        whatsapp_opt_out: boolean | null;
+        whatsapp_suppressed: boolean | null;
+      }>(
+        `SELECT wr.id, wr.lead_id, wr.webinar_title, wr.webinar_start_utc, wr.webinar_url,
+                wr.email, wr.phone, wr.full_name,
+                l.assigned_downline_id, l.whatsapp_opt_in, l.whatsapp_opt_out,
+                COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+         FROM webinar_registrations wr
+         LEFT JOIN leads l ON l.id = wr.lead_id
+         WHERE wr.webinar_id = $1 AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule') AND wr.cancelled_at IS NULL`,
+        [cleanWebinarId]
+      );
+      let reconciled = 0;
+      let unchanged = 0;
+      for (const reg of regs.rows) {
+        if (!reg.lead_id) continue;
+        const previousStartIso = reg.webinar_start_utc
+          ? new Date(reg.webinar_start_utc).toISOString()
+          : null;
+        if (previousStartIso && previousStartIso === newStartUtc) {
+          unchanged += 1;
+          continue;
+        }
+        const outcome = await rescheduleWebinar({
+          registrationId: reg.id,
+          lead: {
+            id: reg.lead_id,
+            name: reg.full_name,
+            phone: reg.phone,
+            email: reg.email,
+            whatsapp_opt_in: reg.whatsapp_opt_in,
+            whatsapp_opt_out: Boolean(reg.whatsapp_opt_out),
+            whatsapp_suppressed: Boolean(reg.whatsapp_suppressed),
+          },
+          downlineId: reg.assigned_downline_id,
+          webinarId: cleanWebinarId,
+          webinarTitle: reg.webinar_title,
+          newStartUtc,
+          newLeadJoinUrl: reg.webinar_url,
+          previousStartIso,
+          bookingRef: `WEB-${cleanWebinarId}-${reg.id}`,
+        });
+        if (outcome.skipped) {
+          unchanged += 1;
+        } else {
+          reconciled += 1;
+        }
+      }
+      res.json({
+        ok: true,
+        event: eventType,
+        webinarId: cleanWebinarId,
+        reconciledRegistrations: reconciled,
+        unchangedRegistrations: unchanged,
+      });
+      return;
+    }
+
+    const token = getToken();
+    if (!token) {
+      res.status(503).json({ error: 'WEBINAR_GG_TOKEN is not configured on the server.' });
+      return;
+    }
+
+    let attendeesPayload: unknown = null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const attRes = await fetchImpl(
+        `${WEBINAR_API_BASE}/webinar/${encodeURIComponent(cleanWebinarId)}/attendees`,
+        {
+          headers: buildHeaders(token),
+          signal: controller.signal,
+        }
+      );
+      const rawText = await attRes.text();
+      try {
+        attendeesPayload = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        attendeesPayload = null;
+      }
+      if (!attRes.ok) {
+        throw new Error(`Webinar.gg attendees fetch failed (HTTP ${attRes.status}).`);
+      }
+    } catch (err) {
+      console.warn('[Webinar.gg Webhook] Attendees fetch failed:', (err as Error).message);
+      res.status(502).json({ error: 'Could not retrieve webinar attendees from Webinar.gg.' });
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const attendeesRaw = extractAttendeesList(attendeesPayload);
+    const now = new Date().toISOString();
+
+    const updatedCount = await withTransactionFn(async (client) => {
+      let count = 0;
+      for (const attendee of attendeesRaw) {
+        const rec = attendee as Record<string, unknown>;
+        const nestedAttendee =
+          rec.attendee && typeof rec.attendee === 'object'
+            ? (rec.attendee as Record<string, unknown>)
+            : rec.user && typeof rec.user === 'object'
+              ? (rec.user as Record<string, unknown>)
+              : {};
+        const email = (
+          getStringField(rec, ['email']) || getStringField(nestedAttendee, ['email'])
+        ).toLowerCase();
+        if (!email) continue;
+
+        const rawDuration =
+          rec.watchDurationSeconds ??
+          rec.watch_duration_seconds ??
+          rec.watchDuration ??
+          rec.durationSeconds ??
+          rec.duration ??
+          rec.watchTimeSeconds ??
+          0;
+        const watchSeconds = Math.max(0, Math.round(Number(rawDuration) || 0));
+
+        const updateRes = await client.query<{ lead_id: number | null }>(
+          `UPDATE webinar_registrations
+           SET attended = TRUE,
+               watch_duration_seconds = GREATEST(COALESCE(watch_duration_seconds, 0), $1)
+           WHERE webinar_id = $2 AND lower(email) = $3
+           RETURNING lead_id`,
+          [watchSeconds, cleanWebinarId, email]
+        );
+
+        const rawAttendanceTime =
+          rec.attendedAt ??
+          rec.attended_at ??
+          rec.joinedAt ??
+          rec.joined_at ??
+          nestedAttendee.attendedAt ??
+          nestedAttendee.joinedAt;
+        const validatedAttendanceTime = validateAuthoritativeTimestamp(rawAttendanceTime);
+        const attendanceInteractionIso = validatedAttendanceTime.ok
+          ? validatedAttendanceTime.iso
+          : now;
+
+        for (const row of updateRes.rows) {
+          count += 1;
+          if (row.lead_id !== null) {
+            await client.query(
+              `UPDATE leads
+               SET booking_status = CASE
+                     WHEN booking_status IN ('lead', 'booked') THEN 'attended'
+                     ELSE booking_status
+                   END,
+                   attended_at = COALESCE(attended_at, $1::text)
+               WHERE id = $2`,
+              [now, row.lead_id]
+            );
+            await updateLeadLastMeaningfulInteraction(
+              {
+                leadId: row.lead_id,
+                eventAt: attendanceInteractionIso,
+                source: 'webinar_attended',
+              },
+              client
+            );
+          }
+        }
+      }
+      return count;
+    });
+
     res.json({
       ok: true,
       event: eventType,
       webinarId: cleanWebinarId,
-      reconciledRegistrations: reconciled,
-      unchangedRegistrations: unchanged,
+      attendeesProcessed: attendeesRaw.length,
+      updatedRegistrations: updatedCount,
     });
-    return;
-  }
-
-  const token = getWebinarGgToken();
-  if (!token) {
-    res.status(503).json({ error: 'WEBINAR_GG_TOKEN is not configured on the server.' });
-    return;
-  }
-
-  let attendeesPayload: unknown = null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
-  try {
-    const attRes = await fetch(
-      `${WEBINAR_API_BASE}/webinar/${encodeURIComponent(cleanWebinarId)}/attendees`,
-      {
-        headers: buildHeaders(token),
-        signal: controller.signal,
-      }
-    );
-    const rawText = await attRes.text();
-    try {
-      attendeesPayload = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      attendeesPayload = null;
-    }
-    if (!attRes.ok) {
-      throw new Error(`Webinar.gg attendees fetch failed (HTTP ${attRes.status}).`);
-    }
-  } catch (err) {
-    console.warn('[Webinar.gg Webhook] Attendees fetch failed:', (err as Error).message);
-    res.status(502).json({ error: 'Could not retrieve webinar attendees from Webinar.gg.' });
-    return;
-  } finally {
-    clearTimeout(timer);
-  }
-
-  const attendeesRaw = extractAttendeesList(attendeesPayload);
-  const now = new Date().toISOString();
-
-  const updatedCount = await withTransaction(async (client) => {
-    let count = 0;
-    for (const attendee of attendeesRaw) {
-      const rec = attendee as Record<string, unknown>;
-      const nestedAttendee =
-        rec.attendee && typeof rec.attendee === 'object'
-          ? (rec.attendee as Record<string, unknown>)
-          : rec.user && typeof rec.user === 'object'
-            ? (rec.user as Record<string, unknown>)
-            : {};
-      const email = (
-        getStringField(rec, ['email']) || getStringField(nestedAttendee, ['email'])
-      ).toLowerCase();
-      if (!email) continue;
-
-      const rawDuration =
-        rec.watchDurationSeconds ??
-        rec.watch_duration_seconds ??
-        rec.watchDuration ??
-        rec.durationSeconds ??
-        rec.duration ??
-        rec.watchTimeSeconds ??
-        0;
-      const watchSeconds = Math.max(0, Math.round(Number(rawDuration) || 0));
-
-      const updateRes = await client.query<{ lead_id: number | null }>(
-        `UPDATE webinar_registrations
-         SET attended = TRUE,
-             watch_duration_seconds = GREATEST(COALESCE(watch_duration_seconds, 0), $1)
-         WHERE webinar_id = $2 AND lower(email) = $3
-         RETURNING lead_id`,
-        [watchSeconds, cleanWebinarId, email]
-      );
-
-      const rawAttendanceTime =
-        rec.attendedAt ??
-        rec.attended_at ??
-        rec.joinedAt ??
-        rec.joined_at ??
-        nestedAttendee.attendedAt ??
-        nestedAttendee.joinedAt;
-      const validatedAttendanceTime = validateAuthoritativeTimestamp(rawAttendanceTime);
-      const attendanceInteractionIso = validatedAttendanceTime.ok
-        ? validatedAttendanceTime.iso
-        : now;
-
-      for (const row of updateRes.rows) {
-        count += 1;
-        if (row.lead_id !== null) {
-          await client.query(
-            `UPDATE leads
-             SET booking_status = CASE
-                   WHEN booking_status IN ('lead', 'booked') THEN 'attended'
-                   ELSE booking_status
-                 END,
-                 attended_at = COALESCE(attended_at, $1::text)
-             WHERE id = $2`,
-            [now, row.lead_id]
-          );
-          await updateLeadLastMeaningfulInteraction(
-            {
-              leadId: row.lead_id,
-              eventAt: attendanceInteractionIso,
-              source: 'webinar_attended',
-            },
-            client
-          );
-        }
-      }
-    }
-    return count;
-  });
-
-  res.json({
-    ok: true,
-    event: eventType,
-    webinarId: cleanWebinarId,
-    attendeesProcessed: attendeesRaw.length,
-    updatedRegistrations: updatedCount,
-  });
+  };
 }
+
+export const handleWebinarWebhook = createWebinarWebhookHandler();
 
 function extractAttendeesList(payload: unknown): unknown[] {
   if (!payload || typeof payload !== 'object') {

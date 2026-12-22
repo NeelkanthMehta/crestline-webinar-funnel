@@ -15,6 +15,11 @@ import {
   sendDownlineTelegramNotification,
 } from './telegram.ts';
 import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
+import {
+  isWhatsAppLeadNotificationsEnabled,
+  WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+  WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+} from './whatsappConfig.ts';
 
 export type NotificationChannel = 'whatsapp' | 'telegram';
 export type NotificationRecipientRole = 'lead' | 'inbound_contact' | 'downline';
@@ -60,6 +65,12 @@ export const TELEGRAM_UNAVAILABLE_REASON_CODES = new Set([
 
 export function isTelegramUnavailableReason(reasonCode: string | null | undefined): boolean {
   return Boolean(reasonCode && TELEGRAM_UNAVAILABLE_REASON_CODES.has(reasonCode));
+}
+
+export function isWhatsAppNotificationsDisabledReason(
+  reasonCode: string | null | undefined
+): boolean {
+  return reasonCode === WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE;
 }
 
 export interface OutboundJobFlagSync {
@@ -149,6 +160,7 @@ export interface WhatsAppJobsDeps {
   sendWhatsAppNotification?: typeof sendWhatsAppNotification;
   sendTelegramNotification?: (req: TelegramSendRequest) => Promise<WhatsAppSendResult>;
   getNowMs?: () => number;
+  getEnv?: () => Record<string, string | undefined>;
 }
 
 const VALID_FLAG_TABLES = new Set(['leads', 'webinar_registrations']);
@@ -297,18 +309,29 @@ export async function cancelOutboundJobById(
 }
 
 /**
- * Durably records a Telegram DL notification in 'blocked_provider_unavailable' state
- * so unimplemented/unconfigured Telegram notifications are NEVER marked delivered
- * or silently discarded, and remain visible in Admin for Phase 3 cutover.
+ * Durably records a blocked outbound notification in 'blocked_provider_unavailable' state
+ * (attempts = 0) so unconfigured/disabled notifications are NEVER marked sent/delivered,
+ * never consume an outbound HTTP attempt, never enter retry loops, and do not become
+ * automatically dispatchable when a global kill switch is later re-enabled.
  */
-export async function recordBlockedOutboundJob<W extends DownlineTelegramWorkflowId>(
+export async function recordBlockedOutboundJob<W extends NotificationWorkflowId>(
   input: EnqueueWhatsAppJobInput<W> & {
     reasonCode: string;
     reasonMessage: string;
+    provider?: 'telegram' | 'wanotifier';
   },
   runner: QueryRunner = getPool()
 ): Promise<WhatsAppOutboundJobRow | null> {
   const cleanJobKey = input.jobKey.trim().slice(0, 128);
+  const channel = input.channel ?? getNotificationChannelForWorkflow(input.workflow);
+  const recipientRole = input.recipientRole ?? getRecipientRoleForWorkflow(input.workflow);
+  const provider = input.provider ?? (channel === 'telegram' ? 'telegram' : 'wanotifier');
+  const rawDestPhone = (input.destinationPhone || '').trim();
+  const phoneKey =
+    channel === 'whatsapp'
+      ? normalizePhoneKey(rawDestPhone) || rawDestPhone.slice(0, 32)
+      : '';
+  const destinationPhone = channel === 'whatsapp' ? rawDestPhone.slice(0, 32) : '';
   const recipientName = (input.recipientName || '').trim().slice(0, 120);
   const destinationRef = input.destinationRef ? input.destinationRef.trim().slice(0, 128) : null;
   const maxAttempts = Math.max(1, Math.min(10, Math.trunc(input.maxAttempts ?? 5)));
@@ -327,8 +350,8 @@ export async function recordBlockedOutboundJob<W extends DownlineTelegramWorkflo
       destination_phone, destination_ref, recipient_name, payload, status, provider, attempts, max_attempts,
       scheduled_for, expires_at, next_attempt_at, last_error_code, last_error_message, updated_at
     ) VALUES (
-      $1, 'telegram', 'downline', $2, $3, $4, $5, '',
-      '', $6, $7, $8::jsonb, 'blocked_provider_unavailable', 'telegram', 0, $9,
+      $1, $14, $15, $2, $3, $4, $5, $16,
+      $17, $6, $7, $8::jsonb, 'blocked_provider_unavailable', $18, 0, $9,
       $10::timestamptz, $11::timestamptz, $10::timestamptz, $12, $13, NOW()
     )
     ON CONFLICT (job_key) DO NOTHING
@@ -347,6 +370,11 @@ export async function recordBlockedOutboundJob<W extends DownlineTelegramWorkflo
       expiresIso,
       input.reasonCode.slice(0, 64),
       input.reasonMessage.slice(0, 300),
+      channel,
+      recipientRole,
+      phoneKey,
+      destinationPhone,
+      provider,
     ]
   );
 
@@ -357,12 +385,13 @@ export async function markOutboundJobBlockedUnavailable(
   id: number,
   reasonCode: string,
   reasonMessage: string,
-  runner: QueryRunner = getPool()
+  runner: QueryRunner = getPool(),
+  provider: 'telegram' | 'wanotifier' = 'telegram'
 ): Promise<boolean> {
   const res = await runner.query<{ id: number }>(
     `UPDATE whatsapp_outbound_jobs
      SET status = 'blocked_provider_unavailable',
-         provider = COALESCE(provider, 'telegram'),
+         provider = COALESCE(provider, $4),
          locked_at = NULL,
          last_error_code = $2,
          last_error_message = $3,
@@ -370,7 +399,7 @@ export async function markOutboundJobBlockedUnavailable(
      WHERE id = $1
        AND status IN ('pending', 'failed_retryable', 'processing')
      RETURNING id`,
-    [id, reasonCode.slice(0, 64), reasonMessage.slice(0, 300)]
+    [id, reasonCode.slice(0, 64), reasonMessage.slice(0, 300), provider]
   );
   return (res.rowCount ?? res.rows.length) > 0;
 }
@@ -654,17 +683,39 @@ export async function executeClaimedOutboundJob(
     });
   } else {
     const leadWorkflow = job.workflow as LeadWhatsAppWorkflowId;
-    result = await notify({
-      workflow: leadWorkflow,
-      destinationPhone: job.destination_phone,
-      recipientName: job.recipient_name,
-      variables: payload.variables as LeadWhatsAppWorkflowVariablesMap[typeof leadWorkflow],
-      leadId: job.lead_id,
-      webinarRegistrationId: job.webinar_registration_id,
-      sentIstDate: payload.sentIstDate ?? null,
-      jobId: job.id,
-      jobKey: job.job_key,
-    });
+    const env = (deps.getEnv ?? (() => process.env))();
+    if (!isWhatsAppLeadNotificationsEnabled(env)) {
+      result = {
+        ok: false,
+        accepted: false,
+        deliveryConfirmed: false,
+        reconciliationRequired: false,
+        state: 'provider_unavailable',
+        retryable: false,
+        provider: 'wanotifier',
+        workflow: leadWorkflow,
+        recipientPhone: job.destination_phone || null,
+        httpStatus: null,
+        providerMessageId: null,
+        providerResponse: null,
+        errorCategory: 'configuration_error',
+        errorCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+        errorMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+        attempts: 0,
+      };
+    } else {
+      result = await notify({
+        workflow: leadWorkflow,
+        destinationPhone: job.destination_phone,
+        recipientName: job.recipient_name,
+        variables: payload.variables as LeadWhatsAppWorkflowVariablesMap[typeof leadWorkflow],
+        leadId: job.lead_id,
+        webinarRegistrationId: job.webinar_registration_id,
+        sentIstDate: payload.sentIstDate ?? null,
+        jobId: job.id,
+        jobKey: job.job_key,
+      });
+    }
   }
 
   const finalized = await finalizeOutboundJobFromResult(job, result, runner, nowMs);
@@ -788,7 +839,11 @@ export async function findDueRetryableOutboundJobs(
 export async function reconcileOutboundWhatsAppJob(
   jobId: number,
   action: 'confirm_sent' | 'requeue_retry',
-  options: { providerMessageId?: string | null; telegramOperational?: boolean } = {},
+  options: {
+    providerMessageId?: string | null;
+    telegramOperational?: boolean;
+    whatsappOperational?: boolean;
+  } = {},
   runner: QueryRunner = getPool()
 ): Promise<{
   found: boolean;
@@ -806,18 +861,21 @@ export async function reconcileOutboundWhatsAppJob(
     return { found: false };
   }
 
+  const isTelegramJob = job.channel === 'telegram' || isDownlineTelegramWorkflowId(job.workflow);
   const nowIso = new Date().toISOString();
   if (action === 'confirm_sent') {
     if (
       job.status === 'blocked_provider_unavailable' ||
-      isTelegramUnavailableReason(job.last_error_code)
+      isTelegramUnavailableReason(job.last_error_code) ||
+      isWhatsAppNotificationsDisabledReason(job.last_error_code)
     ) {
       return {
         found: true,
         blocked: true,
         status: job.status,
-        error:
-          'Cannot mark a blocked/unavailable Telegram notification as sent or delivered until Telegram integration is active.',
+        error: isTelegramJob
+          ? 'Cannot mark a blocked/unavailable Telegram notification as sent or delivered until Telegram integration is active.'
+          : 'Cannot mark a blocked/disabled WhatsApp notification as sent or delivered (no outbound HTTP request was attempted).',
       };
     }
     const cleanMsgId =
@@ -854,13 +912,23 @@ export async function reconcileOutboundWhatsAppJob(
 
   // action === 'requeue_retry'
   if (job.status === 'blocked_provider_unavailable') {
-    if (options.telegramOperational !== true) {
+    if (isTelegramJob) {
+      if (options.telegramOperational !== true) {
+        return {
+          found: true,
+          blocked: true,
+          status: job.status,
+          error:
+            'Telegram outbound delivery is not currently operational (check configuration and TELEGRAM_DL_NOTIFICATIONS_ENABLED); blocked job cannot be requeued yet.',
+        };
+      }
+    } else if (options.whatsappOperational !== true) {
       return {
         found: true,
         blocked: true,
         status: job.status,
         error:
-          'Telegram outbound delivery is not currently operational (check configuration and TELEGRAM_DL_NOTIFICATIONS_ENABLED); blocked job cannot be requeued yet.',
+          'WhatsApp lead outbound delivery is disabled (WHATSAPP_LEAD_NOTIFICATIONS_ENABLED is not explicitly "true"); blocked job cannot be requeued.',
       };
     }
     await runner.query(
@@ -877,6 +945,17 @@ export async function reconcileOutboundWhatsAppJob(
       [jobId, nowIso]
     );
     return { found: true, status: 'failed_retryable', flagSynced: false };
+  }
+
+  // Prevent bypassing the global WhatsApp kill switch via admin retry/requeue on any WhatsApp job.
+  if (!isTelegramJob && options.whatsappOperational === false) {
+    return {
+      found: true,
+      blocked: true,
+      status: job.status,
+      error:
+        'WhatsApp lead outbound delivery is disabled (WHATSAPP_LEAD_NOTIFICATIONS_ENABLED is not explicitly "true"); WhatsApp job cannot be requeued for retry.',
+    };
   }
 
   await runner.query(
@@ -961,7 +1040,10 @@ export function deriveWhatsAppDeliveryStages(input: {
   let honestSummary = 'Pending attempt';
   if (isBlockedUnavailable) {
     honestSummary =
-      'Blocked: Telegram delivery is unavailable (unconfigured or global kill switch disabled) — retained in outbox (no WhatsApp fallback, not delivered)';
+      lastErrorCode === WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE ||
+      provider === 'wanotifier'
+        ? 'Blocked: Outbound WhatsApp lead notifications are disabled (WHATSAPP_LEAD_NOTIFICATIONS_ENABLED is not "true") — retained in outbox (no HTTP attempt, not delivered)'
+        : 'Blocked: Telegram delivery is unavailable (unconfigured or global kill switch disabled) — retained in outbox (no WhatsApp fallback, not delivered)';
   } else if (isCancelled) {
     honestSummary = 'Cancelled before send (booking confirmed, rescheduled, cancelled, or expired)';
   } else if (isSuppressed) {

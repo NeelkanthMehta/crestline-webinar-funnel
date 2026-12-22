@@ -57,6 +57,11 @@ import {
   getTelegramConfigSummary,
   logTelegramConfigStatus,
 } from './server/telegramConfig.ts';
+import {
+  isWhatsAppLeadNotificationsEnabled,
+  logWhatsAppOutboundConfigStatus,
+  WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+} from './server/whatsappConfig.ts';
 import { getTelegramProviderAvailability } from './server/telegram.ts';
 import { createTelegramWebhookHandler } from './server/telegramWebhook.ts';
 import {
@@ -274,6 +279,7 @@ async function startServer() {
   // Fail closed BEFORE any schema mutations or accepting requests (no env bypass).
   await verifyPrivacyStage3AReadiness();
   await initDb();
+  logWhatsAppOutboundConfigStatus();
   logTelegramConfigStatus();
 
   const app = express();
@@ -1797,15 +1803,27 @@ async function startServer() {
         channel: string;
         status: string;
         provider: string | null;
+        last_error_code: string | null;
         count: string;
       }>(
-        `SELECT channel, status, provider, COUNT(*)::text AS count
+        `SELECT channel, status, provider, last_error_code, COUNT(*)::text AS count
          FROM whatsapp_outbound_jobs
-         GROUP BY channel, status, provider`
+         GROUP BY channel, status, provider, last_error_code`
       );
 
       const blockedUnavailableCount = countsRes.rows
         .filter((r) => r.status === 'blocked_provider_unavailable')
+        .reduce((sum, r) => sum + (Number.parseInt(r.count, 10) || 0), 0);
+      const blockedWhatsAppDisabledCount = countsRes.rows
+        .filter(
+          (r) =>
+            r.status === 'blocked_provider_unavailable' &&
+            r.channel !== 'telegram' &&
+            r.last_error_code === WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE
+        )
+        .reduce((sum, r) => sum + (Number.parseInt(r.count, 10) || 0), 0);
+      const blockedTelegramUnavailableCount = countsRes.rows
+        .filter((r) => r.status === 'blocked_provider_unavailable' && r.channel === 'telegram')
         .reduce((sum, r) => sum + (Number.parseInt(r.count, 10) || 0), 0);
 
       const jobs = jobsRes.rows.map((row) => ({
@@ -1839,14 +1857,19 @@ async function startServer() {
           ? 'configured_disabled'
           : 'unconfigured';
 
+      const whatsappLeadNotificationsEnabled = isWhatsAppLeadNotificationsEnabled();
+
       res.json({
         jobs,
         logs,
         summary: countsRes.rows,
         blockedUnavailableCount,
+        blockedWhatsAppDisabledCount,
+        blockedTelegramUnavailableCount,
         reconciliationPolicy: {
           wanotifierDeliveryWebhooksSupported: false,
           reconciliationSource: 'WANotifier Dashboard -> Analytics & Reports -> Notifications',
+          whatsappLeadNotificationsEnabled,
           telegramIntegrationStatus,
           telegramWebhookRouteImplemented: tgAvailability.webhookRouteImplemented,
           telegramWebhookRegistered: tgAvailability.webhookRegistered,
@@ -1875,6 +1898,7 @@ async function startServer() {
       const result = await reconcileOutboundWhatsAppJob(jobId, body.action, {
         providerMessageId: body.providerMessageId,
         telegramOperational: getTelegramProviderAvailability().deliveryAvailable,
+        whatsappOperational: isWhatsAppLeadNotificationsEnabled(),
       });
       if (!result.found) {
         res.status(404).json({ error: 'WhatsApp outbox job not found.' });

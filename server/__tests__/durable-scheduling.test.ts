@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
+
+const _origWaEnabled = process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED;
+before(() => {
+  process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED = 'true';
+});
+after(() => {
+  if (_origWaEnabled === undefined) delete process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED;
+  else process.env.WHATSAPP_LEAD_NOTIFICATIONS_ENABLED = _origWaEnabled;
+});
 import { runWhatsAppCronCycle } from '../cronJobs.ts';
 import { normalizePhoneKey, type QueryRunner } from '../db.ts';
 import { createWhatsAppService } from '../whatsapp.ts';
@@ -584,6 +593,7 @@ function createServiceHarness(
 
   const service = createWhatsAppService({
     getEnv: () => ({
+      WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
       WANOTIFIER_PAYLOAD_MODE: 'custom',
       WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/f',
       WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/n1',

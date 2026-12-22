@@ -175,6 +175,7 @@ describe('Opt-out suppression, fail-closed safety, timeout safety & secret redac
 
     const svc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_REMINDER_FINAL_LEAD_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-token',
       }),
       checkOptOut: async (phoneKey) => phoneKey === '9876543210',
@@ -211,6 +212,7 @@ describe('Opt-out suppression, fail-closed safety, timeout safety & secret redac
     let fetchCount = 0;
     const timeoutSvc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-xyz?key=topsecret',
       }),
       timeoutMs: 100,
@@ -238,6 +240,7 @@ describe('Opt-out suppression, fail-closed safety, timeout safety & secret redac
 
     const redactSvc = createWhatsAppService({
       getEnv: () => ({
+        WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
         WANOTIFIER_NUDGE_01_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/secret-xyz',
       }),
       maxAttempts: 1,
@@ -285,6 +288,7 @@ describe('WANotifier inbound STOP/START keyword handling & lead consent persiste
       express.raw({ type: '*/*', limit: '1mb' }),
       createWaNotifierWebhookHandler({
         getWebhookSecret: () => secret,
+        getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
         claimEvent: async ({ deliveryId }) => {
           if (seen.has(deliveryId)) return { claimed: false, existingStatus: 'processed' };
           seen.add(deliveryId);

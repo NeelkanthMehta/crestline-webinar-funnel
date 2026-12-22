@@ -410,7 +410,9 @@ Follows existing uppercase `PREFIX_PURPOSE` convention (matching `WANOTIFIER_*`,
 
 ### 8.2 Existing Production & Lead WhatsApp Variables
 
-- **`WHATSAPP_PROVIDER="aisensy"`** — **PRESERVED UNCHANGED** in `.env.example` and `render.yaml`.
+- **`WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` (default `"false"`, fail-closed):** Permanent global outbound kill switch for all 8 Lead WhatsApp workflows (`funnel_link_reply`, `crestline_nudge_01_gentle`, `crestline_nudge_02_interest`, `crestline_nudge_03_action`, `crestline_booking_confirmation_lead`, `crestline_reminder_booking`, `crestline_reminder_event_day`, `crestline_reminder_final_lead`). Only exact `"true"` enables outbound sending; absent, empty, false, whitespace-padded, malformed, or unrecognised values disable sending. **Warning:** deploying without setting `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED=true` disables all application-originated WhatsApp messaging. Keep `"false"` in staging; enable in production only after separate owner approval. Inbound consent/`STOP` processing, webhook signature checks, `confirm_sent` reconciliation, and Telegram DL notifications remain unaffected.
+- **`WEBINAR_GG_WEBHOOK_SECRET` (mandatory in `NODE_ENV=production`):** Raw-body HMAC-SHA256 signing secret for `POST /api/webinar-webhook`. Missing, empty, or whitespace-only values fail closed with HTTP `503` in production before any JSON parsing, DB mutation, booking change, notification scheduling, or external API call. When configured in any environment, missing or invalid signatures are rejected with HTTP `401`.
+- **`WHATSAPP_PROVIDER="aisensy"`** — **PERMANENTLY RETIRED** (removed from runtime).
 - **WANotifier Lead-only variables (retained target scope — 8 Phase 1 + optional 3 legacy):**
   - `WANOTIFIER_PAYLOAD_MODE`, `WANOTIFIER_RECIPIENT_PHONE_KEY`, `WANOTIFIER_WEBHOOK_SECRET`
   - `WANOTIFIER_FUNNEL_*`, `WANOTIFIER_NUDGE_01_*`, `WANOTIFIER_NUDGE_02_*`, `WANOTIFIER_NUDGE_03_*`, `WANOTIFIER_BOOKING_LEAD_*`, `WANOTIFIER_REMINDER_BOOKING_*`, `WANOTIFIER_REMINDER_EVENT_DAY_*`, `WANOTIFIER_REMINDER_FINAL_LEAD_*` (`_WEBHOOK_URL`, `_VAR_KEYS`, `_PARAM_COUNT`)
@@ -434,7 +436,7 @@ Follows existing uppercase `PREFIX_PURPOSE` convention (matching `WANOTIFIER_*`,
 | **Outbound `server/whatsapp.ts`** | `checkOptOut` + `checkConsent` | `whatsapp_message_logs` | Line 207-209: `checkOptOut` catches DB errors and **fails open (`return false`)**, whereas `checkConsent` fails closed (`allowed: false`)! Fix `checkOptOut` to **fail closed** (block send on DB error) so opted-out contacts cannot be messaged during DB blips. |
 | **Outbound `server/leadCapture.ts`** | Async fire-and-forget | `UNIQUE(job_key)` | Line 323-353 omits `downlineId: matchedSponsor.id` when dispatching `downline_lead_alert`! Fix so DL jobs/logs record `downline_id`. |
 | **Outbound `server/wanotifierWebhook.ts` (`funnel_link_reply`)** | Called via `notifyWhatsApp` directly | `webhook_events.recovery_payload` (retried by cron) | Bypasses `whatsapp_outbound_jobs` queue for initial send; consider aligning with outbox or documenting recovery behavior clearly. |
-| **`POST /api/webhooks/cal-id` & `POST /api/webinar-webhook`** | HMAC-SHA256 / shared secret | Job key idempotency per booking | Outside messaging provider migration; keep intact. (Note `cal-id` allows unsigned `PING` when no secret header present.) |
+| **`POST /api/webhooks/cal-id` & `POST /api/webinar-webhook`** | `cal-id`: HMAC-SHA256 / shared secret (`503` if unset in prod). `webinar-webhook`: HMAC-SHA256 over raw body (`x-webinar-signature` / `x-hub-signature-256`, optional `x-webinar-timestamp`), **fails closed `503` in `NODE_ENV=production` when `WEBINAR_GG_WEBHOOK_SECRET` is missing, empty, or whitespace-only**; `401` on missing/invalid signature when configured. | Job key idempotency per booking | Hardened (2026-12-22): `webinar-webhook` auth executes strictly before JSON parse, DB mutation, notification scheduling, or external API calls. |
 
 ---
 

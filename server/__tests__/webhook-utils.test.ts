@@ -43,6 +43,7 @@ describe('Shared webhookUtils helpers & AiSensy retirement guards', () => {
     try {
       const svc = createWhatsAppService({
         getEnv: () => ({
+          WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
           WANOTIFIER_API_KEY: 'test_api_key_placeholder_free',
         }),
         fetchImpl: (async () => {

@@ -341,7 +341,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
       serviceWindow: makeEvidence(),
       timeoutMs: 2_000,
       nowMs: BASE_NOW_MS,
-      env: { WANOTIFIER_API_KEY: TEST_API_KEY },
+      env: { WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true', WANOTIFIER_API_KEY: TEST_API_KEY },
       fetchImpl: (async (input, init) => {
         captured.push({
           url: String(input),
@@ -613,7 +613,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     let sendCalls = 0;
 
     const svc = createWhatsAppService({
-      getEnv: () => ({ WANOTIFIER_API_KEY: TEST_API_KEY }),
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true', WANOTIFIER_API_KEY: TEST_API_KEY }),
       getNowMs: () => clockMs,
       maxAttempts: 1,
       checkOptOut: async () => false,
@@ -633,6 +633,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
         void createWaNotifierWebhookHandler({
           getWebhookSecret: () => TEST_WEBHOOK_SECRET,
           getNowMs: () => clockMs,
+          getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
           claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
           claimLogicalMessageKey: (p, m, w) => claimLogicalInboundMessageKey(p, m, w, db.runner),
           acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
@@ -733,6 +734,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     clockMs = Date.parse('2026-12-23T09:59:59.999Z');
     const okRecovery = await recoverPendingWaNotifierWebhooks({
       getNowMs: () => clockMs,
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
       findRecoverableEvents: (p, l) => findRecoverableWebhookEvents(p, l, db.runner),
       claimRecoverableEvent: (id) => claimRecoverableWebhookEvent(id, db.runner),
       acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
@@ -823,6 +825,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     }) as typeof fetch;
 
     const envWithDeprecatedTemplate = {
+      WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true',
       WANOTIFIER_FUNNEL_WEBHOOK_URL: 'https://app.wanotifier.com/webhooks/retired-marketing-template',
       WANOTIFIER_FUNNEL_PARAM_COUNT: '2',
     };
@@ -974,7 +977,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
         serviceWindow: makeEvidence(),
         timeoutMs: 100,
         nowMs: BASE_NOW_MS,
-        env: { WANOTIFIER_API_KEY: TEST_API_KEY },
+        env: { WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true', WANOTIFIER_API_KEY: TEST_API_KEY },
         fetchImpl: s.fetchImpl,
       });
       assert.equal(res.state, s.expectedState, s.name);
@@ -990,7 +993,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     let calls = 0;
 
     const svc = createWhatsAppService({
-      getEnv: () => ({ WANOTIFIER_API_KEY: TEST_API_KEY }),
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true', WANOTIFIER_API_KEY: TEST_API_KEY }),
       getNowMs: () => clockMs,
       maxAttempts: 2,
       retryDelayMs: 10,
@@ -1090,7 +1093,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     let sendCalls = 0;
 
     const svc = createWhatsAppService({
-      getEnv: () => ({ WANOTIFIER_API_KEY: TEST_API_KEY }),
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true', WANOTIFIER_API_KEY: TEST_API_KEY }),
       getNowMs: () => clockMs,
       maxAttempts: 1,
       checkOptOut: async (pk) => db.optOuts.get(pk) === true,
@@ -1111,6 +1114,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
         void createWaNotifierWebhookHandler({
           getWebhookSecret: () => TEST_WEBHOOK_SECRET,
           getNowMs: () => clockMs,
+          getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
           claimEvent: (input) => claimDurableWebhookEvent(input, db.runner),
           claimLogicalMessageKey: (p, m, w) => claimLogicalInboundMessageKey(p, m, w, db.runner),
           acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
@@ -1212,6 +1216,7 @@ describe('Option A: WANotifier Messaging API Free-Form Session Reply', () => {
     clockMs = inboundMs + SERVICE_WINDOW_DURATION_MS;
     const recovery = await recoverPendingWaNotifierWebhooks({
       getNowMs: () => clockMs,
+      getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
       findRecoverableEvents: (p, l) => findRecoverableWebhookEvents(p, l, db.runner),
       claimRecoverableEvent: (id) => claimRecoverableWebhookEvent(id, db.runner),
       acquireDispatchFence: (id, input) => acquireWebhookDispatchFence(id, input, db.runner),
