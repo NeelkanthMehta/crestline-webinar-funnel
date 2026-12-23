@@ -22,7 +22,7 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
     assert.ok(source.includes('Rajiv Arvind Mehta'));
     assert.ok(source.includes('rajivmehta.forever@gmail.com'));
     assert.ok(source.includes('mailto:${CONTACT_EMAIL}'));
-    assert.ok(source.includes('22 December 2026'));
+    assert.ok(source.includes('23 December 2026'));
 
     // All 10 approved sections
     const expectedHeadings = [
@@ -41,9 +41,16 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
       assert.ok(source.includes(heading), `Missing heading: ${heading}`);
     }
 
-    // Fact-checked repository corrections
+    // Fact-checked repository corrections & final wording approvals
     assert.ok(source.includes('Your name, age, gender, mobile number, email address and location information'));
     assert.ok(source.includes('video playback, application hosting and database services'));
+    assert.ok(source.includes('a single relevant response'));
+    assert.ok(
+      source.includes(
+        'We review retention eligibility manually'
+      ) && source.includes('each month and perform controlled manual erasure of eligible live records.')
+    );
+    assert.equal(source.includes('Today, we conduct monthly manual retention'), false);
 
     // No retired providers or unverified automation/legal/operational claims
     assert.equal(/aisensy/i.test(source), false, 'Must not reference retired AiSensy');
@@ -59,7 +66,7 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
     assert.equal(/TODO|TBD|PLACEHOLDER|\[insert/i.test(source), false);
   });
 
-  it('enforces draft_pending_approval publication state, draft banner, and non-final date label', () => {
+  it('enforces approved_for_production publication state while preserving draft-state guards and pending effective date', () => {
     const source = readProjectFile('src/pages/PrivacyNotice.tsx');
 
     assert.match(
@@ -68,10 +75,12 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
     );
     assert.match(
       source,
-      /export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\s*'draft_pending_approval';/
+      /export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\s*'approved_for_production';/
     );
+    assert.ok(source.includes("const isDraft = PRIVACY_NOTICE_PUBLICATION_STATE !== 'approved_for_production';"));
+    assert.ok(source.includes('{isDraft && ('));
 
-    // Accessible draft banner distinguishing active controls vs planned/unimplemented controls
+    // Accessible draft banner remains guarded behind isDraft (suppressed in approved state)
     assert.ok(source.includes('role="status"'));
     assert.ok(source.includes('aria-live="polite"'));
     assert.ok(source.includes('Draft Privacy Notice — Pending Final Publication Approval'));
@@ -79,9 +88,11 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
     assert.ok(source.includes('Planned but not yet operational:'));
     assert.ok(source.includes('not live yet'));
 
-    // Policy approval date is NOT presented as the final effective date while in draft
+    // Draft date label preserved for draft mode; approved state shows approval date with pending effective date
     assert.ok(source.includes('Policy approval date (draft — not final effective date)'));
     assert.ok(source.includes('Do not treat the policy approval date below as a final'));
+    assert.ok(source.includes('Policy approval date'));
+    assert.ok(source.includes('Effective date pending production publication'));
     assert.equal(/>\s*Effective date\s*</i.test(source), false);
     assert.equal(/\b(?:is|now)\s+effective\b/i.test(source), false);
   });
@@ -97,14 +108,24 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
     assert.ok(source.includes('not an access control'));
   });
 
-  it('fails the standalone production publication-readiness check while in draft mode', () => {
+  it('passes the standalone production publication-readiness check in approved mode and fails closed on draft or misleading states', () => {
     const source = readProjectFile('src/pages/PrivacyNotice.tsx');
 
     const currentCheck = evaluatePrivacyNoticeReleaseReadiness(source);
-    assert.equal(currentCheck.ready, false);
-    assert.equal(currentCheck.publicationState, 'draft_pending_approval');
+    assert.equal(currentCheck.ready, true);
+    assert.equal(currentCheck.publicationState, 'approved_for_production');
+    assert.equal(currentCheck.errors.length, 0);
     assert.equal(currentCheck.enforcementMode, 'manual_standalone_gate');
-    assert.ok(currentCheck.errors.some((e) => e.includes('draft_pending_approval')));
+
+    // Simulated draft state must fail closed
+    const draftSource = source.replace(
+      "export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'approved_for_production';",
+      "export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'draft_pending_approval';"
+    );
+    const draftCheck = evaluatePrivacyNoticeReleaseReadiness(draftSource);
+    assert.equal(draftCheck.ready, false);
+    assert.equal(draftCheck.publicationState, 'draft_pending_approval');
+    assert.ok(draftCheck.errors.some((e) => e.includes('draft_pending_approval')));
 
     // Missing or invalid state must fail closed
     const missingCheck = evaluatePrivacyNoticeReleaseReadiness('export default function PrivacyNotice() {}');
@@ -112,34 +133,27 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
     assert.equal(missingCheck.publicationState, null);
 
     // Simulated misleading claim must fail even if marked approved_for_production
-    const misleadingApproved = source
-      .replace("'draft_pending_approval'", "'approved_for_production'")
-      .concat('\n// Permanent erasure is now live.\n');
+    const misleadingApproved = source.concat('\n// Permanent erasure is now live.\n');
     const misleadingCheck = evaluatePrivacyNoticeReleaseReadiness(misleadingApproved);
     assert.equal(misleadingCheck.ready, false);
     assert.ok(misleadingCheck.errors.some((e) => e.includes('falsely claims')));
 
-    // Simulated clean approved state passes
-    const cleanApproved = source.replace(
-      "export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'draft_pending_approval';",
-      "export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'approved_for_production';"
+    // Execute the actual standalone CLI gate and verify exit code 0 in approved status
+    const stdout = execFileSync(
+      process.execPath,
+      [path.join(ROOT, 'scripts/check-privacy-notice-release.ts')],
+      { cwd: ROOT, encoding: 'utf8' }
     );
-    const approvedCheck = evaluatePrivacyNoticeReleaseReadiness(cleanApproved);
-    assert.equal(approvedCheck.ready, true);
-    assert.equal(approvedCheck.publicationState, 'approved_for_production');
-
-    // Execute the actual standalone CLI gate and verify exit code 1 while draft
-    let exitCode = 0;
-    try {
-      execFileSync(
-        process.execPath,
-        [path.join(ROOT, 'scripts/check-privacy-notice-release.ts')],
-        { cwd: ROOT, stdio: 'pipe' }
-      );
-    } catch (err) {
-      exitCode = (err as { status?: number }).status ?? 1;
-    }
-    assert.equal(exitCode, 1, 'Standalone release gate must exit non-zero while in draft status');
+    const cliResult = JSON.parse(stdout) as {
+      ready: boolean;
+      publicationState: string;
+      errors: string[];
+      enforcementMode: string;
+    };
+    assert.equal(cliResult.ready, true);
+    assert.equal(cliResult.publicationState, 'approved_for_production');
+    assert.deepEqual(cliResult.errors, []);
+    assert.equal(cliResult.enforcementMode, 'manual_standalone_gate');
 
     // Confirm release gate is NOT hooked into vite build (normal dev/staging builds stay unblocked)
     const pkg = JSON.parse(readProjectFile('package.json')) as { scripts: Record<string, string> };

@@ -267,9 +267,15 @@ describe('Privacy Notice owner-approved branding & policy assertions', () => {
     assert.ok(source.includes('calendar-month and month-to-date'));
     assert.ok(source.includes('Uncontrolled'));
     assert.ok(source.includes('WANotifier contact deletion and post-unsubscribe'));
+    assert.ok(source.includes('23 December 2026'));
+    assert.ok(source.includes('a single relevant response'));
+    assert.ok(
+      source.includes('We review retention eligibility manually') &&
+        source.includes('each month and perform controlled manual erasure of eligible live records.')
+    );
     assert.equal(/Crestline/.test(source), false, 'Privacy Notice must use Wellness & Business Briefing');
     assert.equal(/Rajiv(?:'|&apos;)s Forever/.test(source), false);
-    assert.ok(source.includes("export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'draft_pending_approval';"));
+    assert.ok(source.includes("export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'approved_for_production';"));
   });
 });
 

@@ -1,19 +1,35 @@
 # Wellness & Business Briefing — Interim MVP Privacy Operations Runbook
 
-**Status:** **DRAFT FOR OWNER REVIEW (Interim MVP Procedure — Not Legal Advice)**  
+**Status:** **OWNER-APPROVED INTERIM RUNBOOK — LOCAL PUBLICATION READY (Not Legal Advice; Production Publication Pending)**
 **Public-Facing Brand:** Wellness & Business Briefing  
 **Business Structure:** Sole proprietorship  
 **Responsible Operator / Proprietor:** Rajiv Arvind Mehta  
 **Privacy Inbox & Request Management:** Managed directly by the proprietor (`rajivmehta.forever@gmail.com`)  
-**Date Updated:** 23 December 2026  
+**Date Updated:** 23 December 2026 (Milestone 2 Final Privacy Notice Publication-Readiness Checkpoint — Baseline `3802c368bfdf4ad654c5d61a746dadb57f426828`)
 
 > [!IMPORTANT]
 > **Purpose & Scope**
-> - This runbook defines practical interim procedures for operating the **Wellness & Business Briefing** production MVP responsibly while keeping approved owner decisions clear and deferring non-essential automation until post-production.
-> - **Target Retention Policy (Supersedes Earlier HMAC Suppression Proposal):** Complete deletion of eligible lead personal records after **90 days of inactivity**, **including historical consent and suppression records**, subject to applicable legal obligations and verified fresh-consent and external provider safeguards. **HMAC-SHA256 suppression is NOT approved for implementation.**
-> - **Do NOT treat complete deletion (including active suppression records) as operational today.** Interim `STOP` suppression safeguards remain mandatory until verified replacement safeguards and explicit owner approval exist.
+> - On **23 December 2026**, the owner formally approved this **interim Privacy Operations Runbook**, the **final revised Privacy Notice** (`src/pages/PrivacyNotice.tsx`, `PRIVACY_NOTICE_PUBLICATION_STATE = 'approved_for_production'`), all **8 interim privacy operational commitments**, all **11 Privacy Notice policy decisions**, and all **5 final publication approvals**.
+> - **Local Publication Readiness vs. Actual Production Publication:** The Privacy Notice records **23 December 2026** as the **final owner approval date** and passes local release-gate readiness. **Actual production publication has NOT yet occurred** — the effective date remains **pending actual production publication** (do not invent one), and no commit, push, merge, or deployment has been performed.
+> - **Not Legal Certification:** Owner approval establishes operational policies and procedures only; it does **not** constitute legal advice, regulatory certification, or confirmation of complete external provider deletion.
+> - **Target Retention Policy:** Complete deletion of eligible lead personal records after **90 days of inactivity**, **including historical consent and suppression records**, subject to applicable legal obligations, compliance holds, and verified replacement consent and external provider safeguards. **HMAC suppression is NOT approved and NOT required as a future implementation.**
+> - **Do NOT treat complete deletion (including active suppression records) as operational today.** Interim `STOP` suppression safeguards remain mandatory (`SUPPRESSION_DELETION_GATE_LOCKED = true`) until separately approved replacement safeguards are verified.
 > - **Do not treat database tables (`privacy_requests`, `privacy_holds`, `privacy_external_followups`, `privacy_audit_events`) as an operational privacy management console.** No `/api/admin/privacy/*` APIs or `/admin` Privacy tab exist today.
-> - **Staging erasure rehearsal is prepared (`scripts/rehearse-privacy-erasure-staging.ts`), NOT executed.** Do not execute any deletion queries against staging or production without separate explicit approval.
+> - **Accepted staging erasure rehearsal:** Run ID **`d10f98601339`** (`ep-cold-math-biqzbepv`, PostgreSQL `18.7`, direct non-pooled, `16/16` scenarios passed, rolled back, `0` external calls). The rehearsal does **not** prove complete deletion across external providers and does **not** authorise erasing production records.
+
+---
+
+## Approved Operational Service Commitments
+
+*Operational service commitments approved by the proprietor — **not** representations of statutory deadlines:*
+
+| Commitment | Approved Target | Applies To |
+| :--- | :--- | :--- |
+| Request acknowledgement | Within **2 working days** | Procedure 1 (all privacy & grievance emails) |
+| Verified consent withdrawal | **Immediately** | Procedure 3 (`STOP` / verified email withdrawal) |
+| Routine privacy request resolution | Aim within **30 calendar days** (or sooner where legally required) | Procedures 4, 6, 10 |
+| Retention eligibility review | **Monthly** | Procedure 5 (read-only review) |
+| Unresolved external provider requests | **Weekly** | Procedure 8 (WANotifier, Webinar.gg, Cal ID, Telegram DL follow-ups) |
 
 ---
 
@@ -52,9 +68,9 @@
 1. **Intake channel:** Direct all requests (access, correction, withdrawal, erasure, grievance) to `rajivmehta.forever@gmail.com`. Do **not** process personal-data disclosures via Downline Leader Telegram chats or casual WhatsApp forwards.
 2. **Assign a unique reference ID:** e.g., `PRIV-YYYYMMDD-001`.
 3. **Record request metadata (no unnecessary PII copies):** Maintain a restricted private log (owner password-protected sheet/folder or, with `[TECH-OP]`, a row in `privacy_requests` using `request_ref`, `request_type`, `status = 'identity_pending'`, `source = 'email'`, `notes_sanitized` containing **zero** raw phone/email/name).
-4. **Acknowledge receipt promptly** by email, citing `request_ref` and confirming that identity verification is required before disclosing, correcting, or deleting personal data. *(Owner must confirm target acknowledgement/resolution SLA in policy decisions.)*
-5. **Triage urgent `STOP` / withdrawal requests immediately** — execute Procedure 3 without delaying for full erasure review.
-6. **Never indefinitely postpone legitimate privacy requests.** Track every open request with a due date and named owner responsible until closed.
+4. **Acknowledge receipt within 2 working days** by email (operational service commitment, not a statutory deadline), citing `request_ref` and confirming that identity verification is required before disclosing, correcting, or deleting personal data.
+5. **Triage urgent `STOP` / verified withdrawal requests immediately** — execute Procedure 3 without delaying for full erasure review.
+6. **Aim to resolve routine privacy requests within 30 calendar days** (or sooner where legally required). Never indefinitely postpone legitimate privacy requests; track every open request with a due date and named owner responsible until closed.
 
 ---
 
@@ -161,7 +177,11 @@ New lead registrations are restricted to valid Indian mobile numbers (10 digits 
 
 ## Procedure 6 — Requests for Permanent Erasure (Feasibility & Safe Interim Procedure)
 
-**Support:** `[TECH-OP]` (feasible **with strict preconditions** for eligible records) · **`[CANNOT-SAFE]`** (for deleting an active `STOP` suppression key prior to Stage 3B HMAC)
+**Support:** `[TECH-OP]` (feasible **with strict preconditions** for eligible records) · **`[CANNOT-SAFE]`** (for deleting an active `STOP` suppression record while complete-deletion approval gates remain unresolved)
+
+> [!IMPORTANT]
+> **Preferred Operational Implementation (No Ad Hoc Deletion Queries):**
+> Use the shared controlled manual erasure procedure in [`server/privacyManualErasure.ts`](../server/privacyManualErasure.ts) (`executeControlledManualLeadErasure()` and `scanResidualPiiForLead()`) rather than writing ad hoc SQL deletion queries. It enforces `SUPPRESSION_DELETION_GATE_LOCKED = true`, advisory locking, hold checks across all scopes, sibling phone/session protection, legacy international collision blocking, in-flight job/webhook fence checks, interim `STOP` preservation, non-PII audit logging, and residual-PII scanning identically to the accepted staging rehearsal.
 
 ### 6A. Verified Database Dependency & Feasibility Assessment
 
@@ -204,7 +224,7 @@ Because production cron ticks, retry workers, inbound webhooks, and registration
 1. Confirm `identity_verified = TRUE` (Procedure 2) and written owner approval for the exact `request_ref` and `lead_id`.
 2. Run pre-check `SELECT` queries confirming: exact rows per table, zero active `privacy_holds`, zero `processing`/`uncertain_timeout`/`dispatch_started` rows, active suppression state, and whether any sibling `leads` rows share the phone or `session_id`.
 3. Confirm whether active `STOP` / suppression applies. **While complete-deletion approval gates (verified fresh-consent + WANotifier provider confirmation) remain unresolved, deleting an active suppression record is BLOCKED (`[CANNOT-SAFE]`).** Follow the interim suppression-preserving path (blank `raw_phone`, NULL `consent_text`, keep `is_opted_out = TRUE` / `suppressed = TRUE`) and inform the requester honestly.
-4. Execute the table cleanup steps in Section 6A order inside **one single `BEGIN ... COMMIT` transaction** with `SET LOCAL lock_timeout = '5000ms'` and `SET LOCAL statement_timeout = '30000ms'`. Re-verify zero unexpected row counts before `COMMIT` (otherwise `ROLLBACK`).
+4. Execute deletion strictly via `executeControlledManualLeadErasure()` inside **one single `BEGIN ... COMMIT` transaction** with `SET LOCAL lock_timeout = '5000ms'` and `SET LOCAL statement_timeout = '30000ms'` (rather than ad hoc SQL deletion queries), followed by `scanResidualPiiForLead()`. Re-verify zero unexpected row counts or residual-PII findings before `COMMIT` (otherwise `ROLLBACK`).
 5. Append a non-PII `privacy_audit_events` row (`event_type = 'erasure_completed'`, `actor_type = 'admin'`, `actor_ref = '<verified_operator_ref>'`, `outcome = 'local_erasure_completed'`, `details` containing integer table counts only — **never** name, phone, email, or raw payload).
 6. Proceed to **Procedure 8** (external provider follow-up) and **Procedure 10** (completion communication).
 
@@ -236,6 +256,8 @@ If a hold blocks erasure, inform the requester honestly that deletion is deferre
 Local database erasure **never** counts as deletion across external providers. After completing Procedure 6, track each applicable provider manually using `privacy_external_followups` status values:
 `local_erasure_completed` → `external_deletion_requested` → `external_deletion_confirmed` | `external_deletion_unavailable_or_unverified`.
 
+**Review cadence:** Review all unresolved external provider requests **weekly** (approved operational service commitment) until each provider is confirmed or documented as `external_deletion_unavailable_or_unverified`.
+
 | Provider | What May Be Stored | Required Manual Follow-Up | Honest Limitation |
 | :--- | :--- | :--- | :--- |
 | **WANotifier** | Phone, name, booking vars, tracked URLs, inbound messages | Search contact in WANotifier dashboard; delete contact/history (or keep **unsubscribed** if active `STOP` must remain blocked on provider side!) | Verify via WANotifier support; document retention of message logs |
@@ -243,7 +265,7 @@ Local database erasure **never** counts as deletion across external providers. A
 | **Telegram** | DL alerts (`downline_lead_alert`: name/age/city; `crestline_booking_confirmation_dl`: name/mobile/email/event/date/ref) | Only applicable if `TELEGRAM_DL_NOTIFICATIONS_ENABLED` was enabled and alert sent; notify assigned DL manually to delete chat copy/saved contact | Cannot recall or verify deletion on DL personal devices, forwards, or screenshots (`external_deletion_unavailable_or_unverified`) |
 | **Webinar.gg** | Name, email, phone, join token, attendance | Remove attendee manually in Webinar.gg dashboard or request support deletion | No deletion API in repository |
 | **Cal ID** | Name, email, phone (`notes`), ASL, Ref ID | Delete booking/contact in Cal ID dashboard; also check connected host calendar invites & email inbox | Automated deletion not implemented |
-| **Render** | Runtime logs (masked phones/IDs, potential sanitized errors) | No per-Lead log deletion | Expires per Render plan retention (`external_deletion_unavailable_or_unverified`) |
+| **Render** | Runtime logs (masked phones/IDs, potential sanitized errors) | No per-Lead log deletion | Expires per Render plan retention (`external_deletion_unavailable_or_unverified`). *(Note: `render.yaml` specifies `region: singapore`, but live deployed region must be confirmed in Render Dashboard.)* |
 | **NeonDB** | Backups, PITR, historical branches | Document expiry date per NeonDB plan | See Procedure 9 (`external_deletion_unavailable_or_unverified` until expiry) |
 
 *(AiSensy is permanently retired and excluded from all follow-up scope.)*
@@ -263,7 +285,9 @@ Local database erasure **never** counts as deletion across external providers. A
 **Required controls for any emergency disaster recovery restore:**
 1. **Isolated recovery environment:** Restore into a **separate, isolated NeonDB branch/environment** — never directly over live production traffic.
 2. **Disable all outbound messaging & ingress:** Keep `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"`, pause `/api/cron/run`, and keep inbound/public traffic disabled until reconciliation is verified.
-3. **Reconcile prior erasure and consent decisions:** Using the independent minimal offline/encrypted owner log maintained **outside** NeonDB (Procedure 10), re-apply every post-snapshot `STOP`/withdrawal suppression and every post-snapshot completed erasure before any restored data can be considered for production use. **If the external log is incomplete or reconciliation cannot be verified, DO NOT promote the restored data to production.**
+3. **Reconcile prior erasure and consent decisions:** Reconciliation requires an **independent recovery record outside NeonDB** containing sufficient **securely protected** information to identify and reconcile affected records, withdrawals, and erasures following a historical restoration. **Non-identifying request references alone may be insufficient for this purpose.** Any future recovery record containing identifying information must be **encrypted, access-restricted, minimised, and subject to an approved retention policy**.
+   - **Current status:** The independent recovery ledger has **not** been implemented or operationally verified.
+   - **Fail-closed rule:** Until a reliable reconciliation mechanism is available and verified, historical data must **not** be promoted into production if prior erasures and consent withdrawals cannot be reliably reconciled.
 4. **Explicit owner approval:** Written approval from **Rajiv Arvind Mehta** is mandatory before switching production traffic to reconciled data.
 5. **Retire stale restore branches/exports:** Delete temporary NeonDB restore branches and local SQL dumps once recovery or verification finishes. Never copy production Lead PII to laptops, shared drives, WhatsApp, or Telegram.
 
@@ -282,7 +306,7 @@ Local database erasure **never** counts as deletion across external providers. A
    - Suppression status verified (and mirrored in WANotifier if opted out).
    - Applicable external provider follow-ups logged with honest statuses (Procedure 8).
    - Zero Lead PII pasted into `privacy_audit_events.details` or `privacy_requests.notes_sanitized`.
-2. **Keep an independent minimal offline/external log outside NeonDB** (e.g., encrypted owner vault record of `request_ref`, request type, completion date, and non-identifying action taken) so post-snapshot emergency recovery (Procedure 9) has an audit reference outside NeonDB.
+2. **Independent recovery record limitation:** Maintain a restricted owner log outside NeonDB, recognising that non-identifying request references alone may be insufficient to reconcile historical backup restores (see Procedure 9). Any future recovery record holding identifying data must be encrypted, access-restricted, minimised, and governed by an approved retention policy; the independent recovery ledger is **not yet implemented or verified**.
 3. **Send completion reply** to the verified requester email stating clearly:
    - What was completed (access copy sent, fields corrected, consent withdrawn, eligible live records erased).
    - What was retained and why (e.g., minimum active `STOP` suppression key, compliance hold, non-identifying audit record).
@@ -294,40 +318,62 @@ Local database erasure **never** counts as deletion across external providers. A
 
 ## Production Cutover Prerequisite — Privacy Notice Release Gate
 
-`scripts/check-privacy-notice-release.ts` (`npm run privacy:check-release`) is a **manual standalone fail-closed gate** (not wired into `vite build` or Render auto-deploy). It must remain unchanged and fail-closed.
+`scripts/check-privacy-notice-release.ts` (`npm run privacy:check-release`) is a **mandatory manual standalone fail-closed gate** (not wired into `vite build` or Render auto-deploy). It must remain unchanged and fail-closed.
 
-Before changing `PRIVACY_NOTICE_PUBLICATION_STATE` from `'draft_pending_approval'` to `'approved_for_production'` in `src/pages/PrivacyNotice.tsx`:
-1. Owner reviews and formally approves the final wording in `src/pages/PrivacyNotice.tsx` (including resolving all open factual/legal questions listed in the completion report and checklist).
-2. Owner confirms `rajivmehta.forever@gmail.com` inbox is actively monitored and assigns response ownership + SLA.
-3. Owner confirms an authorised technical operator is available to execute `[TECH-OP]` procedures (Procedures 3B, 4, 5, 6, 7, 8, 10) within committed SLAs.
-4. Owner formally approves this interim runbook (`docs/mvp-privacy-operations-runbook.md`), including the prohibition on uncontrolled backup restores.
-5. Owner confirms whether `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED` remain `"false"` at initial launch (or completes separate outbound messaging readiness checks first).
-6. Run `npm run privacy:check-release` and confirm exit code `0` (`ready: true`).
-7. Re-run `npm run lint`, `npm run build`, and focused browser verification of `/privacy` (banner removed, `noindex` removed, footer reads `Privacy Notice`).
+**Local Publication-Readiness Status (23 December 2026):**
+- Owner granted all **5 final publication approvals** on **23 December 2026** (covering final revised Privacy Notice wording, runbook approval, `rajivmehta.forever@gmail.com` monitoring ownership, authorised technical operator availability, and outbound kill-switch launch posture).
+- `PRIVACY_NOTICE_PUBLICATION_STATE` is set to `'approved_for_production'` in `src/pages/PrivacyNotice.tsx`, with policy approval date **23 December 2026** and effective date **pending actual production publication**.
+- **Distinction:** Local publication readiness is **complete** (`npm run privacy:check-release` exits `0`, `ready: true`), but **actual production publication has NOT yet occurred** (pending explicit authorisation to commit, push, merge, and deploy).
+
+**Mandatory Manual Steps Before Actual Production Publication / Cutover:**
+1. Confirm `npm run privacy:check-release` exits `0` (`ready: true`, `publicationState: approved_for_production`, zero errors).
+2. Confirm `npm run lint`, `npm run build`, and focused browser verification of `/privacy` (draft banner removed, draft headings removed, draft `noindex, nofollow` directive removed, footer reads `Privacy Notice`, approval date `23 December 2026`, effective date pending production publication).
+3. Keep `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED` at `"false"` until mandatory pre-activation WhatsApp backlog inspection, safe suppression verification, and separate owner activation approval are completed.
+4. Confirm deployed Render region in Render Dashboard (general cross-border disclosure retained until verified), production secrets, and pre-migration NeonDB snapshot.
 
 ---
 
-## Staging Erasure Rehearsal Preparation & Enforceable Quiescence Procedure (NOT Executed)
+## Accepted Staging Erasure Rehearsal Evidence (Completed — Rollback-Only)
 
-A rollback-only, synthetic-data rehearsal is prepared in [`server/privacyErasureRehearsal.ts`](../server/privacyErasureRehearsal.ts) and [`scripts/rehearse-privacy-erasure-staging.ts`](../scripts/rehearse-privacy-erasure-staging.ts) (`npm run db:privacy:staging:rehearse`). It calls the **exact shared operational erasure procedure** in [`server/privacyManualErasure.ts`](../server/privacyManualErasure.ts) (`executeControlledManualLeadErasure()` and `scanResidualPiiForLead()`).
+The rollback-only synthetic-data erasure rehearsal ([`server/privacyErasureRehearsal.ts`](../server/privacyErasureRehearsal.ts) / [`scripts/rehearse-privacy-erasure-staging.ts`](../scripts/rehearse-privacy-erasure-staging.ts)), calling the shared operational procedure in [`server/privacyManualErasure.ts`](../server/privacyManualErasure.ts), was **executed and accepted on staging**:
+
+| Evidence Field | Accepted Value |
+| :--- | :--- |
+| Run ID | `d10f98601339` |
+| Staging Endpoint | `ep-cold-math-biqzbepv` |
+| Connection Type | Direct, non-pooled staging connection |
+| PostgreSQL Version | `18.7` |
+| Preflight | Passed |
+| Database Quiescence | Verified |
+| Scenarios | **16 / 16 passed** |
+| Transaction Outcome | **Rolled back successfully** |
+| External Calls Made | **`0`** |
+| Residual PII Findings | **None reported by the rehearsal** |
+| Suppression Deletion Gate | Remained locked (`SUPPRESSION_DELETION_GATE_LOCKED = true`) |
+| Render Staging Handling | Temporarily suspended during rehearsal, subsequently resumed |
+| Production DB Impact | None (no production database changes occurred) |
+| Non-Transactional Side Effect | PostgreSQL `SERIAL` sequence gaps may occur (sequences are non-transactional and are not reset) |
+
+> [!WARNING]
+> **Scope Boundary of Rehearsal Evidence:** This accepted rehearsal verifies the local PostgreSQL dependency-cleanup, fail-closed safety guards, suppression preservation, and rollback behaviour **on staging only**. It does **not** prove complete deletion across external providers (WANotifier, Meta, Telegram DL devices, Webinar.gg, Cal ID, Render logs, NeonDB backups) and does **not** authorise erasing any production records.
+
+### Enforceable Quiescence Procedure (Reference for Any Future Rehearsal or Approved Live Erasure)
 
 > [!CAUTION]
 > **Why Env Flags Alone Are NOT Sufficient Quiescence**
 > Setting `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"`, and omitting `CRON_SECRET` are **necessary** safeguards, but they do **NOT** stop inbound HTTP requests, `/api/lead`, `/api/webhooks/wanotifier`, `/api/webhooks/cal-id`, `/api/webinar-webhook`, or Render auto-wake on free-tier web services.
 
-**Exact enforceable Render staging quiescence sequence (required before rehearsal execution):**
-1. **Pause external schedulers/triggers (if any):** Ensure no external cron service pings staging `/api/cron/run`.
-2. **Suspend the Render staging web service:** In **Render Dashboard -> `<staging-service>` -> Settings -> Suspend Service** (explicit suspension prevents incoming HTTP requests, webhooks, and free-tier auto-wake from hitting Node). *Verify staging public `/api/health` returns suspended/unavailable.*
-3. **Verify zero in-flight webhooks/jobs & zero concurrent DB writers:** Confirm `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED !== "true"` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED !== "true"` in your shell. When `npm run db:privacy:staging:rehearse` starts, `verifyDatabaseQuiescence()` automatically queries live `pg_stat_activity` (rejecting any other `active` / `idle in transaction` / `idle in transaction (aborted)` backend on `current_database()`) and rejects any pre-existing `processing`/`uncertain_timeout` job or `received`/`processing`/`dispatch_started` webhook.
-4. **Execute rollback-only rehearsal** using explicit `STAGING_DATABASE_URL`, `DATABASE_URL`, `EXPECTED_STAGING_ENDPOINT_ID`, `PRODUCTION_DATABASE_ENDPOINT_ID`, and `ALLOW_PRIVACY_ERASURE_STAGING_REHEARSAL=true`.
-5. **Review JSON report:** Confirm `preflightPassed: true`, `quiescenceVerified: true`, `rolledBack: true`, `externalCallsMade: 0`, `residualPiiFindings: []`, and `passed: true`.
-6. **Resume Render staging web service** only after confirming rollback completed and unsetting `ALLOW_PRIVACY_ERASURE_STAGING_REHEARSAL`.
-
-**Honest infrastructure limitation:** `pg_stat_activity` confirms staging is quiet at the instant the rehearsal starts, not across the entire network perimeter — therefore **suspending the Render staging web service** (Step 2) is the mandatory enforceable isolation step. *(No Render service was suspended during preparation.)*
+1. **Pause external schedulers/triggers (if any):** Ensure no external cron service pings `/api/cron/run`.
+2. **Suspend the target Render web service:** In **Render Dashboard -> `<service>` -> Settings -> Suspend Service** (prevents inbound HTTP requests, webhooks, and free-tier auto-wake from hitting Node). Verify `/api/health` is unreachable.
+3. **Verify zero in-flight webhooks/jobs & zero concurrent DB writers:** Confirm `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED !== "true"` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED !== "true"`, and verify zero active/idle-in-transaction `pg_stat_activity` sessions and zero `processing`/`uncertain_timeout`/`dispatch_started` rows.
+4. **Execute strictly via `server/privacyManualErasure.ts`** (or `npm run db:privacy:staging:rehearse` for staging rollback-only rehearsal).
+5. **Review JSON report:** Confirm `preflightPassed: true`, `quiescenceVerified: true`, `rolledBack: true` (for rehearsals), `externalCallsMade: 0`, `residualPiiFindings: []`, and `passed: true`.
+6. **Resume Render web service** only after completion/rollback confirmation and unsetting any temporary approval flag.
 
 ## Deferred Post-Production Items
 
-- **Complete-deletion suppression removal gate:** Deleting active `STOP` suppression records after 90 days of inactivity remains blocked (`SUPPRESSION_DELETION_GATE_LOCKED = true`) pending verified fresh-consent and WANotifier provider confirmation (no HMAC suppression implemented).
+- **Complete-deletion suppression removal gate:** Deleting active `STOP` suppression records after 90 days of inactivity remains blocked (`SUPPRESSION_DELETION_GATE_LOCKED = true`) pending verified replacement consent and WANotifier provider safeguards. *(No HMAC suppression implementation is planned or required.)*
+- **Independent recovery ledger:** Not yet implemented or operationally verified (see Procedure 9).
 - **Monthly reporting & rollup tables:** Owner approved restricting dashboard reporting to **calendar-month** and **month-to-date** statistics only (no quarterly, annual, QTD, or YTD reporting). Preserving genuinely non-identifying monthly aggregate statistics independently of deleted lead profiles is deferred post-production.
-- **Automated retention/privacy tooling:** Automated deletion scheduler, shared cross-subsystem advisory locks, `/api/admin/privacy/*` APIs, `/admin` Privacy UI, sanitized backup automation, and independent restoration ledger remain deferred post-production.
-- **Administrator authentication (hardened single-admin model):** Owner approved retaining the **single administrator authentication mechanism** (no named admin accounts, RBAC, or step-up authentication). Implemented hardening in `server/auth.ts` & `server.ts`: mandatory `SESSION_SECRET` (`>= 32` non-trivial chars; fail closed in production), `ADMIN_PASSCODE` (`>= 12` non-trivial chars), bounded `trust proxy = 1` on Render, per-IP + global concurrency-safe rate limiting on login & setup (`429` + `Retry-After`), `4h` token TTL, and `POST /api/admin/auth/logout` `jti` revocation. *(Limitation without schema change: rate-limit and revocation maps live in single-instance process memory and reset on restart/redeploy.)*
+- **Automated retention/privacy tooling:** Automated deletion scheduler, shared cross-subsystem advisory locks, `/api/admin/privacy/*` APIs, `/admin` Privacy UI, and sanitized backup automation remain deferred post-production.
+- **Administrator authentication (hardened single-admin model):** Retained by owner decision (no named admin accounts, RBAC, or step-up authentication). Implemented hardening in `server/auth.ts` & `server.ts`: mandatory `SESSION_SECRET` (`>= 32` non-trivial chars; fail closed in production), `ADMIN_PASSCODE` (`>= 12` non-trivial chars), bounded `trust proxy = 1` on Render, per-IP + global concurrency-safe rate limiting on login & setup (`429` + `Retry-After`), `4h` token TTL, and `POST /api/admin/auth/logout` `jti` revocation. Further live rate-limiting testing is deferred by owner decision. *(Limitation without schema change: rate-limit and revocation maps live in single-instance process memory and reset on restart/redeploy.)*
