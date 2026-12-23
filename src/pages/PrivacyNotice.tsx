@@ -207,9 +207,17 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               1. About this notice
             </h2>
             <p>
-              This Privacy Notice explains how Crestline collects, uses, stores and protects
-              personal information when you enquire about our business opportunity, access our
-              introductory information, register for a webinar or schedule a personal consultation.
+              This Privacy Notice explains how Crestline (operated by {OPERATOR_NAME}, also
+              presented on this site as Rajiv&apos;s Forever) collects, uses, stores, shares and
+              protects personal information when you enquire about our business opportunity, watch
+              our introductory orientation video, register for a webinar or schedule a personal
+              consultation.
+            </p>
+            <p>
+              This notice describes our current minimum viable product (MVP) practices accurately.
+              Where longer-term privacy automation or advanced administrative tools remain planned
+              for future releases, this notice states how those obligations are handled manually in
+              the interim.
             </p>
           </section>
 
@@ -224,13 +232,37 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             <ul className="list-disc pl-5 space-y-1.5">
               <li>
                 Your name, age, gender, mobile number, email address and location information that
-                you provide.
+                you provide in our registration form.
               </li>
-              <li>Referral information associated with your enquiry.</li>
-              <li>Webinar registration, appointment and participation information.</li>
-              <li>Communication preferences and WhatsApp consent records.</li>
-              <li>Relevant communication history and message delivery information.</li>
-              <li>Technical information necessary to operate and secure our services.</li>
+              <li>
+                Referral and attribution information associated with your enquiry (such as a sponsor
+                or 12-digit member reference code, referral phone number when present, and campaign
+                UTM parameters carried in the link you opened).
+              </li>
+              <li>
+                Webinar registration, appointment booking and participation information (including
+                notes passed to a personal 1-on-1 booking link such as your reference code, phone
+                number, and age/gender/location summary, plus session attendance status and watch
+                duration when reported).
+              </li>
+              <li>
+                Video playback and funnel interaction telemetry (a temporary session identifier,
+                page visit, video progress milestones, unlock and booking-click timing, browser
+                environment category, and a truncated browser user-agent string).
+              </li>
+              <li>
+                Communication preferences, WhatsApp consent records (your choice, timestamp,
+                collection source, notice version and exact consent wording shown), opt-out and
+                suppression records, and message attempt, delivery or error information.
+              </li>
+              <li>
+                Temporary browser storage (<code>sessionStorage</code>) kept on your own device to
+                preserve your session ID, referral context, name and email during your visit.
+              </li>
+              <li>
+                Technical and webhook records necessary to operate, deduplicate and secure our
+                services.
+              </li>
             </ul>
           </section>
 
@@ -243,15 +275,23 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             </h2>
             <p>We use your personal information to:</p>
             <ul className="list-disc pl-5 space-y-1.5">
-              <li>Respond to your enquiries.</li>
-              <li>Provide access to introductory business information.</li>
-              <li>Facilitate webinar registrations and personal consultations.</li>
+              <li>Respond to your enquiries and provide requested funnel links.</li>
+              <li>Provide access to the introductory orientation video and business information.</li>
+              <li>Facilitate webinar registrations and personal 1-on-1 consultations.</li>
               <li>
-                Send relevant confirmations, reminders and follow-up communications, subject to your
-                communication preferences.
+                Send relevant confirmations, reminders and optional follow-up communications,
+                subject to your communication preferences and active suppression status.
               </li>
-              <li>Attribute enquiries to the appropriate referral partner.</li>
-              <li>Maintain service security, consent records and compliance information.</li>
+              <li>
+                Attribute enquiries to the appropriate referral partner (Downline Leader) through
+                referral links or configured assignment rules (round-robin, city match or
+                post-webinar hold).
+              </li>
+              <li>Measure funnel conversion, video engagement and campaign performance.</li>
+              <li>
+                Maintain service security, webhook verification, deduplication, consent evidence,
+                opt-out suppression and compliance records.
+              </li>
             </ul>
           </section>
 
@@ -263,23 +303,46 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               4. WhatsApp communications
             </h2>
             <p>
-              When you initiate a WhatsApp enquiry, we may send a relevant response within the
-              applicable 24-hour conversation window.
+              When you initiate a WhatsApp enquiry, we may send a single relevant response
+              (including your requested registration link) within the applicable 24-hour customer
+              service window, provided you have not opted out, been suppressed or previously
+              declined WhatsApp communications.
             </p>
             <p>
               Initiating an enquiry does not automatically constitute consent to receive subsequent
-              marketing communications.
+              automated or marketing communications.
             </p>
             <p>
-              Where we request your consent for automated WhatsApp communications, providing that
-              consent is voluntary.
+              On our web registration form, consent for automated WhatsApp communications is
+              voluntary and unchecked by default. You may complete registration, watch the briefing
+              video and book a session without opting in to automated WhatsApp messages.
             </p>
             <p>
-              You may withdraw your WhatsApp communication consent at any time by replying STOP.
+              Where you explicitly opt in, automated WhatsApp communications may include webinar
+              access details, booking confirmations (including genuine reschedules), session
+              reminders (morning reminders ahead of the session and a final 60-minute reminder),
+              and up to 3 follow-up messages if you have not yet booked.
             </p>
             <p>
-              Re-registering for a webinar or submitting another enquiry does not automatically
-              reinstate previously withdrawn consent.
+              You may withdraw your WhatsApp communication consent at any time by replying{' '}
+              <strong>STOP</strong> (or supported keywords such as <code>UNSUBSCRIBE</code>,{' '}
+              <code>STOPALL</code>, <code>CANCEL</code>, <code>END</code> or <code>QUIT</code>).
+              You may also email our privacy contact to request suppression. Valid opt-outs are
+              recorded immediately and cancel pending automated Lead WhatsApp messages.
+            </p>
+            <p>
+              Re-registering for a webinar or submitting another web enquiry does not automatically
+              reinstate previously withdrawn WhatsApp consent. Under our current MVP, lifting a
+              prior WhatsApp <code>STOP</code> suppression requires an explicit inbound WhatsApp
+              keyword (such as <code>START</code>, <code>RESTART</code>, <code>UNSTOP</code> or{' '}
+              <code>SUBSCRIBE</code>) sent from that WhatsApp number.
+            </p>
+            <p>
+              Our current automated WhatsApp messaging and phone-key suppression matching support
+              Indian 10-digit mobile formats (with or without <code>0</code> / <code>91</code>{' '}
+              prefixes). If you registered using an international non-Indian number and wish to
+              withdraw consent or exercise a privacy right, please email our privacy contact
+              directly.
             </p>
           </section>
 
@@ -291,13 +354,101 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               5. Information sharing and service providers
             </h2>
             <p>
-              We may share information necessary to provide our services with authorised referral
-              partners and third-party service providers supporting messaging, webinar registration,
+              We may share relevant information with assigned referral partners (Downline Leaders)
+              and third-party service providers supporting messaging, webinar registration,
               appointment scheduling, video playback, application hosting and database services.
             </p>
+            <h3 className="text-base font-bold text-[var(--color-text-primary)] pt-1">
+              Referral partners (Downline Leaders)
+            </h3>
             <p>
-              Information sharing is limited to relevant operational, service delivery, security and
-              compliance purposes.
+              If your enquiry is matched to a referral partner via a sponsor link, referral phone
+              number or configured fallback routing rule, relevant details may be shared with that
+              assigned partner strictly for enquiry follow-up and session coordination:
+            </p>
+            <ul className="list-disc pl-5 space-y-1.5">
+              <li>
+                For referral-locked enquiries: your name, age and city/location (no phone or email
+                in the initial alert).
+              </li>
+              <li>
+                For confirmed 1-on-1 consultations or webinar registrations: your name, mobile
+                number, email address, session name, date/time and booking reference.
+              </li>
+              <li>
+                Pre-session reminders sent to partners contain only the date, time, participant count
+                and session link without individual participant contact details.
+              </li>
+            </ul>
+            <p>
+              Downline Leader alerts are isolated from Lead WhatsApp messaging and designed to use
+              private 1-to-1 Telegram chats. Outbound partner Telegram alerts are controlled by an
+              operator switch and stay off unless explicitly enabled.
+            </p>
+            <h3 className="text-base font-bold text-[var(--color-text-primary)] pt-1">
+              Third-party service providers
+            </h3>
+            <ul className="list-disc pl-5 space-y-1.5">
+              <li>
+                <strong>WANotifier:</strong> Lead and inbound WhatsApp messaging delivery, contact
+                subscription status and inbound webhook forwarding.
+              </li>
+              <li>
+                <strong>Meta / WhatsApp:</strong> Underlying WhatsApp messaging network transporting
+                messages and enforcing platform policies.
+              </li>
+              <li>
+                <strong>Telegram:</strong> Private 1-to-1 messaging platform used exclusively for
+                Downline Leader operational alerts (isolated from Lead WhatsApp; outbound sending
+                subject to operator enablement).
+              </li>
+              <li>
+                <strong>Webinar.gg:</strong> Live group webinar scheduling, attendee registration,
+                invite emails, join links and attendance webhooks.
+              </li>
+              <li>
+                <strong>Cal ID:</strong> Personal 1-on-1 consultation scheduling, booking webhooks
+                and connected host calendar or email notifications configured on that platform.
+              </li>
+              <li>
+                <strong>Render:</strong> Cloud web application hosting (configured in Singapore) and
+                standard runtime logs.
+              </li>
+              <li>
+                <strong>NeonDB (PostgreSQL):</strong> Managed relational database storage, snapshots
+                and backups.
+              </li>
+              <li>
+                <strong>YouTube (Google) &amp; Google Fonts:</strong> Client-side embedded video
+                playback during Step 2 and web font loading in your browser.
+              </li>
+              <li>
+                <strong>Google Calendar:</strong> Optional user-initiated link when you click
+                &ldquo;Add to Google Calendar&rdquo; after webinar registration.
+              </li>
+            </ul>
+            <h3 className="text-base font-bold text-[var(--color-text-primary)] pt-1">
+              Cross-border processing
+            </h3>
+            <p>
+              Our application hosting is configured in Render&apos;s Singapore region. Several
+              third-party service providers listed above (including database, messaging, webinar,
+              scheduling, video playback and Google services) may process, route or store personal
+              information on servers located outside India, subject to each provider&apos;s own
+              infrastructure and privacy terms.
+            </p>
+            <h3 className="text-base font-bold text-[var(--color-text-primary)] pt-1">
+              External provider and recipient-device limitations
+            </h3>
+            <p>
+              We do not control automated deletion inside third-party providers or on personal
+              devices. Messages already delivered on WhatsApp or Telegram cannot be recalled, and
+              erasing data from our primary database does not automatically remove copies held by
+              WANotifier, Meta, Telegram, Webinar.gg, Cal ID, Render logs, NeonDB snapshots, or
+              already delivered to a Downline Leader&apos;s device (including saved contacts,
+              forwards or screenshots). Where applicable, we track manual follow-up requests with
+              external providers or partners and will tell you clearly where external deletion
+              cannot be independently confirmed.
             </p>
           </section>
 
@@ -308,24 +459,46 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             >
               6. Data retention
             </h2>
+            <p>Our target standard retention periods are:</p>
+            <ul className="list-disc pl-5 space-y-1.5">
+              <li>
+                <strong>Inactive Lead information:</strong> 90 days after the last recorded
+                meaningful interaction (such as registration, genuine video progress, booking,
+                attendance or a genuine inbound WhatsApp enquiry).
+              </li>
+              <li>
+                <strong>Webinar registration information:</strong> 90 days after the event date,
+                unless still needed for an active relationship or legitimate exception.
+              </li>
+              <li>
+                <strong>Messaging, delivery and eligible terminal job records:</strong> 90 days.
+              </li>
+              <li>
+                <strong>Resolved raw webhook records:</strong> 30 days after resolution, subject to
+                audit, replay-protection and reconciliation requirements.
+              </li>
+            </ul>
             <p>
-              Our approved standard retention policy for inactive Lead information is 90 days after
-              the last meaningful interaction.
+              <strong>Interim MVP practice:</strong> Automated retention scheduling and self-service
+              deletion tools are not enabled in this MVP. Retention reviews and removal of eligible
+              records are performed manually by the operator (with assistance from an authorised
+              technical operator where database changes are required). Legacy Lead records lacking a
+              reliable meaningful-interaction timestamp are kept for manual review rather than
+              guessed or discarded blindly.
             </p>
             <p>
-              Webinar registration information is generally subject to a 90-day retention period
-              after the event unless it remains necessary for an active relationship or another
-              legitimate retention requirement.
+              <strong>Legal and operational exceptions:</strong> Certain records may be retained
+              longer where necessary to honour an active opt-out or suppression instruction,
+              demonstrate valid consent or withdrawal history, manage an active consultation or
+              relationship, resolve complaints or disputes, prevent duplicate message delivery,
+              reconcile uncertain sends, or comply with applicable statutory and legal obligations.
             </p>
             <p>
-              Messaging and delivery records are generally subject to a 90-day retention period. Raw
-              webhook records are generally subject to a 30-day retention period after resolution,
-              subject to necessary audit and reconciliation requirements.
-            </p>
-            <p>
-              Certain records may be retained for longer where necessary to demonstrate consent,
-              resolve complaints, prevent unwanted communications or fulfil applicable statutory and
-              compliance obligations.
+              <strong>Current suppression storage note:</strong> While an active WhatsApp opt-out
+              or suppression instruction applies, the current MVP retains the minimum phone-number
+              suppression key inside our restricted database so unwanted messages remain blocked.
+              Keyed cryptographic suppression (HMAC-SHA256) is planned for a later release and is not
+              yet operational.
             </p>
           </section>
 
@@ -338,17 +511,46 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             </h2>
             <p>Subject to applicable law, you may request:</p>
             <ul className="list-disc pl-5 space-y-1.5">
-              <li>Information about the personal data we hold about you.</li>
-              <li>Correction or updating of inaccurate information.</li>
-              <li>Withdrawal of communication consent.</li>
+              <li>Access to information about the personal data we hold about you.</li>
+              <li>Correction or updating of inaccurate personal information.</li>
+              <li>Withdrawal of your communication consent (including WhatsApp opt-out).</li>
               <li>Erasure of personal information that is no longer required.</li>
-              <li>Resolution of privacy-related concerns.</li>
+              <li>Resolution of privacy-related concerns or grievances.</li>
             </ul>
-            <p>Requests may be submitted to our designated privacy contact.</p>
             <p>
-              We may verify your identity before processing a request. Where information must be
-              retained for statutory, compliance or essential suppression purposes, we may retain
-              the minimum information necessary for those purposes.
+              All privacy and grievance requests may be emailed to{' '}
+              <a
+                href={`mailto:${CONTACT_EMAIL}`}
+                className="font-semibold text-[var(--color-accent-teal)] hover:text-[var(--color-text-primary)] underline underline-offset-4 break-all rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 transition-colors duration-150"
+              >
+                {CONTACT_EMAIL}
+              </a>
+              . To help us locate your record, please include your name, the mobile number or email
+              address used during registration, the type of request, and any booking or reference
+              code.
+            </p>
+            <p>
+              <strong>Identity verification:</strong> Before disclosing, correcting or erasing
+              personal information, we may ask you to complete reasonable identity verification to
+              prevent unauthorised access or third-party misuse.
+            </p>
+            <p>
+              <strong>How requests are processed in the MVP:</strong> Access, correction, withdrawal
+              and erasure requests are processed manually under our interim privacy operations
+              procedure. Where a verified erasure request applies to eligible live records without
+              an active hold or legal exception, an authorised technical operator can remove those
+              eligible records from our primary database while preserving any minimum suppression
+              record needed to honour an active opt-out, essential non-personal replay-prevention
+              metadata, and required compliance or audit records.
+            </p>
+            <p>
+              If you ask us to delete even an active WhatsApp suppression key before keyed
+              cryptographic suppression is introduced, we will explain the trade-off because
+              removing that key would remove our ability to keep blocking unwanted automated
+              WhatsApp messages to that number. Separate automated non-identifying aggregate
+              reporting and an independent backup-restoration ledger are not yet implemented in this
+              MVP; historical NeonDB backups and snapshots expire or are retired under platform
+              backup retention rather than being rewritten on live deletion.
             </p>
           </section>
 
@@ -360,8 +562,18 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               8. Data security
             </h2>
             <p>
-              We take reasonable technical and organisational measures to protect personal
-              information against unauthorised access, disclosure, alteration and loss.
+              We apply reasonable technical and organisational safeguards to protect personal
+              information against unauthorised access, disclosure, alteration and loss, including
+              encrypted HTTPS transport, server-side secret storage, cryptographic verification of
+              supported inbound webhooks, fail-closed messaging kill switches, role-isolated Lead
+              WhatsApp and Downline Leader Telegram channels, and authenticated administrator access
+              held strictly in browser memory.
+            </p>
+            <p>
+              No internet-connected service or third-party platform can guarantee absolute
+              security. In our MVP release, administrator access uses a protected shared passcode
+              rather than individual named administrator accounts or step-up re-authentication,
+              which remain planned post-launch enhancements.
             </p>
           </section>
 
@@ -373,8 +585,10 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               9. Changes to this notice
             </h2>
             <p>
-              We may update this Privacy Notice to reflect changes in our services, data handling
-              practices or applicable legal requirements.
+              We may update this Privacy Notice to reflect changes in our MVP or post-launch
+              privacy tooling, third-party service providers, data handling practices or applicable
+              legal requirements. Material changes will be published on this page with an updated
+              approval or effective date once approved for publication.
             </p>
           </section>
 
@@ -390,11 +604,14 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               10. Contact us
             </h2>
             <p>
-              For privacy-related enquiries, correction requests, erasure requests or grievances,
-              please contact:
+              For privacy-related enquiries, access or correction requests, consent withdrawal,
+              erasure requests or grievances, please contact:
             </p>
             <address className="not-italic border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] rounded-none p-4 space-y-1 text-sm text-[var(--color-text-primary)]">
               <p className="font-bold">{OPERATOR_NAME}</p>
+              <p className="text-xs text-[var(--color-text-secondary)]">
+                Responsible operator — Crestline (Rajiv&apos;s Forever)
+              </p>
               <p>
                 Email:{' '}
                 <a
@@ -405,6 +622,10 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
                 </a>
               </p>
             </address>
+            <p className="text-xs text-[var(--color-text-muted)]">
+              This Privacy Notice is provided for operational transparency and does not constitute
+              legal advice.
+            </p>
           </section>
         </div>
       </article>

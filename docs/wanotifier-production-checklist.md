@@ -3,10 +3,10 @@
 **Application:** `crestline-webinar-funnel` (Render + NeonDB PostgreSQL)  
 **Target Architecture:** WANotifier Advanced (exclusive Lead WhatsApp) + Crestline Telegram Bot (exclusive DL channel, bot pending Phase 3)  
 **AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER`, no AiSensy adapter/webhook/rollback). *(Any currently live Render deployment on an older commit may still depend on AiSensy until separate cutover.)*  
-**Date Updated:** 2026-12-22 (Approved Consent/Privacy Policy Decisions CP-01–CP-05 Recorded)
+**Date Updated:** 2026-12-23 (MVP Privacy Closure — Interim Runbook & Deferred Stages 3B–3E Separated)
 
 > [!IMPORTANT]
-> **Mocked automated tests passing does NOT make this migration production-ready.** Live cutover remains blocked until **Phase 3 Telegram DL bot implementation**, Section C (Account-Side Evidence & Owner Setup), and Section D (Live Account Verification + real PostgreSQL staging tests) all pass. See [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
+> **Mocked automated tests passing does NOT make this migration production-ready.** Distinguish carefully between **Mandatory MVP Production Requirements**, **Interim MVP Safeguards**, **Deferred Post-Production Enhancements (Stages 3B–3E)**, and **Remaining Production Blockers** in Section F below. Live outbound messaging kill switches (`WHATSAPP_LEAD_NOTIFICATIONS_ENABLED`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED`) stay `"false"` until separate owner approval. See [`docs/mvp-privacy-operations-runbook.md`](./mvp-privacy-operations-runbook.md) and [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
 
 ---
 
@@ -49,7 +49,8 @@
 - [ ] **Live Inbound Webhook Captures:** Capture real `message.received` (text + any interactive/media types if used), `contact.created`, and `contact.updated` (`STOP` automation) payloads; verify whether `"unsubscribed"` blocks Transactional Notifications on WANotifier's side.
 - [ ] **Export & Reconcile AiSensy Consents & Opt-Outs:** Run `npm run db:reconcile:consent -- --dry-run` then live reconcile.
 - [x] **Operational Consent & Privacy Policy Approval (22 December 2026):** Owner approved CP-01 through CP-05 in [`docs/whatsapp-consent-policy-review.md`](./whatsapp-consent-policy-review.md) (CP-02, CP-03, CP-04 verified `PASS`; operational policy approval is distinct from legal compliance certification).
-- [ ] **CP-01 Privacy Notice Production Approval, CP-03 Revised Reactivation, CP-05 Retention/Erasure & DB Backup:** **Stage 1 preserved; Stage 2 Final Architecture CLOSED; Stage 3A.1 draft-protection & Stage 3A.2 explicit-migration/startup-safety hardening implemented locally (22 December 2026):** Implicit Privacy Stage 3A DDL has been **removed from `initDb()`** (no env bypass); `server.ts` now runs fail-closed read-only `verifyPrivacyStage3AReadiness()` before `initDb()` and `app.listen()`, and `initDb()` enforces transaction-local `lock_timeout = '5000ms'` / `statement_timeout = '30000ms'`. Staging runner requires `STAGING_DATABASE_URL` (direct non-pooler, TLS-verified), `EXPECTED_STAGING_ENDPOINT_ID`, independent `PRODUCTION_DATABASE_ENDPOINT_ID`, and `DATABASE_URL` separation; full definition-level inspector (`server/privacySchemaCheck.ts`) and rollback-only behavioral integrity runner (`npm run db:privacy:staging:integrity`) are ready. Stage 3A.1 keeps `PRIVACY_NOTICE_PUBLICATION_STATE = 'draft_pending_approval'` with draft banner, non-final date label, `noindex, nofollow`, footer `Privacy Notice (Draft)` link, and standalone manual gate `npm run privacy:check-release` (not enforced automatically by `vite build` / Render auto-deploy). **CP-01 remains PARTIAL (final publication blocked), CP-03 remains incomplete, and CP-05 remains PARTIAL; retention enforcement and permanent erasure are NOT operational.** **Mandatory 10-step staging cutover sequence:** (1) verify target DB identity, (2) `npm run db:privacy:staging:inspect`, (3) owner migration approval, (4) `ALLOW_PRIVACY_STAGE3A_STAGING_MIGRATION=true` + `npm run db:privacy:staging:migrate`, (5) `npm run db:privacy:staging:verify`, (6) owner integrity test approval, (7) `ALLOW_PRIVACY_STAGE3A_STAGING_INTEGRITY_TESTS=true` + `npm run db:privacy:staging:integrity`, (8) deployment approval, (9) deploy & verify startup, (10) staging smoke tests. **Still pending:** executing the 10-step staging sequence, Stages 3B–3E (no automatic deletion authorised), Option B compliance gate (DPDP Act 2023 Sec 6(1), Phase 3 effective 13 May 2027 + Meta policy), written WANotifier confirmation on `STOP` re-subscription & transactional blocking, independent restoration ledger infra approval, Stage 4 synthetic verification, final owner approval to publish Privacy Notice (`approved_for_production` + passing `npm run privacy:check-release`), and NeonDB snapshot before running `npm run db:migrate:phase1`.
+- [ ] **CP-01 Privacy Notice Production Approval, CP-03 Revised Reactivation, CP-05 Retention/Erasure & DB Backup:** **Stage 1 preserved; Stage 2 Architecture CLOSED; Stage 3A schema (42/42) and behavioral integrity tests (10/10) accepted on staging; MVP Privacy Closure prepared (23 December 2026).** See **Section F** below and [`docs/mvp-privacy-operations-runbook.md`](./mvp-privacy-operations-runbook.md) for the exact split between mandatory MVP requirements, interim safeguards, deferred Stages 3B–3E, and remaining production blockers. `PRIVACY_NOTICE_PUBLICATION_STATE` **remains `'draft_pending_approval'`**, standalone gate `npm run privacy:check-release` remains fail-closed (exit `1`), and proposed **Option B** consent/reactivation remains **disabled** pending separate compliance clearance.
+  - *Mandatory 10-step staging sequence note:* Completed through staging verification at commit `9c510860285928674743551e4fdc04cdffd8473a` (no re-run requested during MVP documentation closure). NeonDB snapshot required before any production migration (`npm run db:migrate:privacy3a` / `npm run db:migrate:phase1`).
 
 ---
 
@@ -69,3 +70,65 @@
 | :--- | :--- | :--- |
 | **Engineering (AiSensy Retirement, Consent Isolation & Refactored Channel Outbox)** | Complete on `feature/wanotifier-migration` (uncommitted pending review) | Phase 3 Telegram Bot API & live account verification NOT yet implemented. Live Render deployment should NOT be switched until staging tests pass. |
 | **Live Account Testing & Owner Sign-Off** | **Pending Section C & Section D** | Do **not** deploy to production until verified against live WANotifier, real PostgreSQL, and (when ready) Telegram accounts |
+
+---
+
+## F. MVP Privacy Closure Classification (23 December 2026)
+
+**Goal:** Enable a responsible accelerated production MVP launch while preserving mandatory security, consent, and privacy safeguards and deferring nonessential automation until post-production.
+
+### F.1 Mandatory MVP Requirements (Must Be True Before Production Launch)
+
+- [x] **Unchecked-by-default voluntary WhatsApp consent** (`v3-2026-12`, `src/pages/ProspectFunnel.tsx`, `src/lib/funnel.ts`) with adjacent `Privacy Notice` link outside `<label>`.
+- [x] **Immediate `STOP` suppression & non-reactivation on web re-registration** (`server/wanotifierWebhook.ts`, `server/db.ts`, `server/notificationScheduler.ts`), isolated strictly from Downline Leader Telegram accounts.
+- [x] **Fail-closed security & webhook verification:** `WANOTIFIER_WEBHOOK_SECRET` (`503` when unset), `WEBINAR_GG_WEBHOOK_SECRET` (`503` in production when unset), `TELEGRAM_WEBHOOK_SECRET`, `CRON_SECRET`, and `requireAdminAuth` on all `/api/admin/*` routes.
+- [x] **Fail-closed global outbound kill switches:** `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` (exact `"true"` required) and `TELEGRAM_DL_NOTIFICATIONS_ENABLED` (`"false"` by default until separately approved).
+- [x] **Stage 3A schema readiness check active:** `verifyPrivacyStage3AReadiness()` runs read-only before `initDb()` and `app.listen()`. *(Staging verified 42/42 schema, 10/10 behavioral integrity.)*
+- [x] **Standalone release gate intact:** `scripts/check-privacy-notice-release.ts` (`npm run privacy:check-release`) remains fail-closed and unchanged (manual cutover gate; not bypassed or weakened).
+- [ ] **Owner approval & publication of final MVP Privacy Notice:** Review updated `src/pages/PrivacyNotice.tsx`, resolve open factual/legal questions, then flip `PRIVACY_NOTICE_PUBLICATION_STATE` to `'approved_for_production'` and confirm `npm run privacy:check-release` exits `0`.
+- [ ] **Production `SESSION_SECRET` & strong `ADMIN_PASSCODE` configured** on Render (mandatory so tokens are not signed by ephemeral startup fallback).
+- [ ] **Production DB backup/snapshot** taken prior to running production migrations (`db:migrate:privacy3a` / `db:migrate:phase1`).
+- [ ] **Active monitoring of `rajivmehta.forever@gmail.com`** and named availability of an authorised technical operator for interim manual privacy requests.
+
+### F.2 Interim MVP Safeguards (Approved Operating Controls While Stages 3B–3E Are Deferred)
+
+- [x] **Interim Privacy Operations Runbook drafted:** [`docs/mvp-privacy-operations-runbook.md`](./mvp-privacy-operations-runbook.md) covering intake, identity verification, withdrawal/suppression, access/correction, retention review, controlled manual erasure (with dependency & suppression preservation), compliance holds, external processor follow-up, restricted backups, and audit records.
+- [ ] **Owner sign-off on interim runbook** (pending review).
+- [ ] **Prohibition on uncontrolled backup restores:** Do **not** restore historical NeonDB snapshots/branches into the live production application without pausing outbound messaging/cron and manually re-applying post-snapshot `STOP` withdrawals and erasures from an external encrypted log (until Stage 3E independent restoration ledger ships).
+- [ ] **Manual monthly retention review** (recommended) using read-only eligibility logic (`server/privacyRetention.ts`), keeping `last_meaningful_interaction_at IS NULL` legacy rows in `manual_review_required`.
+- [ ] **Manual external-provider mirroring for opt-outs & erasures:** Mirror `STOP`/withdrawals to `unsubscribed` in WANotifier dashboard (especially for non-Indian `7–15` digit numbers not handled by `normalizePhoneKey()`), and track manual follow-ups honestly for WANotifier, Webinar.gg, Cal ID, Render logs, NeonDB backups, and DL Telegram devices.
+- [ ] **Independent minimal privacy log outside NeonDB:** Maintain an encrypted owner record of completed `request_ref`, type, date, and non-PII outcome to support emergency disaster recovery reconciliation.
+
+### F.3 Deferred Post-Production Enhancements (NOT Implemented in MVP)
+
+- **Stage 3B — Suppression, Consent & Admin Auth Hardening:**
+  - Canonical international `7–15` digit E.164 phone normalization (replacing Indian-only `normalizePhoneKey()`).
+  - Keyed **HMAC-SHA256** suppression migration + independent vault key backup/rotation (plaintext `phone_key` retained in MVP for active opt-outs).
+  - Dual-reactivation **Mechanism B** (verified fresh affirmative web consent after `STOP`) with monotonic `consent_decision_at` tie-break and WANotifier re-subscription reconciliation.
+  - **Option B mandatory/bundled consent** — **MUST remain disabled** until separate legal/compliance clearance (India DPDP Act, 2023 Sec 6(1), Phase 3 effective 13 May 2027 + Meta WhatsApp policy).
+  - Individual named admin accounts (`admin_users`), revocable `admin_sessions`, login/step-up rate limiting & lockout, step-up password verification, and mandatory non-fallback `SESSION_SECRET`.
+- **Stage 3C — Safe Hard-Deletion Backend & Protected APIs:**
+  - Dependency-aware hard-deletion service with shared subject advisory-lock hierarchy across schedulers/workers/webhooks.
+  - `privacy_aggregate_rollups` + `privacy_rollup_markers` (preserving historical analytics post-erasure without keeping Lead rows).
+  - Two-phase preview/confirmation tokens, orphan post-erasure webhook guards, and `/api/admin/privacy/*` APIs.
+- **Stage 3D — Admin Privacy & Data Management UI:**
+  - 6-view `/admin` `Privacy & Data Management` tab (no SQL/terminal required for owner).
+- **Stage 3E — Independent Restoration Ledger:**
+  - Isolated append-only ledger + `privacy_ledger_outbox` + automated chronological restore replay drill.
+
+### F.4 Remaining Production Blockers (Release Gate)
+
+1. **Privacy Notice still in draft (`draft_pending_approval`)** — `npm run privacy:check-release` exits `1`. Requires owner content sign-off + resolution of open factual/legal questions (brand consistency `Crestline` vs `Rajiv's Forever`, formal Grievance Officer/SLA designation, legal review for DPDP readiness, international phone handling expectations, and explicit acceptance of interim manual MVP limitations).
+2. **Owner sign-off on [`docs/mvp-privacy-operations-runbook.md`](./mvp-privacy-operations-runbook.md)** (including availability of an authorised technical operator and acknowledgement of backup-restore restrictions + analytics count decrement on manual erasure).
+3. **Production secrets & DB verification** — Verify `SESSION_SECRET`, `ADMIN_PASSCODE`, `CRON_SECRET`, `WEBINAR_GG_WEBHOOK_SECRET`, `WANOTIFIER_WEBHOOK_SECRET`, and `TELEGRAM_WEBHOOK_SECRET` are configured on Render, and verify Stage 3A schema readiness on the production database prior to cutover.
+4. **Outbound messaging launch decision (separate from web MVP launch):** Keep `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"` until live provider verification (Section D) and WANotifier written confirmation on `STOP`/transactional blocking are accepted.
+5. **Conditional limitation to accept explicitly before launch:** Erasing an **active `STOP` suppression key** (`phone_key`) before Stage 3B HMAC suppression is **not currently safe** (destroys opt-out blocking), and **non-Indian `7–15` digit phones** are not normalized by `normalizePhoneKey()` (require manual withdrawal handling until Stage 3B).
+
+### F.5 Minimum Prerequisites Before Changing `PRIVACY_NOTICE_PUBLICATION_STATE`
+
+Do **not** change `PRIVACY_NOTICE_PUBLICATION_STATE` to `'approved_for_production'` until **all** of the following are recorded:
+1. Written owner approval of the final wording in `src/pages/PrivacyNotice.tsx` (with zero placeholder/invented claims).
+2. Written owner decision on open legal/factual questions (including updated final policy effective/approval date).
+3. Written owner approval of [`docs/mvp-privacy-operations-runbook.md`](./mvp-privacy-operations-runbook.md) and confirmation of `rajivmehta.forever@gmail.com` monitoring + authorised technical operator availability.
+4. Confirmation that `npm run privacy:check-release` exits `0` (`ready: true`).
+5. Clean `npm run lint`, `npm run build`, and focused `/privacy` browser check after removing draft mode.
