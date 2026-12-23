@@ -1,9 +1,10 @@
 # Production Readiness & Cutover Sign-Off Checklist
 
-**Application:** `crestline-webinar-funnel` (Render + NeonDB PostgreSQL)  
-**Target Architecture:** WANotifier Advanced (exclusive Lead WhatsApp) + Crestline Telegram Bot (exclusive DL channel, bot pending Phase 3)  
-**AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER`, no AiSensy adapter/webhook/rollback). *(Any currently live Render deployment on an older commit may still depend on AiSensy until separate cutover.)*  
-**Date Updated:** 2026-12-23 (Milestone 2 Final Privacy Notice Publication-Readiness Checkpoint — Baseline Staging Revision `3802c368bfdf4ad654c5d61a746dadb57f426828`)
+**Application:** `crestline-webinar-funnel` (Render + NeonDB PostgreSQL — promoted production endpoint `ep-cold-math-biqzbepv`)
+**Public-Facing Brand:** Wellness & Business Briefing
+**Target Architecture:** WANotifier Advanced (exclusive Lead WhatsApp) + Wellness & Business Briefing Partner Alerts Bot on Telegram (exclusive DL channel, bot pending Phase 3)
+**AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER`, no AiSensy adapter/webhook/rollback). *(Any currently live Render deployment on an older commit may still depend on AiSensy until separate cutover.)*
+**Date Updated:** 2026-12-23 (Final Production Branding & Privacy Publication Readiness Update — Baseline `634083a90ffadb9f9d2ab0196c2fb4b82c0c30e4`)
 
 > [!IMPORTANT]
 > **Mocked automated tests passing does NOT make this migration production-ready.** Distinguish carefully between **Mandatory MVP Production Requirements**, **Interim MVP Safeguards**, **Deferred Post-Production Enhancements (Stages 3B–3E)**, and **Remaining Production Blockers** in Section F below. Live outbound messaging kill switches (`WHATSAPP_LEAD_NOTIFICATIONS_ENABLED`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED`) stay `"false"` until separate owner approval. See [`docs/mvp-privacy-operations-runbook.md`](./mvp-privacy-operations-runbook.md) and [`docs/whatsapp-messaging-specification.md`](./whatsapp-messaging-specification.md).
@@ -87,8 +88,8 @@
 - [x] **Stage 3A schema readiness check active:** `verifyPrivacyStage3AReadiness()` runs read-only before `initDb()` and `app.listen()`. *(Staging verified 42/42 schema, 10/10 behavioral integrity.)*
 - [x] **Standalone release gate intact:** `scripts/check-privacy-notice-release.ts` (`npm run privacy:check-release`) remains fail-closed and unchanged (manual cutover gate; not bypassed or weakened).
 - [x] **Single-admin authentication hardened (`server/auth.ts`, `server.ts`, `src/pages/AdminDashboard.tsx`):** Mandatory `SESSION_SECRET` (`>= 32` non-trivial chars, fail-closed in production with no ephemeral fallback), `ADMIN_PASSCODE` / setup (`>= 12` non-trivial chars), bounded `trust proxy = 1` in production on Render, concurrency-safe per-IP + global rate limiting on `/api/admin/auth/login` and `/api/admin/auth/setup` (`429` + `Retry-After`), `4h` token TTL, and `POST /api/admin/auth/logout` `jti` revocation. *(Single-instance in-memory limitation documented; no schema change.)*
-- [x] **Shared manual erasure procedure & rollback-only staging rehearsal ACCEPTED (`server/privacyManualErasure.ts`, `server/privacyErasureRehearsal.ts`):** Run ID **`d10f98601339`**, staging endpoint `ep-cold-math-biqzbepv`, direct non-pooled PostgreSQL `18.7`, preflight passed, DB quiescence verified, **`16/16` scenarios passed**, rolled back successfully, `0` external calls, zero residual PII findings reported, `SUPPRESSION_DELETION_GATE_LOCKED = true`, Render staging temporarily suspended and resumed, zero production DB changes. *(Does not prove external provider deletion or authorise production erasure.)*
-- [x] **Owner final approval & local Privacy Notice publication readiness (23 December 2026):** All **5 final publication approvals**, **11 policy decisions**, **8 operational commitments**, the **interim Privacy Operations Runbook**, and the **final revised Privacy Notice wording** (`src/pages/PrivacyNotice.tsx`) are owner-approved. `PRIVACY_NOTICE_PUBLICATION_STATE = 'approved_for_production'`, policy approval date is **23 December 2026**, effective date remains **pending actual production publication**, and manual gate `npm run privacy:check-release` exits `0` (`ready: true`). *(Not a legal compliance certification; actual production publication has not yet occurred.)*
+- [x] **Shared manual erasure procedure & rollback-only historical staging rehearsal ACCEPTED (`server/privacyManualErasure.ts`, `server/privacyErasureRehearsal.ts`):** Run ID **`d10f98601339`**, historical staging endpoint `ep-cold-math-biqzbepv` *(subsequently promoted to production)*, direct non-pooled PostgreSQL `18.7`, preflight passed, DB quiescence verified, **`16/16` scenarios passed**, rolled back successfully, `0` external calls, zero residual PII findings reported, `SUPPRESSION_DELETION_GATE_LOCKED = true`, Render staging temporarily suspended and resumed, zero production DB changes at time of rehearsal. *(Does not prove external provider deletion or authorise production erasure.)*
+- [x] **Owner final approval & local Privacy Notice publication readiness (23 December 2026):** All **5 final publication approvals**, **11 policy decisions**, **8 operational commitments**, the **interim Privacy Operations Runbook**, and the **final revised Privacy Notice wording** (`src/pages/PrivacyNotice.tsx`) are owner-approved. `PRIVACY_NOTICE_PUBLICATION_STATE = 'approved_for_production'`, policy approval date is **23 December 2026**, prepared effective date is **23 December 2026** *(correct before deployment if published on another date)*, and manual gate `npm run privacy:check-release` exits `0` (`ready: true`). *(Not a legal compliance certification; actual production publication has not yet occurred.)*
 - [ ] **Production `SESSION_SECRET` (`>= 32` non-trivial chars) & strong `ADMIN_PASSCODE` (`>= 12` non-trivial chars) verified** on Render (startup fails closed in production if missing or weak).
 - [ ] **Production DB backup/snapshot** taken prior to running production migrations (`db:migrate:privacy3a` / `db:migrate:phase1`).
 - [ ] **Active monitoring of `rajivmehta.forever@gmail.com`** by proprietor (**Rajiv Arvind Mehta**) and named availability of an authorised technical operator for interim manual privacy requests.
@@ -97,9 +98,9 @@
 
 | Verification Activity | Accepted Result | Notes |
 | :--- | :---: | :--- |
-| Privacy schema verification (staging) | **42 / 42 accepted** | Stage 3A schema catalog checks |
-| Staging database integrity verification | **10 / 10 accepted** | Rollback-only FK, constraint & audit trigger checks |
-| Controlled staging erasure rehearsal | **16 / 16 accepted** | Run `d10f98601339`, `ep-cold-math-biqzbepv`, PG `18.7`, rolled back |
+| Privacy schema verification (historical staging) | **42 / 42 accepted** | Stage 3A schema catalog checks |
+| Historical staging database integrity verification | **10 / 10 accepted** | Rollback-only FK, constraint & audit trigger checks |
+| Controlled historical staging erasure rehearsal | **16 / 16 accepted** | Run `d10f98601339`, `ep-cold-math-biqzbepv` *(subsequently promoted to production)*, PG `18.7`, rolled back |
 | Focused security & privacy automated tests | **82 / 82 passed** | 10-suite local combined run on final revision |
 | Administrator browser authentication | **6 / 6 accepted** | Separate browser acceptance check |
 | Indian mobile-number browser validation | **8 / 8 accepted** | No lead registrations submitted |
@@ -107,7 +108,7 @@
 | Interim privacy operational commitments | **8 / 8 approved** | Owner final approval granted 23 December 2026 |
 | Privacy Notice policy decisions | **11 / 11 approved** | Owner final approval granted 23 December 2026 |
 | Final publication approvals | **5 / 5 approved** | Owner final approval granted 23 December 2026 (local publication ready; production publication pending) |
-| Interim Privacy Operations Runbook & revised Privacy Notice | **Approved** | Approval date 23 December 2026; effective date pending actual production publication |
+| Interim Privacy Operations Runbook & revised Privacy Notice | **Approved** | Approval date 23 December 2026; effective date prepared as 23 December 2026 (correct if published on another date) |
 
 ### F.2 Interim MVP Safeguards (Approved Operating Controls While Stages 3B–3E Are Deferred)
 
@@ -132,7 +133,7 @@
 
 ### F.4 Remaining Production Prerequisites (Not Yet Live / Published)
 
-1. **Actual production publication pending (local readiness complete)** — Privacy Notice is `approved_for_production` locally (approval date **23 December 2026**, `npm run privacy:check-release` exits `0`), **not** yet committed, pushed, merged, or deployed. The **effective date** remains pending actual production publication (do not invent one). Mandatory manual standalone privacy release gate remains required before production cutover.
+1. **Actual production publication pending (local readiness complete)** — Privacy Notice is `approved_for_production` locally (approval date **23 December 2026**, prepared effective date **23 December 2026**, `npm run privacy:check-release` exits `0`), **not** yet committed, pushed, merged, or deployed. If actual publication occurs on a date other than **23 December 2026**, update `EFFECTIVE_DATE` in `src/pages/PrivacyNotice.tsx` before deployment. Mandatory manual standalone privacy release gate remains required before production cutover.
 2. **Pre-activation WhatsApp backlog inspection & safe suppression gate** — Mandatory before enabling `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="true"`. Keep both outbound switches `"false"` until separate approval.
 3. **Production secrets, Render region confirmation & DB verification** — Verify `SESSION_SECRET` (`>= 32` chars), `ADMIN_PASSCODE` (`>= 12` chars), `CRON_SECRET`, `WEBINAR_GG_WEBHOOK_SECRET`, `WANOTIFIER_WEBHOOK_SECRET`, and `TELEGRAM_WEBHOOK_SECRET` on Render; confirm actual deployed Render region in Render Dashboard (`render.yaml` specifies `region: singapore`, not independently verified live — general cross-border disclosure retained); verify Stage 3A schema readiness & snapshot on production DB prior to cutover.
 4. **WANotifier written provider confirmation** — Contact deletion, `STOP`/transactional blocking, and post-unsubscribe resubscription behaviour remain outstanding.
@@ -144,7 +145,7 @@
 
 All local prerequisites for `PRIVACY_NOTICE_PUBLICATION_STATE = 'approved_for_production'` are now complete:
 - [x] Written owner approval of final revised wording in `src/pages/PrivacyNotice.tsx` (with both final wording corrections applied and zero placeholder/invented claims).
-- [x] Final owner approval date recorded as **23 December 2026**; effective date left pending actual production publication.
+- [x] Final owner approval date recorded as **23 December 2026**; effective date prepared as **23 December 2026** *(correct before deployment if actual publication occurs on another date)*.
 - [x] Written owner approval of [`docs/mvp-privacy-operations-runbook.md`](./mvp-privacy-operations-runbook.md), all 8 operational commitments, 11 policy decisions, and 5 final publication approvals.
 - [x] Standalone manual gate `npm run privacy:check-release` exits `0` (`ready: true`, `publicationState: approved_for_production`, zero validation errors).
 - [ ] **Remaining before live production publication:** Explicit owner authorisation to commit, push, merge, and deploy; set effective date upon actual production publication; complete pre-cutover verification items in **F.4**.

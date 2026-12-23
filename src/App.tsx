@@ -93,7 +93,7 @@ export default function App() {
             className="text-lg sm:text-xl font-bold tracking-[0.04em] text-[var(--color-text-primary)] whitespace-nowrap shrink-0 rounded-none focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-[3px]"
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            Rajiv's Forever
+            Wellness & Business Briefing
           </a>
 
           <nav className="flex items-center gap-5 sm:gap-7 text-[13px] font-bold uppercase tracking-[0.08em] text-[var(--color-text-primary)]">
@@ -151,7 +151,7 @@ export default function App() {
         <footer className="w-full bg-[var(--color-brand-gold)] text-[var(--color-text-primary)] border-t-0 mt-auto">
           <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-sm">
             <span className="font-medium text-[var(--color-text-primary)]">
-              © {new Date().getFullYear()} Rajiv's Forever. All rights reserved.
+              © {new Date().getFullYear()} Wellness & Business Briefing. All rights reserved.
             </span>
             <div className="flex flex-wrap items-center justify-center gap-3">
               <a

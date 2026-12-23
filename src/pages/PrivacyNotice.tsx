@@ -17,6 +17,7 @@ const OPERATOR_NAME = 'Rajiv Arvind Mehta';
 const BUSINESS_STRUCTURE = 'Sole proprietorship';
 const CONTACT_EMAIL = 'rajivmehta.forever@gmail.com';
 const POLICY_APPROVAL_DATE = '23 December 2026';
+const EFFECTIVE_DATE = '23 December 2026';
 
 const SECTIONS = [
   { id: 'about-this-notice', label: '1. About this notice' },
@@ -164,7 +165,7 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
                 {POLICY_APPROVAL_DATE}
                 {!isDraft && (
                   <span className="block text-xs font-normal text-[var(--color-text-muted)] mt-0.5">
-                    Effective date pending production publication
+                    Effective date: {EFFECTIVE_DATE}
                   </span>
                 )}
               </dd>

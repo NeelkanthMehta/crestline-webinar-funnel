@@ -5,17 +5,18 @@
 **Business Structure:** Sole proprietorship  
 **Responsible Operator / Proprietor:** Rajiv Arvind Mehta  
 **Privacy Inbox & Request Management:** Managed directly by the proprietor (`rajivmehta.forever@gmail.com`)  
-**Date Updated:** 23 December 2026 (Milestone 2 Final Privacy Notice Publication-Readiness Checkpoint — Baseline `3802c368bfdf4ad654c5d61a746dadb57f426828`)
+**Date Updated:** 23 December 2026 (Final Production Branding & Privacy Publication Readiness Update — Baseline `634083a90ffadb9f9d2ab0196c2fb4b82c0c30e4`)
+**Production Database Endpoint:** `ep-cold-math-biqzbepv` *(promoted from historical staging branch)*
 
 > [!IMPORTANT]
 > **Purpose & Scope**
 > - On **23 December 2026**, the owner formally approved this **interim Privacy Operations Runbook**, the **final revised Privacy Notice** (`src/pages/PrivacyNotice.tsx`, `PRIVACY_NOTICE_PUBLICATION_STATE = 'approved_for_production'`), all **8 interim privacy operational commitments**, all **11 Privacy Notice policy decisions**, and all **5 final publication approvals**.
-> - **Local Publication Readiness vs. Actual Production Publication:** The Privacy Notice records **23 December 2026** as the **final owner approval date** and passes local release-gate readiness. **Actual production publication has NOT yet occurred** — the effective date remains **pending actual production publication** (do not invent one), and no commit, push, merge, or deployment has been performed.
+> - **Local Publication Readiness vs. Actual Production Publication:** The Privacy Notice records **23 December 2026** as the **final owner approval date** and prepared **effective date** (`23 December 2026` — must be corrected before deployment if actual publication occurs on another date). **Actual production publication has NOT yet occurred**; no commit, push, merge, or deployment has been performed.
 > - **Not Legal Certification:** Owner approval establishes operational policies and procedures only; it does **not** constitute legal advice, regulatory certification, or confirmation of complete external provider deletion.
 > - **Target Retention Policy:** Complete deletion of eligible lead personal records after **90 days of inactivity**, **including historical consent and suppression records**, subject to applicable legal obligations, compliance holds, and verified replacement consent and external provider safeguards. **HMAC suppression is NOT approved and NOT required as a future implementation.**
 > - **Do NOT treat complete deletion (including active suppression records) as operational today.** Interim `STOP` suppression safeguards remain mandatory (`SUPPRESSION_DELETION_GATE_LOCKED = true`) until separately approved replacement safeguards are verified.
 > - **Do not treat database tables (`privacy_requests`, `privacy_holds`, `privacy_external_followups`, `privacy_audit_events`) as an operational privacy management console.** No `/api/admin/privacy/*` APIs or `/admin` Privacy tab exist today.
-> - **Accepted staging erasure rehearsal:** Run ID **`d10f98601339`** (`ep-cold-math-biqzbepv`, PostgreSQL `18.7`, direct non-pooled, `16/16` scenarios passed, rolled back, `0` external calls). The rehearsal does **not** prove complete deletion across external providers and does **not** authorise erasing production records.
+> - **Historical staging erasure rehearsal (prior to promotion to production):** Run ID **`d10f98601339`** (`ep-cold-math-biqzbepv`, when serving as the historical staging branch prior to promotion to production; PostgreSQL `18.7`, direct non-pooled, `16/16` scenarios passed, rolled back, `0` external calls). The rehearsal does **not** prove complete deletion across external providers and does **not** authorise erasing production records.
 
 ---
 
@@ -322,26 +323,26 @@ Local database erasure **never** counts as deletion across external providers. A
 
 **Local Publication-Readiness Status (23 December 2026):**
 - Owner granted all **5 final publication approvals** on **23 December 2026** (covering final revised Privacy Notice wording, runbook approval, `rajivmehta.forever@gmail.com` monitoring ownership, authorised technical operator availability, and outbound kill-switch launch posture).
-- `PRIVACY_NOTICE_PUBLICATION_STATE` is set to `'approved_for_production'` in `src/pages/PrivacyNotice.tsx`, with policy approval date **23 December 2026** and effective date **pending actual production publication**.
+- `PRIVACY_NOTICE_PUBLICATION_STATE` is set to `'approved_for_production'` in `src/pages/PrivacyNotice.tsx`, with policy approval date **23 December 2026** and prepared effective date **23 December 2026** *(if actual publication occurs on another date, update `EFFECTIVE_DATE` before deployment)*.
 - **Distinction:** Local publication readiness is **complete** (`npm run privacy:check-release` exits `0`, `ready: true`), but **actual production publication has NOT yet occurred** (pending explicit authorisation to commit, push, merge, and deploy).
 
 **Mandatory Manual Steps Before Actual Production Publication / Cutover:**
 1. Confirm `npm run privacy:check-release` exits `0` (`ready: true`, `publicationState: approved_for_production`, zero errors).
-2. Confirm `npm run lint`, `npm run build`, and focused browser verification of `/privacy` (draft banner removed, draft headings removed, draft `noindex, nofollow` directive removed, footer reads `Privacy Notice`, approval date `23 December 2026`, effective date pending production publication).
+2. Confirm `npm run lint`, `npm run build`, and focused browser verification of `/privacy` (draft banner removed, draft headings removed, draft `noindex, nofollow` directive removed, footer reads `Privacy Notice`, approval date `23 December 2026`, effective date `23 December 2026` or corrected to actual publication date).
 3. Keep `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED` at `"false"` until mandatory pre-activation WhatsApp backlog inspection, safe suppression verification, and separate owner activation approval are completed.
 4. Confirm deployed Render region in Render Dashboard (general cross-border disclosure retained until verified), production secrets, and pre-migration NeonDB snapshot.
 
 ---
 
-## Accepted Staging Erasure Rehearsal Evidence (Completed — Rollback-Only)
+## Historical Staging Erasure Rehearsal Evidence (Completed — Rollback-Only)
 
-The rollback-only synthetic-data erasure rehearsal ([`server/privacyErasureRehearsal.ts`](../server/privacyErasureRehearsal.ts) / [`scripts/rehearse-privacy-erasure-staging.ts`](../scripts/rehearse-privacy-erasure-staging.ts)), calling the shared operational procedure in [`server/privacyManualErasure.ts`](../server/privacyManualErasure.ts), was **executed and accepted on staging**:
+The rollback-only synthetic-data erasure rehearsal ([`server/privacyErasureRehearsal.ts`](../server/privacyErasureRehearsal.ts) / [`scripts/rehearse-privacy-erasure-staging.ts`](../scripts/rehearse-privacy-erasure-staging.ts)), calling the shared operational procedure in [`server/privacyManualErasure.ts`](../server/privacyManualErasure.ts), was **executed and accepted on the historical staging branch** (`ep-cold-math-biqzbepv`, subsequently promoted to production):
 
 | Evidence Field | Accepted Value |
 | :--- | :--- |
 | Run ID | `d10f98601339` |
-| Staging Endpoint | `ep-cold-math-biqzbepv` |
-| Connection Type | Direct, non-pooled staging connection |
+| Database Endpoint (Historical Staging) | `ep-cold-math-biqzbepv` *(subsequently promoted to production)* |
+| Connection Type | Direct, non-pooled historical staging connection |
 | PostgreSQL Version | `18.7` |
 | Preflight | Passed |
 | Database Quiescence | Verified |
@@ -350,12 +351,12 @@ The rollback-only synthetic-data erasure rehearsal ([`server/privacyErasureRehea
 | External Calls Made | **`0`** |
 | Residual PII Findings | **None reported by the rehearsal** |
 | Suppression Deletion Gate | Remained locked (`SUPPRESSION_DELETION_GATE_LOCKED = true`) |
-| Render Staging Handling | Temporarily suspended during rehearsal, subsequently resumed |
-| Production DB Impact | None (no production database changes occurred) |
+| Render Staging Handling | Temporarily suspended during historical rehearsal, subsequently resumed |
+| Production DB Impact | None at time of rehearsal (historical staging run prior to promotion of `ep-cold-math-biqzbepv` to production) |
 | Non-Transactional Side Effect | PostgreSQL `SERIAL` sequence gaps may occur (sequences are non-transactional and are not reset) |
 
 > [!WARNING]
-> **Scope Boundary of Rehearsal Evidence:** This accepted rehearsal verifies the local PostgreSQL dependency-cleanup, fail-closed safety guards, suppression preservation, and rollback behaviour **on staging only**. It does **not** prove complete deletion across external providers (WANotifier, Meta, Telegram DL devices, Webinar.gg, Cal ID, Render logs, NeonDB backups) and does **not** authorise erasing any production records.
+> **Scope Boundary of Historical Rehearsal Evidence:** This accepted rehearsal verifies the local PostgreSQL dependency-cleanup, fail-closed safety guards, suppression preservation, and rollback behaviour **on the historical staging branch prior to production promotion**. It does **not** prove complete deletion across external providers (WANotifier, Meta, Telegram DL devices, Webinar.gg, Cal ID, Render logs, NeonDB backups) and does **not** authorise erasing any production records.
 
 ### Enforceable Quiescence Procedure (Reference for Any Future Rehearsal or Approved Live Erasure)
 

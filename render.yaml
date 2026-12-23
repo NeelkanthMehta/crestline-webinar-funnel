@@ -23,6 +23,8 @@ services:
       # Lead WhatsApp Messaging — WANotifier (exclusive provider; AiSensy permanently retired)
       # Option A: funnel_link_reply uses free-form Messaging API (WANOTIFIER_API_KEY);
       # the 7 remaining workflows use transactional notification webhooks (WANOTIFIER_PAYLOAD_MODE=custom).
+      - key: WHATSAPP_LEAD_NOTIFICATIONS_ENABLED
+        value: "false"
       - key: WANOTIFIER_API_KEY
         sync: false
       - key: WANOTIFIER_PAYLOAD_MODE

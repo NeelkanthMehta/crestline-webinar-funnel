@@ -88,11 +88,12 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
     assert.ok(source.includes('Planned but not yet operational:'));
     assert.ok(source.includes('not live yet'));
 
-    // Draft date label preserved for draft mode; approved state shows approval date with pending effective date
+    // Draft date label preserved for draft mode; approved state shows approval date and 23 December 2026 effective date
     assert.ok(source.includes('Policy approval date (draft — not final effective date)'));
     assert.ok(source.includes('Do not treat the policy approval date below as a final'));
     assert.ok(source.includes('Policy approval date'));
-    assert.ok(source.includes('Effective date pending production publication'));
+    assert.ok(source.includes("const EFFECTIVE_DATE = '23 December 2026';"));
+    assert.ok(source.includes('Effective date: {EFFECTIVE_DATE}'));
     assert.equal(/>\s*Effective date\s*</i.test(source), false);
     assert.equal(/\b(?:is|now)\s+effective\b/i.test(source), false);
   });
@@ -119,9 +120,10 @@ describe('Privacy Notice Stage 1 & Stage 3A.1 source-level UI, routing, and rele
 
     // Simulated draft state must fail closed
     const draftSource = source.replace(
-      "export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'approved_for_production';",
-      "export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'draft_pending_approval';"
+      /(export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\r?\n  )'approved_for_production';/,
+      "$1'draft_pending_approval';"
     );
+    assert.notEqual(draftSource, source, 'Simulated draft replacement must modify source');
     const draftCheck = evaluatePrivacyNoticeReleaseReadiness(draftSource);
     assert.equal(draftCheck.ready, false);
     assert.equal(draftCheck.publicationState, 'draft_pending_approval');

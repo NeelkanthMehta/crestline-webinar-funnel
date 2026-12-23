@@ -355,7 +355,7 @@ function formatAccountStatusText(
 
 function getHelpText(): string {
   return [
-    '<b>Crestline Partner Alerts Bot</b>',
+    '<b>Wellness &amp; Business Briefing Partner Alerts Bot</b>',
     '',
     'This private chat is strictly for authorized Downline Leaders.',
     '',
@@ -372,9 +372,9 @@ function getHelpText(): string {
 
 function getUnlinkedHelpText(): string {
   return [
-    'Your Telegram account is not currently linked to a Crestline Downline Leader record.',
+    'Your Telegram account is not currently linked to a Wellness &amp; Business Briefing Downline Leader record.',
     '',
-    'Please request a private one-time verification link from your Crestline administrator.',
+    'Please request a private one-time verification link from your Wellness &amp; Business Briefing administrator.',
   ].join('\n');
 }
 
@@ -760,7 +760,7 @@ export function createTelegramWebhookHandler(deps: TelegramWebhookDeps = {}) {
                 text: [
                   '<b>Verification Successful</b>',
                   '',
-                  'Your private Telegram chat is now linked to your Crestline Downline Leader account.',
+                  'Your private Telegram chat is now linked to your Wellness &amp; Business Briefing Downline Leader account.',
                   '',
                   'For your privacy and control, notifications are <b>disabled by default</b>.',
                   'Tap <b>Enable Notifications</b> below (or send /enable) to opt in.',

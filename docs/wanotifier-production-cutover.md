@@ -1,7 +1,7 @@
 # Production Cutover Plan: AiSensy to WANotifier Advanced
 
 **Service:** `crestline-webinar-funnel` (Render Web Service, `render.yaml`)  
-**Database:** PostgreSQL / NeonDB (`DATABASE_URL`)  
+**Database:** PostgreSQL / NeonDB (`DATABASE_URL` — promoted production endpoint `ep-cold-math-biqzbepv`)
 **Target Architecture:** WANotifier (exclusive Lead WhatsApp) + Telegram Bot (exclusive DL channel, bot integration pending Phase 3)  
 **AiSensy Status:** **PERMANENTLY RETIRED** on `feature/wanotifier-migration` (no `WHATSAPP_PROVIDER` selector, no AiSensy adapter, no `/api/webhooks/aisensy`, no AiSensy rollback).  
 **Source Branch:** `feature/wanotifier-migration`  

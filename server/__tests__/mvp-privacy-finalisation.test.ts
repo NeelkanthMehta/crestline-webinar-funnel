@@ -275,7 +275,10 @@ describe('Privacy Notice owner-approved branding & policy assertions', () => {
     );
     assert.equal(/Crestline/.test(source), false, 'Privacy Notice must use Wellness & Business Briefing');
     assert.equal(/Rajiv(?:'|&apos;)s Forever/.test(source), false);
-    assert.ok(source.includes("export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\n  'approved_for_production';"));
+    assert.match(
+      source,
+      /export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =\r?\n  'approved_for_production';/
+    );
   });
 });
 
