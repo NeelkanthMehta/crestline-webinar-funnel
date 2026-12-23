@@ -577,17 +577,63 @@ export function normalizePhoneDigits(raw: unknown): string {
   return raw.replace(/\D/g, '');
 }
 
+export const INDIAN_MOBILE_VALIDATION_ERROR =
+  'Registration currently supports valid Indian mobile numbers only (10 digits starting with 6-9, with optional +91, 91, or leading 0).';
+
+export interface IndianMobileValidationResult {
+  valid: boolean;
+  phoneKey: string;
+  canonicalDigits: string;
+  e164: string;
+  error?: string;
+}
+
 /**
- * Normalizes Indian WhatsApp phone numbers to a 10-digit key (e.g., 9876543210).
- * Accepts 10-digit numbers and Indian prefixed variants (0..., 91..., 091..., 0091...).
- * Rejects insufficient, overlong, or invalid numbers by returning ''.
+ * Validates and normalizes Indian mobile numbers unambiguously.
+ * Supported formats:
+ * - 10-digit national mobile number starting with 6-9 (e.g., 9876543210)
+ * - Leading 0 + 10 digits (e.g., 09876543210)
+ * - 91 + 10 digits (e.g., 919876543210)
+ * - +91 + 10 digits (e.g., +91 98765-43210)
+ * - 091 + 10 digits (e.g., 0919876543210)
+ * - 0091 + 10 digits (e.g., 00919876543210)
+ * Rejects non-Indian international numbers, ambiguous/malformed strings,
+ * non-mobile prefixes (0-5), landlines, and unexpected characters.
  */
-export function normalizePhoneKey(raw: unknown): string {
-  const digits = normalizePhoneDigits(raw);
-  if (!digits) return '';
+export function validateAndNormalizeIndianMobile(raw: unknown): IndianMobileValidationResult {
+  const invalid = (): IndianMobileValidationResult => ({
+    valid: false,
+    phoneKey: '',
+    canonicalDigits: '',
+    e164: '',
+    error: INDIAN_MOBILE_VALIDATION_ERROR,
+  });
+
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0 || !Number.isInteger(raw)) return invalid();
+    raw = String(raw);
+  }
+  if (typeof raw !== 'string') return invalid();
+
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32) return invalid();
+  const hasParenPlus91 = /^\(\+91\)/.test(trimmed);
+  const candidate = hasParenPlus91 ? `+91${trimmed.slice(5)}` : trimmed;
+  if (!/^\+?[\d\s().-]+$/.test(candidate)) return invalid();
+
+  const hasPlus = candidate.startsWith('+');
+  const digits = candidate.replace(/\D/g, '');
+  if (!digits) return invalid();
 
   let national = '';
-  if (digits.length === 10) {
+  if (hasPlus) {
+    // Leading '+' is only unambiguous for +91 followed by exactly 10 digits.
+    if (digits.length === 12 && digits.startsWith('91')) {
+      national = digits.slice(2);
+    } else {
+      return invalid();
+    }
+  } else if (digits.length === 10) {
     national = digits;
   } else if (digits.length === 11 && digits.startsWith('0')) {
     national = digits.slice(1);
@@ -598,13 +644,29 @@ export function normalizePhoneKey(raw: unknown): string {
   } else if (digits.length === 14 && digits.startsWith('0091')) {
     national = digits.slice(4);
   } else {
-    return '';
+    return invalid();
   }
 
-  if (!/^\d{10}$/.test(national) || /^0{10}$/.test(national)) {
-    return '';
+  if (!/^[6-9]\d{9}$/.test(national)) {
+    return invalid();
   }
-  return national;
+
+  const canonicalDigits = `91${national}`;
+  return {
+    valid: true,
+    phoneKey: national,
+    canonicalDigits,
+    e164: `+${canonicalDigits}`,
+  };
+}
+
+/**
+ * Normalizes Indian WhatsApp mobile numbers to a 10-digit key (e.g., 9876543210).
+ * Accepts valid Indian mobile numbers only (6-9 start, optional +91, 91, 0, 091, 0091).
+ * Rejects insufficient, overlong, malformed, or non-Indian numbers by returning ''.
+ */
+export function normalizePhoneKey(raw: unknown): string {
+  return validateAndNormalizeIndianMobile(raw).phoneKey;
 }
 
 export function sanitizeUtm(raw: unknown, fallback: string): string {
@@ -1278,7 +1340,14 @@ export async function checkWhatsAppConsentAndSuppression(
 
   const phoneKey = normalizePhoneKey(rawPhone);
   if (!phoneKey) {
-    return { allowed: true, reasonCode: null, reasonMessage: null };
+    // Fail closed so unsupported/non-Indian/invalid legacy numbers can never bypass
+    // suppression or consent checks via any caller.
+    return {
+      allowed: false,
+      reasonCode: 'MISSING_WHATSAPP_CONSENT',
+      reasonMessage:
+        'Unsupported or invalid phone number; automated WhatsApp dispatch is blocked.',
+    };
   }
 
   const optOutRes = await runner.query<{ is_opted_out: boolean }>(

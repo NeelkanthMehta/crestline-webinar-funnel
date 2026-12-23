@@ -12,7 +12,9 @@ export type PrivacyNoticePublicationState =
 export const PRIVACY_NOTICE_PUBLICATION_STATE: PrivacyNoticePublicationState =
   'draft_pending_approval';
 
+const BRAND_NAME = 'Wellness & Business Briefing';
 const OPERATOR_NAME = 'Rajiv Arvind Mehta';
+const BUSINESS_STRUCTURE = 'Sole proprietorship';
 const CONTACT_EMAIL = 'rajivmehta.forever@gmail.com';
 const POLICY_APPROVAL_DATE = '22 December 2026';
 
@@ -35,8 +37,8 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
   useEffect(() => {
     const previousTitle = document.title;
     document.title = isDraft
-      ? 'Privacy Notice (Draft) — Crestline'
-      : 'Privacy Notice — Crestline';
+      ? `Privacy Notice (Draft) — ${BRAND_NAME}`
+      : `Privacy Notice — ${BRAND_NAME}`;
 
     // Search-engine directive only — NOT an access control.
     let createdRobotsMeta: HTMLMetaElement | null = null;
@@ -114,9 +116,11 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               re-registration, and role-isolated messaging safeguards.
             </li>
             <li>
-              <strong>Planned but not yet operational:</strong> automated or manual retention
-              enforcement workflows, permanent hard-deletion execution, and keyed HMAC-SHA256
-              suppression migration are under staged development and are not live yet.
+              <strong>Planned but not yet operational:</strong> complete deletion of eligible lead
+              personal records after 90 days of inactivity — including historical consent and
+              suppression records, subject to applicable legal obligations and verified
+              fresh-consent and provider safeguards — is the approved target policy, but automated
+              retention workflows and complete-deletion execution are <strong>not live yet</strong>.
             </li>
           </ul>
           <p className="text-xs text-[var(--color-text-secondary)]">
@@ -138,7 +142,7 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             id="privacy-notice-heading"
             className="text-[clamp(1.75rem,3vw,2.5rem)] font-bold tracking-[-0.01em] text-[var(--color-text-primary)] leading-[1.15] text-balance"
           >
-            Crestline — Privacy Notice
+            {BRAND_NAME} — Privacy Notice
           </h1>
 
           <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 text-sm">
@@ -147,7 +151,7 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
                 Responsible operator
               </dt>
               <dd className="mt-0.5 font-semibold text-[var(--color-text-primary)]">
-                {OPERATOR_NAME}
+                {OPERATOR_NAME} ({BUSINESS_STRUCTURE})
               </dd>
             </div>
             <div>
@@ -207,17 +211,15 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               1. About this notice
             </h2>
             <p>
-              This Privacy Notice explains how Crestline (operated by {OPERATOR_NAME}, also
-              presented on this site as Rajiv&apos;s Forever) collects, uses, stores, shares and
-              protects personal information when you enquire about our business opportunity, watch
-              our introductory orientation video, register for a webinar or schedule a personal
-              consultation.
+              This Privacy Notice explains how {BRAND_NAME} (a {BUSINESS_STRUCTURE.toLowerCase()}{' '}
+              operated by {OPERATOR_NAME}) collects, uses, stores, shares and protects personal
+              information when you enquire about our business opportunity, watch our introductory
+              orientation video, register for a webinar or schedule a personal consultation.
             </p>
             <p>
-              This notice describes our current minimum viable product (MVP) practices accurately.
-              Where longer-term privacy automation or advanced administrative tools remain planned
-              for future releases, this notice states how those obligations are handled manually in
-              the interim.
+              This notice distinguishes clearly between our currently operational minimum viable
+              product (MVP) controls and our target privacy policies. Privacy requests and our
+              privacy contact inbox are managed directly by {OPERATOR_NAME}.
             </p>
           </section>
 
@@ -228,7 +230,7 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             >
               2. Information we collect
             </h2>
-            <p>Depending on your interaction with Crestline, we may collect:</p>
+            <p>Depending on your interaction with {BRAND_NAME}, we may collect:</p>
             <ul className="list-disc pl-5 space-y-1.5">
               <li>
                 Your name, age, gender, mobile number, email address and location information that
@@ -338,11 +340,12 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               <code>SUBSCRIBE</code>) sent from that WhatsApp number.
             </p>
             <p>
-              Our current automated WhatsApp messaging and phone-key suppression matching support
-              Indian 10-digit mobile formats (with or without <code>0</code> / <code>91</code>{' '}
-              prefixes). If you registered using an international non-Indian number and wish to
-              withdraw consent or exercise a privacy right, please email our privacy contact
-              directly.
+              New lead registrations are currently restricted to valid Indian 10-digit mobile
+              numbers (starting with 6–9, with optional <code>+91</code>, <code>91</code>, or
+              leading <code>0</code>). Our automated WhatsApp messaging and phone-key suppression
+              matching operate on Indian mobile numbers only. If you previously submitted a legacy
+              non-Indian number and wish to withdraw consent or exercise a privacy right, please
+              email our privacy contact directly.
             </p>
           </section>
 
@@ -446,9 +449,11 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               erasing data from our primary database does not automatically remove copies held by
               WANotifier, Meta, Telegram, Webinar.gg, Cal ID, Render logs, NeonDB snapshots, or
               already delivered to a Downline Leader&apos;s device (including saved contacts,
-              forwards or screenshots). Where applicable, we track manual follow-up requests with
-              external providers or partners and will tell you clearly where external deletion
-              cannot be independently confirmed.
+              forwards or screenshots). WANotifier contact deletion and post-unsubscribe
+              resubscription behaviour remain unverified with the provider; we do not assume
+              automated provider deletion or resubscription succeeds. Where applicable, we track
+              manual follow-up requests with external providers or partners and will tell you
+              clearly where external deletion cannot be independently confirmed.
             </p>
           </section>
 
@@ -459,12 +464,24 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             >
               6. Data retention
             </h2>
-            <p>Our target standard retention periods are:</p>
+            <p>
+              <strong>Target retention policy (not yet operationally automated):</strong>
+            </p>
             <ul className="list-disc pl-5 space-y-1.5">
               <li>
-                <strong>Inactive Lead information:</strong> 90 days after the last recorded
-                meaningful interaction (such as registration, genuine video progress, booking,
-                attendance or a genuine inbound WhatsApp enquiry).
+                <strong>Inactive Lead personal records (including consent and suppression history):</strong>{' '}
+                Our approved target policy is complete deletion of eligible lead personal records
+                after 90 days of inactivity — including historical consent and suppression records —
+                subject to applicable legal obligations, compliance holds, and verified
+                fresh-consent and provider safeguards.
+              </li>
+              <li>
+                <strong>What resets the 90-day inactivity period:</strong> Genuine lead reentry or a
+                meaningful interaction (such as registration, genuine non-scrubbed video progress,
+                booking, attendance or a genuine inbound WhatsApp enquiry) resets the applicable
+                90-day period. Automated outbound messages, retries, administrative edits and
+                background processing do not extend lead retention. Reentry never automatically
+                reverses an existing WhatsApp opt-out.
               </li>
               <li>
                 <strong>Webinar registration information:</strong> 90 days after the event date,
@@ -479,26 +496,34 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               </li>
             </ul>
             <p>
-              <strong>Interim MVP practice:</strong> Automated retention scheduling and self-service
-              deletion tools are not enabled in this MVP. Retention reviews and removal of eligible
-              records are performed manually by the operator (with assistance from an authorised
-              technical operator where database changes are required). Legacy Lead records lacking a
-              reliable meaningful-interaction timestamp are kept for manual review rather than
-              guessed or discarded blindly.
+              <strong>Interim MVP practice:</strong> Complete deletion (including historical
+              suppression records), automated retention scheduling and self-service deletion tools
+              are <strong>not yet operational</strong> in this MVP. Retention reviews and removal of
+              eligible live records are performed manually by the proprietor (with assistance from
+              an authorised technical operator where database changes are required). Legacy Lead
+              records lacking a reliable meaningful-interaction timestamp are kept for manual review
+              rather than guessed or discarded blindly.
             </p>
             <p>
-              <strong>Legal and operational exceptions:</strong> Certain records may be retained
-              longer where necessary to honour an active opt-out or suppression instruction,
-              demonstrate valid consent or withdrawal history, manage an active consultation or
-              relationship, resolve complaints or disputes, prevent duplicate message delivery,
-              reconcile uncertain sends, or comply with applicable statutory and legal obligations.
+              <strong>Earlier requests and legal exceptions:</strong> The 90-day target retention
+              period does not override valid earlier erasure requests or mandatory legal retention
+              exceptions. Certain records may be retained where necessary to honour an active
+              opt-out or suppression instruction, demonstrate valid consent or withdrawal history,
+              manage an active consultation or relationship, resolve complaints or disputes, prevent
+              duplicate message delivery, reconcile uncertain sends, or comply with applicable
+              statutory and legal obligations.
             </p>
             <p>
-              <strong>Current suppression storage note:</strong> While an active WhatsApp opt-out
-              or suppression instruction applies, the current MVP retains the minimum phone-number
-              suppression key inside our restricted database so unwanted messages remain blocked.
-              Keyed cryptographic suppression (HMAC-SHA256) is planned for a later release and is not
-              yet operational.
+              <strong>Interim suppression safeguard:</strong> Until verified fresh-consent and
+              external provider safeguards are approved and implemented, the current MVP keeps the
+              minimum active WhatsApp suppression record inside our restricted database so unwanted
+              messages remain blocked. (This supersedes the earlier proposed long-term HMAC-SHA256
+              suppression design, which is not implemented.)
+            </p>
+            <p>
+              <strong>Reporting scope:</strong> Future reporting is planned to retain genuinely
+              non-identifying calendar-month and month-to-date aggregate statistics independently of
+              deleted lead profiles. Those aggregate rollup tables are not implemented in this MVP.
             </p>
           </section>
 
@@ -544,13 +569,16 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
               metadata, and required compliance or audit records.
             </p>
             <p>
-              If you ask us to delete even an active WhatsApp suppression key before keyed
-              cryptographic suppression is introduced, we will explain the trade-off because
-              removing that key would remove our ability to keep blocking unwanted automated
-              WhatsApp messages to that number. Separate automated non-identifying aggregate
-              reporting and an independent backup-restoration ledger are not yet implemented in this
-              MVP; historical NeonDB backups and snapshots expire or are retired under platform
-              backup retention rather than being rewritten on live deletion.
+              While complete deletion including active suppression records remains pending verified
+              fresh-consent and external provider safeguards, deleting an active WhatsApp
+              suppression record in the interim could remove our ability to keep blocking unwanted
+              automated WhatsApp messages to that number. We will explain this safeguard and any
+              remaining limitation clearly when handling an erasure request. Uncontrolled
+              restoration of historical NeonDB backups into production is prohibited; any emergency
+              recovery requires an isolated environment, disabled outbound messaging, reconciliation
+              of prior erasure and consent decisions, and explicit proprietor approval. Historical
+              third-party backups and delivered messages cannot automatically be erased when live
+              records are removed.
             </p>
           </section>
 
@@ -571,9 +599,8 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             </p>
             <p>
               No internet-connected service or third-party platform can guarantee absolute
-              security. In our MVP release, administrator access uses a protected shared passcode
-              rather than individual named administrator accounts or step-up re-authentication,
-              which remain planned post-launch enhancements.
+              security. In our MVP release, administrator access uses a single protected
+              administrator authentication mechanism held strictly in browser memory.
             </p>
           </section>
 
@@ -610,7 +637,7 @@ export default function PrivacyNotice({ onNavigate }: PrivacyNoticeProps) {
             <address className="not-italic border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] rounded-none p-4 space-y-1 text-sm text-[var(--color-text-primary)]">
               <p className="font-bold">{OPERATOR_NAME}</p>
               <p className="text-xs text-[var(--color-text-secondary)]">
-                Responsible operator — Crestline (Rajiv&apos;s Forever)
+                Proprietor &amp; responsible operator ({BUSINESS_STRUCTURE}) — {BRAND_NAME}
               </p>
               <p>
                 Email:{' '}

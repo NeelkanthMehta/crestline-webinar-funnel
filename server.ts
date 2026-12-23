@@ -72,11 +72,16 @@ import {
   unlinkTelegramAccount,
 } from './server/telegramVerification.ts';
 import {
+  adminLoginRateLimiter,
+  adminSetupRateLimiter,
   extractBearerToken,
   getAdminAuthStatus,
   issueAdminToken,
   requireAdminAuth,
+  resolveTrustedClientIp,
+  revokeAdminToken,
   setupInitialAdminPassword,
+  validateAdminAuthStartupConfig,
   verifyAdminPassword,
 } from './server/auth.ts';
 import { getCampaignAnalytics } from './server/analytics.ts';
@@ -277,6 +282,7 @@ const VALID_TELEMETRY_EVENTS = new Set([
 
 async function startServer() {
   // Fail closed BEFORE any schema mutations or accepting requests (no env bypass).
+  validateAdminAuthStartupConfig();
   await verifyPrivacyStage3AReadiness();
   await initDb();
   logWhatsAppOutboundConfigStatus();
@@ -284,6 +290,15 @@ async function startServer() {
 
   const app = express();
   app.disable('x-powered-by');
+  // Bounded trusted proxy hop count (Render terminates TLS with 1 reverse proxy hop).
+  // Never set `trust proxy` to `true`, which blindly trusts spoofed X-Forwarded-For values.
+  const trustProxyRaw = (process.env.TRUST_PROXY_HOPS || '').trim();
+  const parsedHops = trustProxyRaw ? Number.parseInt(trustProxyRaw, 10) : IS_PROD ? 1 : 0;
+  if (Number.isInteger(parsedHops) && parsedHops > 0) {
+    app.set('trust proxy', parsedHops);
+  } else {
+    app.set('trust proxy', false);
+  }
 
   // Mount Webinar.gg, WANotifier, and Telegram webhooks BEFORE global express.json()
   app.post(
@@ -1366,12 +1381,22 @@ async function startServer() {
   app.post(
     '/api/admin/auth/setup',
     asyncHandler(async (req, res) => {
+      const clientIp = resolveTrustedClientIp(req);
+      const reservation = adminSetupRateLimiter.reserve(clientIp);
+      if (!reservation.allowed) {
+        res.setHeader('Retry-After', String(reservation.retryAfterSeconds));
+        res.status(429).json({
+          error: 'Too many setup attempts. Please try again later.',
+        });
+        return;
+      }
       const body = (req.body || {}) as { passcode?: string };
       const result = await setupInitialAdminPassword(String(body.passcode || ''));
       if (!result.ok) {
-        res.status(409).json({ error: result.error });
+        res.status(result.statusCode ?? 409).json({ error: result.error });
         return;
       }
+      reservation.releaseOnSuccess();
       res.status(201).json({ ok: true, token: result.token });
     })
   );
@@ -1379,15 +1404,31 @@ async function startServer() {
   app.post(
     '/api/admin/auth/login',
     asyncHandler(async (req, res) => {
+      const clientIp = resolveTrustedClientIp(req);
+      const reservation = adminLoginRateLimiter.reserve(clientIp);
+      if (!reservation.allowed) {
+        res.setHeader('Retry-After', String(reservation.retryAfterSeconds));
+        res.status(429).json({
+          error: 'Too many failed login attempts. Please try again later.',
+        });
+        return;
+      }
       const body = (req.body || {}) as { passcode?: string };
       const passcode = String(body.passcode || '');
       if (!(await verifyAdminPassword(passcode))) {
         res.status(401).json({ error: 'Invalid admin passcode.' });
         return;
       }
+      reservation.releaseOnSuccess();
       res.json({ ok: true, token: issueAdminToken() });
     })
   );
+
+  app.post('/api/admin/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    revokeAdminToken(token);
+    res.json({ ok: true });
+  });
 
   // =========================================================================
   // PROTECTED ADMIN ANALYTICS, AD SPEND, LEADS, ROUTING & DOWNLINE ENDPOINTS

@@ -1,10 +1,26 @@
-# Crestline Privacy, Data Retention, Permanent Erasure & Consent Architecture (Stage 2 — Final Closed Revision)
+# Wellness & Business Briefing — Privacy, Data Retention, Permanent Erasure & Consent Architecture (Stage 2 Historical Record + 23 Dec 2026 Owner Addendum)
 
 **Repository:** `NeelkanthMehta/crestline-webinar-funnel` (`feature/wanotifier-migration`)  
-**Responsible Operator:** Rajiv Arvind Mehta  
+**Public-Facing Brand (Privacy Docs):** Wellness & Business Briefing  
+**Business Structure:** Sole proprietorship  
+**Responsible Operator / Proprietor:** Rajiv Arvind Mehta  
 **Privacy & Grievance Contact:** `rajivmehta.forever@gmail.com`  
-**Date:** 22 December 2026  
-**Status:** **STAGE 3A.2 HARDENED (LOCAL) — EXPLICIT MIGRATION & FAIL-CLOSED STARTUP READY** *(implicit Stage 3A DDL removed from `initDb()`, fail-closed read-only startup readiness check added, staging identity & behavioral integrity runners strengthened; zero live DB connections, migrations, integrity tests, backfills, deletions, or commits executed)*
+**Date:** 22 December 2026 (Owner Decision Addendum: **23 December 2026**)  
+**Status:** **MVP PRIVACY FINALISATION & STAGING ERASURE REHEARSAL PREPARED (LOCAL)** *(no live DB connections, no rehearsal execution, no commits, no deployment, no final Privacy Notice publication)*
+
+> [!IMPORTANT]
+> **23 December 2026 Owner Decision Addendum (Supersedes Conflicting Earlier Stage 2 Items Below)**
+> The following owner-approved decisions govern the MVP and supersede conflicting historical items in Sections 1, 8, 9, 12, and 17 below:
+> - **Brand & Operator:** Public-facing brand in privacy material is **Wellness & Business Briefing**, structured as a **sole proprietorship** operated by **Rajiv Arvind Mehta**, who directly manages privacy requests and monitors `rajivmehta.forever@gmail.com`. *(Repo, infrastructure, Render services, messaging templates, and unrelated site elements are not renamed.)*
+> - **Indian Mobile Restriction:** New lead registration is restricted to valid **Indian mobile numbers** only (`[6-9]\d{9}` with unambiguous optional `+91`, `91`, `0`, `091`, `0091`). Existing legacy records are untouched; unsupported numbers fail closed and cannot enter automated WhatsApp dispatch or bypass suppression.
+> - **90-Day Complete Deletion Target (Supersedes Earlier `OD-2` Long-Term HMAC Suppression Architecture):** Target retention policy is **complete deletion** of eligible lead personal records after 90 days of inactivity — **including historical consent and suppression records** — subject to applicable legal obligations and verified fresh-consent and external provider safeguards. **HMAC-SHA256 suppression is NOT implemented.** Interim `STOP` suppression safeguards remain mandatory until verified replacement safeguards and owner approval exist.
+> - **Inactivity Reset Rules:** Genuine lead reentry or meaningful interaction resets the 90-day inactivity period. Automated outbound messages, retries, administrative edits, and background processing must not extend lead retention. Reentry must **not** automatically reverse an existing opt-out.
+> - **Reporting Scope:** Dashboard reporting is to be limited to **calendar-month** and **month-to-date** statistics only (no quarterly, annual, QTD, or YTD reporting required). Future aggregate rollup tables preserving genuinely non-identifying monthly stats independently of deleted lead profiles are deferred post-production.
+> - **Single Administrator Authentication (Supersedes Earlier `OD-5` Named Admin Accounts for MVP):** Retain the single administrator authentication mechanism. Named administrator accounts, RBAC, and step-up authentication are not implemented.
+> - **Backup & Recovery:** Uncontrolled production database restoration is **prohibited**. Isolated recovery, disabled outbound messaging, reconciliation of prior erasure/consent decisions, and explicit owner approval are mandatory.
+> - **Staging Erasure Rehearsal:** Prepared locally as a rollback-only synthetic-data script (`scripts/rehearse-privacy-erasure-staging.ts`), **NOT yet executed**.
+> - **WANotifier Limitation:** Contact deletion and post-unsubscribe resubscription behaviour remain unverified.
+> - **Historical Stage 2 Context Below:** Original `OD-1` through `OD-6` text is preserved below solely for audit traceability.
 
 > [!IMPORTANT]
 > **Supersession & Governance Notice**

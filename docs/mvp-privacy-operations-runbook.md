@@ -1,16 +1,19 @@
-# Crestline Webinar Funnel — Interim MVP Privacy Operations Runbook
+# Wellness & Business Briefing — Interim MVP Privacy Operations Runbook
 
 **Status:** **DRAFT FOR OWNER REVIEW (Interim MVP Procedure — Not Legal Advice)**  
-**Baseline Commit Reviewed:** `9c510860285928674743551e4fdc04cdffd8473a`  
-**Responsible Operator:** Rajiv Arvind Mehta  
-**Privacy & Grievance Contact:** `rajivmehta.forever@gmail.com`  
-**Date:** 23 December 2026  
+**Public-Facing Brand:** Wellness & Business Briefing  
+**Business Structure:** Sole proprietorship  
+**Responsible Operator / Proprietor:** Rajiv Arvind Mehta  
+**Privacy Inbox & Request Management:** Managed directly by the proprietor (`rajivmehta.forever@gmail.com`)  
+**Date Updated:** 23 December 2026  
 
 > [!IMPORTANT]
 > **Purpose & Scope**
-> - This runbook defines practical interim procedures for launching and operating the **production MVP** responsibly while advanced Privacy Stages **3B–3E** (automated retention UI, keyed HMAC-SHA256 suppression, named admin accounts, step-up auth, coordinated hard-deletion APIs, aggregate rollups, and independent restoration ledger) remain **deferred post-production**.
+> - This runbook defines practical interim procedures for operating the **Wellness & Business Briefing** production MVP responsibly while keeping approved owner decisions clear and deferring non-essential automation until post-production.
+> - **Target Retention Policy (Supersedes Earlier HMAC Suppression Proposal):** Complete deletion of eligible lead personal records after **90 days of inactivity**, **including historical consent and suppression records**, subject to applicable legal obligations and verified fresh-consent and external provider safeguards. **HMAC-SHA256 suppression is NOT approved for implementation.**
+> - **Do NOT treat complete deletion (including active suppression records) as operational today.** Interim `STOP` suppression safeguards remain mandatory until verified replacement safeguards and explicit owner approval exist.
 > - **Do not treat database tables (`privacy_requests`, `privacy_holds`, `privacy_external_followups`, `privacy_audit_events`) as an operational privacy management console.** No `/api/admin/privacy/*` APIs or `/admin` Privacy tab exist today.
-> - **Do not execute any SQL deletion queries from this document during staging closure.** SQL actions listed here describe **reference procedures for an authorised technical operator** handling verified real requests after production launch.
+> - **Staging erasure rehearsal is prepared (`scripts/rehearse-privacy-erasure-staging.ts`), NOT executed.** Do not execute any deletion queries against staging or production without separate explicit approval.
 
 ---
 
@@ -30,14 +33,14 @@
 | :---: | :--- | :---: | :--- |
 | 1 | Incoming privacy requests | `[EXISTING]` (email intake) + `[TECH-OP]` (DB log) | Inbox at `rajivmehta.forever@gmail.com`; no in-app request queue UI |
 | 2 | Identity verification | `[EXISTING]` (manual email/phone check) | No automated OTP/identity-verification portal |
-| 3 | Consent withdrawal & suppression | `[EXISTING]` (Indian WA `STOP`) + `[TECH-OP]` (manual/international) | Plaintext `phone_key`; `normalizePhoneKey()` drops non-Indian 7–15d phones |
+| 3 | Consent withdrawal & suppression | `[EXISTING]` (Indian WA `STOP`) + `[TECH-OP]` (manual/legacy non-Indian) | Lead registration restricted to Indian mobile numbers; legacy non-Indian rows require manual withdrawal handling |
 | 4 | Access & correction requests | `[EXISTING]` (limited `/admin` read) + `[TECH-OP]` (full export/edit) | `GET /api/admin/leads` caps at 200 rows; no Lead edit endpoint |
-| 5 | Retention review | `[TECH-OP]` | `server/privacyRetention.ts` is read-only library code only; no UI/API |
-| 6 | Permanent erasure (eligible Lead) | `[TECH-OP]` (with strict preconditions) | No advisory locks, no `privacy_aggregate_rollups`, no one-click UI |
-| 6b | Erasing active `STOP` suppression key | `[CANNOT-SAFE]` | Deleting `phone_key` before Stage 3B HMAC destroys opt-out blocking |
+| 5 | Retention review | `[TECH-OP]` | `server/privacyRetention.ts` is read-only library code only; no UI/API; no automated deletion scheduler |
+| 6 | Permanent erasure (eligible Lead) | `[TECH-OP]` (strict quiescence preconditions) | Requires application quiescence/write pause; no shared advisory locks across cron/webhooks; no monthly rollup table yet |
+| 6b | Erasing active `STOP` suppression record | `[CANNOT-SAFE]` (interim gate locked) | Target 90-day complete deletion includes suppression records, but remains **blocked** until fresh-consent & WANotifier provider safeguards are verified and separately approved |
 | 7 | Compliance holds & exceptions | `[TECH-OP]` | `privacy_holds` table exists; no UI to place/release holds |
-| 8 | External processor follow-up | `[TECH-OP]` (manual dashboard/support) | No automated deletion APIs; delivered WA/TG messages non-recallable |
-| 9 | Historical backups / snapshots | `[CANNOT-SAFE]` (uncontrolled restore) | No independent restoration ledger; uncontrolled restores prohibited |
+| 8 | External processor follow-up | `[TECH-OP]` (manual dashboard/support) | WANotifier contact deletion/resubscription unverified; no automated deletion APIs; delivered WA/TG messages non-recallable |
+| 9 | Historical backups / snapshots | `[CANNOT-SAFE]` (uncontrolled restore) | Uncontrolled production restore strictly **prohibited**; isolated recovery + reconciliation + owner approval mandatory |
 | 10 | Completion & audit records | `[TECH-OP]` | `privacy_audit_events` append-only table exists; no Admin UI viewer |
 
 ---
@@ -86,11 +89,11 @@
 - **Web re-registration protection:** Re-submitting the Step 1 form preserves the active suppression (`preservedPriorOptOut`).
 - **Note on Option B reactivation:** Any web-form consent reactivation mechanism (Mechanism B) remains **disabled**. Only inbound WhatsApp `START` / `RESTART` / `UNSTOP` / `SUBSCRIBE` clears `STOP` today.
 
-### 3B. Manual Withdrawal via Email or Non-Indian Phone (`[TECH-OP]`)
-Because `normalizePhoneKey()` currently accepts **Indian 10-digit/prefixed formats only** (returning `''` for non-Indian 7–15 digit numbers accepted by Step 1):
+### 3B. Manual Withdrawal via Email or Legacy Non-Indian Phone (`[TECH-OP]`)
+New lead registrations are restricted to valid Indian mobile numbers (10 digits starting with 6–9, with optional `+91`, `91`, `0`, `091`, or `0091`). `checkWhatsAppConsentAndSuppression()` and `normalizeWhatsAppRecipient()` fail closed on invalid/non-Indian numbers so unsupported numbers cannot enter automated WhatsApp dispatch or bypass suppression checks. Legacy non-Indian rows already in the database are **not** modified or reinterpreted:
 1. Verify requester owns the number or email (Procedure 2).
-2. For an **Indian number**, an authorised technical operator verifies/inserts suppression in `whatsapp_opt_outs` (`is_opted_out = TRUE`), `whatsapp_consents` (`opt_in_status = FALSE`, `suppressed = TRUE`, `suppression_reason = 'manual_email_withdrawal'`), updates matching `leads` rows (`whatsapp_opt_out = TRUE`, `whatsapp_suppressed = TRUE`), and cancels pending/retryable `whatsapp_outbound_jobs` for `channel = 'whatsapp'` and `recipient_role IN ('lead', 'inbound_contact')`.
-3. For a **non-Indian number**, mark `leads.whatsapp_opt_out = TRUE`, `leads.whatsapp_suppressed = TRUE`, cancel any matching `whatsapp_outbound_jobs` by exact digits, AND manually mark the contact **unsubscribed** in **WANotifier Dashboard**. *(Note clearly in completion log that automatic `normalizePhoneKey()` lookup does not cover non-Indian formats until Stage 3B.)*
+2. For an **Indian mobile number**, an authorised technical operator verifies/inserts suppression in `whatsapp_opt_outs` (`is_opted_out = TRUE`), `whatsapp_consents` (`opt_in_status = FALSE`, `suppressed = TRUE`, `suppression_reason = 'manual_email_withdrawal'`), updates matching `leads` rows (`whatsapp_opt_out = TRUE`, `whatsapp_suppressed = TRUE`), and cancels pending/retryable `whatsapp_outbound_jobs` for `channel = 'whatsapp'` and `recipient_role IN ('lead', 'inbound_contact')`.
+3. For a **legacy non-Indian number**, mark `leads.whatsapp_opt_out = TRUE`, `leads.whatsapp_suppressed = TRUE`, cancel any matching `whatsapp_outbound_jobs` by exact digits, AND manually mark the contact **unsubscribed** in **WANotifier Dashboard**.
 4. **Always mirror opt-out in WANotifier Dashboard:** Verify/set contact status to `unsubscribed` directly in WANotifier (until written confirmation clarifies whether `"unsubscribed"` blocks transactional API workflows as well as broadcasts).
 5. **Confirm whether kill switches are off:** While `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED` is not `"true"`, zero outbound Lead WhatsApp messages can leave the application; still record the suppression in DB immediately so it persists if/when outbound messaging is turned on.
 
@@ -129,11 +132,21 @@ Because `normalizePhoneKey()` currently accepts **Indian 10-digit/prefixed forma
 
 **Support:** `[TECH-OP]` (read-only assessment; manual execution only — **no automated deletion exists**)
 
-**Target standard policy (manual review cadence: recommend monthly once live Leads exist):**
-- Inactive Leads: **90 days** after `last_meaningful_interaction_at`
-- Webinar registrations: **90 days** after `webinar_start_utc`
-- Messaging/delivery logs & eligible terminal notification jobs: **90 days**
-- Resolved raw webhook payloads: **30 days** after `processed_at`
+**Target complete-deletion policy (manual review cadence: recommend monthly once live Leads exist; no automated deletion scheduler):**
+- **Inactive Lead personal records:** **90 days** after `last_meaningful_interaction_at` — target scope includes the lead profile, registrations/bookings, referral attribution, funnel sessions, personal data in telemetry, message logs/notification payloads, webhook payloads, **historical consent records, and suppression records**, subject to applicable legal obligations and verified fresh-consent and external provider safeguards.
+- **Inactivity reset rules:** Genuine lead reentry (fresh Step 1 submission) or meaningful interaction (non-scrubbed video engagement, booking, attendance, genuine inbound WhatsApp enquiry) resets the applicable 90-day inactivity period. Automated outbound messages, retries, administrative edits, `STOP` opt-outs, and background processing must **not** extend retention. Reentry must **not** automatically reverse an existing opt-out.
+- **Note on duplicate rows on reentry:** Step 1 creates a fresh `leads` row with `last_meaningful_interaction_at = NOW()` while leaving older `leads` rows for the same phone untouched. During manual review, verify whether a newer active `leads` row shares the same phone before deleting shared `whatsapp_referrals`, `whatsapp_consents`, `whatsapp_opt_outs`, or `funnel_sessions` rows.
+- **Webinar registrations:** **90 days** after `webinar_start_utc`.
+- **Messaging/delivery logs & eligible terminal notification jobs:** **90 days**.
+- **Resolved raw webhook payloads:** **30 days** after `processed_at`.
+- **Earlier erasure requests & legal obligations:** The 90-day period does **not** override valid earlier erasure requests or mandatory legal retention exceptions.
+
+**Fail-closed manual operator rules for all 5 known retention eligibility gaps:**
+1. **Host-initiated booking reschedules (`POST /api/webhooks/cal-id`):** `server.ts` currently refreshes `last_meaningful_interaction_at` with `now` on `BOOKING_RESCHEDULED` before confirming `isScheduleChanged` or distinguishing host- vs attendee-initiated reschedules. **Operator rule:** verify Cal ID booking history manually; if the reschedule was host-initiated or a duplicate/no-op webhook, do **not** assume retention reset — or if ambiguous, route the Lead to `manual_review_required` and exclude from automatic deletion.
+2. **Missing or malformed attendance timestamps (`server/webinar.ts`):** When Webinar.gg omits or sends an unparseable `attended_at`, the webhook falls back to `now` (webhook arrival time). **Operator rule:** cross-check the actual Webinar.gg session date (`webinar_start_utc`) before counting `attended_at` as a fresh interaction; if missing or unreliable, route to `manual_review_required`.
+3. **Duplicate lead records & genuine reentry:** Step 1 creates a new `leads` row (`last_meaningful_interaction_at = NOW()`) while leaving older `leads` rows for the same phone with their earlier timestamp. **Operator rule:** enforced directly by `executeControlledManualLeadErasure()` in [`server/privacyManualErasure.ts`](../server/privacyManualErasure.ts) — whenever an active Indian sibling `leads` row shares the same `phone_key`, **shared phone-keyed tables (`whatsapp_referrals`, `whatsapp_consents`, `whatsapp_opt_outs`, `webhook_events`) are strictly preserved** and never deleted!
+4. **Historical bookings incorrectly classified as active:** `listRetentionEligibilityForLeads()` treats `booking_status = 'booked'` as `ACTIVE_OR_UNRESOLVED_BOOKING` even if `appointment_start_at` is >90 days in the past. **Operator rule:** never silently erase or auto-reclassify these rows; verify directly in Cal ID/Webinar.gg whether the consultation actually occurred or was abandoned, update `booking_status` only on verified evidence, and route unresolved rows to `manual_review_required`.
+5. **Legacy international-number last-10-digit collisions:** `listRetentionEligibilityForLeads()` joins phone-keyed tables using last-10-digit matching. **Operator rule:** enforced directly by `executeControlledManualLeadErasure()` — any target lead with a non-Indian/invalid phone returns `LEGACY_NON_INDIAN_PHONE_MANUAL_REVIEW`, and any Indian target sharing its last 10 digits with a colliding legacy non-Indian lead returns `LEGACY_PHONE_COLLISION_DETECTED`. **Refuse automated deletion** and never reinterpret legacy international records using last-10-digit matching alone.
 
 **Steps (`[TECH-OP]`):**
 1. Run read-only queries (or invoke the existing read-only helpers in `server/privacyRetention.ts`: `listRetentionEligibilityForLeads` / related evaluators in an approved read-only maintenance script — **zero mutations**).
@@ -177,16 +190,20 @@ Inspected against `schema.sql` and `server/privacyMigration.ts`:
 - `downlines.leads_assigned_count` is a monotonic counter on `downlines` and will **not** automatically decrement on manual deletion — causing a known divergence between `downlines.leads_assigned_count` and live `leads` rows until Stage 3C `privacy_aggregate_rollups` ships. Record erased-count deltas separately in the non-PII `privacy_audit_events.details` JSON (`{ "erasedLeads": 1, "hadBooking": ..., "downlineId": ... }`) if desired for manual reconciliation.
 - **No silent row retention:** Do **not** refuse a valid erasure request merely to keep dashboard analytics numbers unchanged.
 
-### 6C. Concurrency Precondition (No Shared Advisory Locks Yet)
-Because Stage 3C's shared advisory-lock protocol does not exist yet:
-1. Verify **zero** in-flight `whatsapp_outbound_jobs` (`status = 'processing'`) and **zero** active `webhook_events` (`dispatchState = 'dispatch_started'`) for the subject.
-2. If outbound messaging kill switches are enabled in production, execute the manual transaction during a brief low-traffic window (or pause `/api/cron/run` briefly while running the transaction) so a cron tick cannot claim a job mid-erasure.
-3. Verify the target Lead has **no** duplicate sibling `leads` rows sharing the same phone before deleting `whatsapp_referrals` / `whatsapp_consents` / `whatsapp_opt_outs` / `funnel_sessions`.
+### 6C. Concurrency Precondition — Application Quiescence Required
+Because production cron ticks, retry workers, inbound webhooks, and registration handlers do **not** yet share a cross-subsystem privacy advisory-lock protocol:
+- **Disabling cron or picking a quiet period alone is NOT sufficient concurrency protection.** Inbound webhooks (`STOP`, `START`, `message.received`), Cal ID/Webinar.gg webhooks, or new `POST /api/lead` submissions can race with manual deletion and recreate PII or mutate consent/jobs mid-transaction.
+- **Required enforceable prerequisite for live manual erasure:**
+  1. Temporarily enter **application quiescence / write-traffic pause** (pause inbound webhooks, `/api/cron/run`, and public write endpoints / maintenance mode — or deploy zero-write maintenance gate) AND verify **zero** active connections running lead/webhook/job mutations.
+  2. Verify **zero** in-flight `whatsapp_outbound_jobs` (`status IN ('processing', 'uncertain_timeout')`) and **zero** active `webhook_events` (`dispatchState IN ('dispatch_started', 'uncertain_manual_review')`) for the subject.
+  3. Acquire an exclusive subject advisory lock inside the manual erasure transaction (`pg_try_advisory_xact_lock(hashtext('privacy_subj:' || key))`) as defence in depth.
+  4. Verify the target Lead has **no** duplicate sibling `leads` rows sharing the same phone before deleting `whatsapp_referrals`, `whatsapp_consents`, `whatsapp_opt_outs`, or `funnel_sessions`.
+  5. Re-enable normal traffic only after `COMMIT` and verification of residual-PII scan counts.
 
 ### 6D. Controlled Manual Erasure Execution Checklist (`[TECH-OP]`)
 1. Confirm `identity_verified = TRUE` (Procedure 2) and written owner approval for the exact `request_ref` and `lead_id`.
 2. Run pre-check `SELECT` queries confirming: exact rows per table, zero active `privacy_holds`, zero `processing`/`uncertain_timeout`/`dispatch_started` rows, active suppression state, and whether any sibling `leads` rows share the phone or `session_id`.
-3. Confirm whether active `STOP` / suppression applies. **If requester also demands deleting the suppression identifier itself**, stop and treat as `[CANNOT-SAFE]` (explain to requester & owner that deleting plaintext `phone_key` prior to Stage 3B HMAC removes opt-out protection and risks unwanted future WhatsApp messages).
+3. Confirm whether active `STOP` / suppression applies. **While complete-deletion approval gates (verified fresh-consent + WANotifier provider confirmation) remain unresolved, deleting an active suppression record is BLOCKED (`[CANNOT-SAFE]`).** Follow the interim suppression-preserving path (blank `raw_phone`, NULL `consent_text`, keep `is_opted_out = TRUE` / `suppressed = TRUE`) and inform the requester honestly.
 4. Execute the table cleanup steps in Section 6A order inside **one single `BEGIN ... COMMIT` transaction** with `SET LOCAL lock_timeout = '5000ms'` and `SET LOCAL statement_timeout = '30000ms'`. Re-verify zero unexpected row counts before `COMMIT` (otherwise `ROLLBACK`).
 5. Append a non-PII `privacy_audit_events` row (`event_type = 'erasure_completed'`, `actor_type = 'admin'`, `actor_ref = '<verified_operator_ref>'`, `outcome = 'local_erasure_completed'`, `details` containing integer table counts only — **never** name, phone, email, or raw payload).
 6. Proceed to **Procedure 8** (external provider follow-up) and **Procedure 10** (completion communication).
@@ -233,22 +250,25 @@ Local database erasure **never** counts as deletion across external providers. A
 
 ---
 
-## Procedure 9 — Restricted Handling of Backups
+## Procedure 9 — Backup Retention and Controlled Recovery Safeguards
 
-**Support:** **`[CANNOT-SAFE]`** for uncontrolled restores into the live application.
+**Support:** **`[CANNOT-SAFE]`** for uncontrolled restoration into production.
 
 > [!CAUTION]
-> **Mandatory Prohibition — Uncontrolled Backup Restoration Forbidden**
-> Historical NeonDB backups, PITR snapshots, and old branches **do not** automatically reflect subsequent live erasures or `STOP` withdrawals, and this MVP has **no** independent restoration ledger (`privacy_ledger_outbox`).
+> **Mandatory Prohibition — Uncontrolled Production Restoration Forbidden**
+> Historical NeonDB backups, PITR snapshots, and old branches **do not** automatically reflect subsequent live erasures or `STOP` withdrawals.
 >
-> **Uncontrolled restoration of any historical backup/snapshot/branch into the live production application is strictly PROHIBITED until Stage 3E's independent restoration ledger and replay safeguards exist.**
+> **Uncontrolled restoration of historical NeonDB data directly into production is strictly PROHIBITED.** If safe reconciliation of prior erasures and consent decisions cannot be demonstrated, that recovery path is **prohibited**.
 
-**If an emergency disaster recovery restore is unavoidable before Stage 3E:**
-1. **Pause everything first:** Keep `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"`, and pause `/api/cron/run` and inbound webhooks (or place app in maintenance mode).
-2. **Restrict access:** Limit access to the restored database strictly to the owner and authorised technical operator.
-3. **Manual reconciliation before reopening traffic:** Using the retained non-PII `privacy_audit_events` log and restricted external privacy request log (kept **outside** the primary NeonDB instance!), re-apply every post-snapshot `STOP`/withdrawal suppression and every post-snapshot completed erasure before re-enabling traffic or outbound messaging.
-4. **Retire stale manual branches/exports:** Delete temporary NeonDB staging/restore branches and local SQL dumps once no longer required for recovery or verification.
-5. **Never copy production Lead PII to laptops, shared drives, WhatsApp, or Telegram** for "backup."
+**Required controls for any emergency disaster recovery restore:**
+1. **Isolated recovery environment:** Restore into a **separate, isolated NeonDB branch/environment** — never directly over live production traffic.
+2. **Disable all outbound messaging & ingress:** Keep `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"`, pause `/api/cron/run`, and keep inbound/public traffic disabled until reconciliation is verified.
+3. **Reconcile prior erasure and consent decisions:** Using the independent minimal offline/encrypted owner log maintained **outside** NeonDB (Procedure 10), re-apply every post-snapshot `STOP`/withdrawal suppression and every post-snapshot completed erasure before any restored data can be considered for production use. **If the external log is incomplete or reconciliation cannot be verified, DO NOT promote the restored data to production.**
+4. **Explicit owner approval:** Written approval from **Rajiv Arvind Mehta** is mandatory before switching production traffic to reconciled data.
+5. **Retire stale restore branches/exports:** Delete temporary NeonDB restore branches and local SQL dumps once recovery or verification finishes. Never copy production Lead PII to laptops, shared drives, WhatsApp, or Telegram.
+
+**Future sanitized backup approach (deferred post-production):**
+- Maintain sanitized backups covering **(a) PostgreSQL schema DDL**, **(b) non-sensitive application configuration**, and **(c) genuinely non-identifying calendar-month & month-to-date aggregate statistics** so operational recovery does not depend on restoring deleted Lead personal data. *(Do not modify NeonDB backup settings or implement automated backup pipelines in the MVP.)*
 
 ---
 
@@ -287,10 +307,27 @@ Before changing `PRIVACY_NOTICE_PUBLICATION_STATE` from `'draft_pending_approval
 
 ---
 
-## Post-MVP Deferrals (Stages 3B–3E)
+## Staging Erasure Rehearsal Preparation & Enforceable Quiescence Procedure (NOT Executed)
 
-All items below remain **deferred post-production** (not implemented in MVP):
-- **Stage 3B:** Canonical international `7–15` digit phone normalization, keyed **HMAC-SHA256** suppression migration + key vault rotation, dual-reactivation Mechanism B (with WANotifier support confirmation), monotonic `consent_decision_at` tie-break, individual named admin accounts (`admin_users`, `admin_sessions`, rate limiting, lockout, step-up auth, mandatory `SESSION_SECRET`), and **Option B consent gate** (disabled until separate DPDP Act 2023 Sec 6(1) + Meta clearance).
-- **Stage 3C:** Dependency-aware hard-deletion service, `privacy_aggregate_rollups` + `privacy_rollup_markers`, two-phase preview/confirmation, shared subject advisory-lock protocol, orphan-post-erasure webhook guards, and `/api/admin/privacy/*` APIs.
-- **Stage 3D:** `/admin` `Privacy & Data Management` 6-view UI.
-- **Stage 3E:** Independent restoration ledger + `privacy_ledger_outbox` + restore replay drill.
+A rollback-only, synthetic-data rehearsal is prepared in [`server/privacyErasureRehearsal.ts`](../server/privacyErasureRehearsal.ts) and [`scripts/rehearse-privacy-erasure-staging.ts`](../scripts/rehearse-privacy-erasure-staging.ts) (`npm run db:privacy:staging:rehearse`). It calls the **exact shared operational erasure procedure** in [`server/privacyManualErasure.ts`](../server/privacyManualErasure.ts) (`executeControlledManualLeadErasure()` and `scanResidualPiiForLead()`).
+
+> [!CAUTION]
+> **Why Env Flags Alone Are NOT Sufficient Quiescence**
+> Setting `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED="false"`, `TELEGRAM_DL_NOTIFICATIONS_ENABLED="false"`, and omitting `CRON_SECRET` are **necessary** safeguards, but they do **NOT** stop inbound HTTP requests, `/api/lead`, `/api/webhooks/wanotifier`, `/api/webhooks/cal-id`, `/api/webinar-webhook`, or Render auto-wake on free-tier web services.
+
+**Exact enforceable Render staging quiescence sequence (required before rehearsal execution):**
+1. **Pause external schedulers/triggers (if any):** Ensure no external cron service pings staging `/api/cron/run`.
+2. **Suspend the Render staging web service:** In **Render Dashboard -> `<staging-service>` -> Settings -> Suspend Service** (explicit suspension prevents incoming HTTP requests, webhooks, and free-tier auto-wake from hitting Node). *Verify staging public `/api/health` returns suspended/unavailable.*
+3. **Verify zero in-flight webhooks/jobs & zero concurrent DB writers:** Confirm `WHATSAPP_LEAD_NOTIFICATIONS_ENABLED !== "true"` and `TELEGRAM_DL_NOTIFICATIONS_ENABLED !== "true"` in your shell. When `npm run db:privacy:staging:rehearse` starts, `verifyDatabaseQuiescence()` automatically queries live `pg_stat_activity` (rejecting any other `active` / `idle in transaction` / `idle in transaction (aborted)` backend on `current_database()`) and rejects any pre-existing `processing`/`uncertain_timeout` job or `received`/`processing`/`dispatch_started` webhook.
+4. **Execute rollback-only rehearsal** using explicit `STAGING_DATABASE_URL`, `DATABASE_URL`, `EXPECTED_STAGING_ENDPOINT_ID`, `PRODUCTION_DATABASE_ENDPOINT_ID`, and `ALLOW_PRIVACY_ERASURE_STAGING_REHEARSAL=true`.
+5. **Review JSON report:** Confirm `preflightPassed: true`, `quiescenceVerified: true`, `rolledBack: true`, `externalCallsMade: 0`, `residualPiiFindings: []`, and `passed: true`.
+6. **Resume Render staging web service** only after confirming rollback completed and unsetting `ALLOW_PRIVACY_ERASURE_STAGING_REHEARSAL`.
+
+**Honest infrastructure limitation:** `pg_stat_activity` confirms staging is quiet at the instant the rehearsal starts, not across the entire network perimeter — therefore **suspending the Render staging web service** (Step 2) is the mandatory enforceable isolation step. *(No Render service was suspended during preparation.)*
+
+## Deferred Post-Production Items
+
+- **Complete-deletion suppression removal gate:** Deleting active `STOP` suppression records after 90 days of inactivity remains blocked (`SUPPRESSION_DELETION_GATE_LOCKED = true`) pending verified fresh-consent and WANotifier provider confirmation (no HMAC suppression implemented).
+- **Monthly reporting & rollup tables:** Owner approved restricting dashboard reporting to **calendar-month** and **month-to-date** statistics only (no quarterly, annual, QTD, or YTD reporting). Preserving genuinely non-identifying monthly aggregate statistics independently of deleted lead profiles is deferred post-production.
+- **Automated retention/privacy tooling:** Automated deletion scheduler, shared cross-subsystem advisory locks, `/api/admin/privacy/*` APIs, `/admin` Privacy UI, sanitized backup automation, and independent restoration ledger remain deferred post-production.
+- **Administrator authentication (hardened single-admin model):** Owner approved retaining the **single administrator authentication mechanism** (no named admin accounts, RBAC, or step-up authentication). Implemented hardening in `server/auth.ts` & `server.ts`: mandatory `SESSION_SECRET` (`>= 32` non-trivial chars; fail closed in production), `ADMIN_PASSCODE` (`>= 12` non-trivial chars), bounded `trust proxy = 1` on Render, per-IP + global concurrency-safe rate limiting on login & setup (`429` + `Retry-After`), `4h` token TTL, and `POST /api/admin/auth/logout` `jti` revocation. *(Limitation without schema change: rate-limit and revocation maps live in single-instance process memory and reset on restart/redeploy.)*

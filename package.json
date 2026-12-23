@@ -26,6 +26,7 @@
     "db:privacy:staging:migrate": "tsx scripts/validate-privacy-staging.ts --mode=migrate",
     "db:privacy:staging:verify": "tsx scripts/validate-privacy-staging.ts --mode=verify",
     "db:privacy:staging:integrity": "tsx scripts/test-privacy-staging-integrity.ts",
+    "db:privacy:staging:rehearse": "tsx scripts/rehearse-privacy-erasure-staging.ts",
     "db:telegram:staging:inspect": "tsx scripts/validate-telegram-staging.ts --mode=inspect",
     "db:telegram:staging:migrate": "tsx scripts/validate-telegram-staging.ts --mode=migrate",
     "db:telegram:staging:integrity": "tsx scripts/test-telegram-staging-integrity.ts",

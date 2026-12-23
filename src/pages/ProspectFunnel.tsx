@@ -11,6 +11,7 @@ import {
   getOrCreateSessionId,
   type PublicFunnelConfig,
   sendTelemetryEvent,
+  validateAndNormalizeIndianMobile,
   type WebinarOptionItem,
   type UrlContext,
 } from '../lib/funnel';
@@ -385,7 +386,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     const cleanSex = sex.trim();
     const cleanLocation = location.trim();
     const cleanPhone = phone.trim();
-    const digits = cleanPhone.replace(/\D/g, '');
+    const phoneCheck = validateAndNormalizeIndianMobile(cleanPhone);
     const cleanEmail = email.trim();
 
     if (cleanName.length < 2) {
@@ -404,10 +405,14 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       setFormError('Please enter your city or location.');
       return;
     }
-    if (digits.length < 7 || digits.length > 15) {
-      setFormError('Please enter a valid WhatsApp phone number (7 to 15 digits).');
+    if (!phoneCheck.valid) {
+      setFormError(
+        phoneCheck.error ||
+          'Registration currently supports valid Indian mobile numbers only.'
+      );
       return;
     }
+    const normalizedPhone = phoneCheck.canonicalDigits;
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setFormError('Please enter a valid email address.');
       return;
@@ -431,7 +436,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           age: ageNum,
           gender: cleanSex,
           city: cleanLocation,
-          whatsapp_phone: cleanPhone,
+          whatsapp_phone: normalizedPhone,
           email: cleanEmail,
           whatsapp_opt_in: whatsappOptIn,
           whatsapp_consent_source: WHATSAPP_CONSENT_SOURCE,
@@ -446,7 +451,21 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         }),
       });
       clearTimeout(timer);
-      if (res.ok) {
+      if (!res.ok) {
+        if (res.status >= 400 && res.status < 500) {
+          let serverError = 'Please review your registration details and try again.';
+          try {
+            const errBody = (await res.json()) as { error?: string };
+            if (typeof errBody.error === 'string' && errBody.error.trim()) {
+              serverError = errBody.error.trim();
+            }
+          } catch {
+            // Keep default validation error copy
+          }
+          setFormError(serverError);
+          return;
+        }
+      } else {
         const data = (await res.json()) as { lead_id?: number; ref?: string };
         createdLeadId = data.lead_id;
         if (typeof data.ref === 'string' && data.ref.trim()) {
@@ -465,7 +484,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       age: ageNum,
       sex: cleanSex,
       location: cleanLocation,
-      phone: cleanPhone,
+      phone: normalizedPhone,
       email: cleanEmail,
       ref: resolvedRef,
     });
@@ -899,11 +918,11 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                       setPhone(e.target.value);
                       setFormError('');
                     }}
-                    placeholder="e.g. 919876543210"
+                    placeholder="e.g. +91 98765 43210 or 9876543210"
                     className="w-full min-h-[48px] px-3.5 py-3 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-base text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] tabular-nums focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                   />
                   <p className="mt-1.5 text-xs text-[var(--color-text-muted)]">
-                    Include country code (e.g., 91 followed by your 10-digit number). Used only to share your webinar link.
+                    Indian mobile numbers only (10 digits starting with 6–9, with optional +91, 91, or leading 0). Used only to share your webinar link.
                   </p>
                 </div>
 

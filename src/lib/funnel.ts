@@ -3,6 +3,74 @@ export const WHATSAPP_CONSENT_SOURCE = 'web_lead_form';
 export const WHATSAPP_CONSENT_TEXT =
   'Yes, send me WhatsApp messages with webinar-related information, my booking confirmation, session reminders (morning reminders ahead of the session and a final 60-minute reminder), and up to 3 follow-up messages if I have not booked yet. I understand I can reply STOP anytime to opt out.';
 
+export const INDIAN_MOBILE_VALIDATION_ERROR =
+  'Registration currently supports valid Indian mobile numbers only (10 digits starting with 6-9, with optional +91, 91, or leading 0).';
+
+export interface IndianMobileValidationResult {
+  valid: boolean;
+  phoneKey: string;
+  canonicalDigits: string;
+  e164: string;
+  error?: string;
+}
+
+/**
+ * Mirrors server/db.ts validateAndNormalizeIndianMobile() for consistent
+ * client-side validation of Indian mobile numbers.
+ */
+export function validateAndNormalizeIndianMobile(raw: string): IndianMobileValidationResult {
+  const invalid = (): IndianMobileValidationResult => ({
+    valid: false,
+    phoneKey: '',
+    canonicalDigits: '',
+    e164: '',
+    error: INDIAN_MOBILE_VALIDATION_ERROR,
+  });
+
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32) return invalid();
+  const hasParenPlus91 = /^\(\+91\)/.test(trimmed);
+  const candidate = hasParenPlus91 ? `+91${trimmed.slice(5)}` : trimmed;
+  if (!/^\+?[\d\s().-]+$/.test(candidate)) return invalid();
+
+  const hasPlus = candidate.startsWith('+');
+  const digits = candidate.replace(/\D/g, '');
+  if (!digits) return invalid();
+
+  let national = '';
+  if (hasPlus) {
+    if (digits.length === 12 && digits.startsWith('91')) {
+      national = digits.slice(2);
+    } else {
+      return invalid();
+    }
+  } else if (digits.length === 10) {
+    national = digits;
+  } else if (digits.length === 11 && digits.startsWith('0')) {
+    national = digits.slice(1);
+  } else if (digits.length === 12 && digits.startsWith('91')) {
+    national = digits.slice(2);
+  } else if (digits.length === 13 && digits.startsWith('091')) {
+    national = digits.slice(3);
+  } else if (digits.length === 14 && digits.startsWith('0091')) {
+    national = digits.slice(4);
+  } else {
+    return invalid();
+  }
+
+  if (!/^[6-9]\d{9}$/.test(national)) {
+    return invalid();
+  }
+
+  const canonicalDigits = `91${national}`;
+  return {
+    valid: true,
+    phoneKey: national,
+    canonicalDigits,
+    e164: `+${canonicalDigits}`,
+  };
+}
+
 export interface PublicFunnelConfig {
   VIDEO_URL: string;
   CAL_ID_URL: string;

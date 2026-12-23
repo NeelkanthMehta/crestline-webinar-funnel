@@ -453,8 +453,8 @@ export default function AdminDashboard({
   const handleSetupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
-    if (passcodeInput.trim().length < 6) {
-      setAuthError('Passcode must be at least 6 characters.');
+    if (passcodeInput.trim().length < 12) {
+      setAuthError('Passcode must be at least 12 characters.');
       return;
     }
     if (passcodeInput !== confirmPasscode) {
@@ -792,7 +792,7 @@ export default function AdminDashboard({
             </h1>
             <p className="text-sm text-[var(--color-text-secondary)] leading-[1.6] max-w-[65ch]">
               {authStatus?.setupRequired
-                ? 'Choose a passcode (minimum 6 characters) to protect your /admin dashboard and KPI endpoints.'
+                ? 'Choose a strong passcode (minimum 12 characters) to protect your /admin dashboard and KPI endpoints.'
                 : 'Enter your admin passcode to inspect INR spend efficiency, video retention curves, and downline outcomes.'}
             </p>
           </div>
@@ -813,10 +813,10 @@ export default function AdminDashboard({
                   id="setup-passcode"
                   type="password"
                   required
-                  minLength={6}
+                  minLength={12}
                   value={passcodeInput}
                   onChange={(e) => setPasscodeInput(e.target.value)}
-                  placeholder="Minimum 6 characters"
+                  placeholder="Minimum 12 characters"
                   className="w-full min-h-[48px] px-3.5 py-2.5 rounded-none border border-[var(--color-border-input)] bg-[var(--color-bg-surface)] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                 />
               </div>
@@ -828,7 +828,7 @@ export default function AdminDashboard({
                   id="confirm-passcode"
                   type="password"
                   required
-                  minLength={6}
+                  minLength={12}
                   value={confirmPasscode}
                   onChange={(e) => setConfirmPasscode(e.target.value)}
                   placeholder="Re-enter passcode"
@@ -1095,7 +1095,15 @@ export default function AdminDashboard({
 
             <button
               type="button"
-              onClick={() => onSetToken(null)}
+              onClick={() => {
+                if (token) {
+                  void fetch('/api/admin/auth/logout', {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}` },
+                  }).catch(() => {});
+                }
+                onSetToken(null);
+              }}
               className="min-h-[38px] px-3 py-1.5 rounded-none border border-[var(--color-border-hairline)] hover:border-[var(--color-border-strong)] hover:bg-[var(--color-bg-subtle)] text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] flex items-center gap-1.5 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />

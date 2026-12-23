@@ -13,6 +13,7 @@ import {
   findMatchingSponsorDownline,
   findWhatsAppReferralByPhone,
   getPool,
+  INDIAN_MOBILE_VALIDATION_ERROR,
   normalizePhoneKey,
   normalizeRefId,
   parseBrowserEnv,
@@ -20,6 +21,7 @@ import {
   type QueryRunner,
   recordLeadConsentAtCapture,
   sanitizeUtm,
+  validateAndNormalizeIndianMobile,
   WHATSAPP_CONSENT_SOURCE,
   WHATSAPP_CONSENT_TEXT,
   WHATSAPP_CONSENT_VERSION,
@@ -84,8 +86,9 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
       typeof body.age === 'number' ? Math.trunc(body.age) : parseInt(String(body.age || ''), 10);
     const sex = typeof genderRaw === 'string' ? genderRaw.trim() : '';
     const location = typeof cityRaw === 'string' ? cityRaw.trim().slice(0, 120) : '';
-    const phone = typeof whatsappPhoneRaw === 'string' ? whatsappPhoneRaw.trim().slice(0, 32) : '';
-    const phoneDigits = phone.replace(/\D/g, '');
+    const rawPhoneInput = typeof whatsappPhoneRaw === 'string' ? whatsappPhoneRaw.trim().slice(0, 32) : '';
+    const phoneValidation = validateAndNormalizeIndianMobile(rawPhoneInput);
+    const phone = phoneValidation.valid ? phoneValidation.canonicalDigits : rawPhoneInput;
     const email = typeof emailRaw === 'string' ? emailRaw.trim().slice(0, 180).toLowerCase() : '';
     const whatsappOptIn =
       typeof body.whatsapp_opt_in === 'boolean' ? body.whatsapp_opt_in : null;
@@ -124,8 +127,8 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
       res.status(400).json({ error: 'Please enter your city or location.' });
       return;
     }
-    if (phoneDigits.length < 7 || phoneDigits.length > 15) {
-      res.status(400).json({ error: 'Please enter a valid WhatsApp phone number.' });
+    if (!phoneValidation.valid) {
+      res.status(400).json({ error: INDIAN_MOBILE_VALIDATION_ERROR });
       return;
     }
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
