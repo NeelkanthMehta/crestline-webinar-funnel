@@ -160,7 +160,7 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         };
       }
 
-      if (/SELECT id FROM webinar_registrations\s+WHERE lead_id = \$1/i.test(text)) {
+      if (/SELECT (?:wr\.)?id(?:\s+FROM webinar_registrations wr[\s\S]*WHERE wr\.lead_id = \$1|\s+FROM webinar_registrations\s+WHERE lead_id = \$1)/i.test(text)) {
         const reg = webinarRegs.find(
           (r) => r.lead_id === Number(params[0]) && (r.status ?? 'confirmed') === 'confirmed' && !r.cancelled_at
         );
@@ -183,11 +183,19 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         };
       }
 
-      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1[\s\S]*status IN \('suppressed', 'dead_letter'/i.test(text)) {
-        const [leadId, workflows, excludeId] = params as [number, string[], number];
+      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE[\s\S]*lead_id = \$1[\s\S]*status IN \('suppressed', 'dead_letter'/i.test(text)) {
+        const [leadId, workflows, excludeId, phoneKey] = params as [
+          number,
+          string[],
+          number,
+          string | undefined,
+        ];
         const hit = jobs.find(
           (j) =>
-            j.lead_id === leadId &&
+            (j.lead_id === leadId ||
+              (phoneKey !== undefined &&
+                j.phone_key === phoneKey &&
+                Date.parse(String(j.created_at)) >= currentNowMs - 72 * 60 * 60 * 1000)) &&
             workflows.includes(j.workflow) &&
             (j.status === 'suppressed' || j.status === 'dead_letter' || j.status === 'uncertain_timeout') &&
             j.id !== excludeId
@@ -198,6 +206,40 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
             : [],
           rowCount: hit ? 1 : 0,
         };
+      }
+
+      if (/^SELECT j\.id FROM whatsapp_outbound_jobs j[\s\S]*j\.last_error_code = '131049'/i.test(text.trim())) {
+        const [phoneKey, workflows, excludeId] = params as [string, string[], number];
+        const hit = jobs.find(
+          (j) =>
+            normalizePhoneKey(j.phone_key || j.destination_phone) === phoneKey &&
+            workflows.includes(j.workflow) &&
+            j.status === 'dead_letter' &&
+            j.last_error_code === '131049' &&
+            j.id !== excludeId
+        );
+        return { rows: hit ? ([{ id: hit.id }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
+      }
+
+      if (/^SELECT wml\.id FROM whatsapp_message_logs wml[\s\S]*wml\.error_code = '131049'/i.test(text.trim())) {
+        const [phoneKey, workflows] = params as [string, string[]];
+        const hit = logs.find(
+          (l) =>
+            normalizePhoneKey(l.phoneKey) === phoneKey &&
+            workflows.includes(String(l.workflow)) &&
+            l.errorCode === '131049' &&
+            ['dead_letter', 'rejected_permanent'].includes(String(l.status)) &&
+            !l.reconciledAt
+        );
+        return { rows: hit ? ([{ id: Number(hit.id) }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
+      }
+
+      if (/^SELECT j\.id,\s+j\.lead_id,\s+j\.status,\s+j\.last_error_code/i.test(text.trim())) {
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (/^SELECT wml\.id\s+FROM whatsapp_message_logs wml\s+LEFT JOIN leads l_u/i.test(text.trim())) {
+        return { rows: [], rowCount: 0 };
       }
 
       if (/UNION ALL\s+SELECT l_b\.id/i.test(text)) {

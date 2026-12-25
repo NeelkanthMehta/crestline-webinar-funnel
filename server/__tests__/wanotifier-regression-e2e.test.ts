@@ -212,7 +212,7 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         });
         return { rows: [], rowCount: 1 };
       }
-      if (/pg_advisory_xact_lock/i.test(text)) {
+      if (/SET LOCAL lock_timeout|pg_advisory_xact_lock/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }
       if (/SELECT l\.id, l\.email, l\.ref_id/i.test(text) || /active_bookings/i.test(text)) {
@@ -542,7 +542,7 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         const lead = leads.find((l) => l.id === Number(params[0]));
         return { rows: lead ? ([{ ...lead }] as unknown as T[]) : [], rowCount: lead ? 1 : 0 };
       }
-      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1/i.test(text)) {
+      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE[\s\S]*lead_id = \$1/i.test(text)) {
         return { rows: [], rowCount: 0 };
       }
       if (/UNION ALL\s+SELECT l_b\.id/i.test(text)) {

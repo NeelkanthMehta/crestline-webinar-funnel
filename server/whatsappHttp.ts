@@ -9,7 +9,9 @@ import {
 const TEMPLATE_META_ERROR_CODES = new Set(['131047', '132000', '132001']);
 // Recipient-level marketing ecosystem frequency cap (Meta 131049): do not auto-retry,
 // do not treat as permanent consent withdrawal, fail closed on subsequent marketing nudges
-// until provider guidance establishes eligibility, and do not suppress unrelated utility messages.
+// until verified provider guidance establishes eligibility (never cleared automatically by
+// the 72h nudge lifecycle, which is NOT a Meta-approved cooldown), and do not suppress
+// unrelated utility confirmations/reminders or DL Telegram messages.
 const MARKETING_RESTRICTION_META_ERROR_CODES = new Set(['131049']);
 const INVALID_RECIPIENT_META_ERROR_CODES = new Set(['131026']);
 const OPT_OUT_META_ERROR_CODES = new Set(['131050']);

@@ -27,6 +27,9 @@ import {
   withTransaction,
 } from './db.ts';
 import {
+  buildActiveCalBookingSql,
+  buildActiveWebinarRegistrationSql,
+  buildNormalizedPhoneSql,
   isDownlineTelegramEligible,
   scheduleLeadNudgeSequence,
 } from './notificationScheduler.ts';
@@ -204,12 +207,14 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
     }
 
     const txOutcome = await runInTx(async (client) => {
-      // Serialize concurrent submissions for the same logical journey (session_id + phone_key)
-      // without requiring a schema migration or blanket phone uniqueness constraint.
+      // Serialize concurrent submissions for the same normalized phone across both same-session
+      // and cross-session requests (including missing/empty session_id fallback) with a bounded
+      // transaction-scoped lock timeout and zero deadlock risk (single lock per phone).
       if (phoneKeyForJourney) {
+        await client.query("SET LOCAL lock_timeout = '3000ms'");
         await client.query(
           'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
-          ['lead_capture_journey', `${sessionId}:${phoneKeyForJourney}`]
+          ['lead_capture_phone', phoneKeyForJourney]
         );
       }
 
@@ -226,8 +231,15 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
       );
 
       // Check for an existing lead in the same logical funnel journey (same session_id + normalized phone)
-      // that is still active (submitted within 24h, open unbooked within 72h, or holds an active valid booking).
-      // Stale historical leads/bookings outside this journey are NOT merged and never block returning prospects.
+      // under approved Option C policy (no arbitrary 24-hour reuse threshold):
+      // - Its existing nudge journey remains active under the established 72-hour lifecycle; OR
+      // - It has an active, valid booking (including pending_schedule Webinar.gg or confirmed
+      //   Cal.id awaiting scheduling resolution).
+      // Expired/cancelled journeys and stale historical bookings are NOT reused.
+      const activeCalSqlL = buildActiveCalBookingSql('l');
+      const activeWrSql = buildActiveWebinarRegistrationSql('wr', 'l_wr');
+      const normLeadPhoneSqlL = buildNormalizedPhoneSql('l.phone');
+      const normWrPhoneSql = buildNormalizedPhoneSql('wr.phone');
       let existingJourneyLead: ExistingJourneyLeadRow | null = null;
       if (phoneKeyForJourney) {
         const existingRes = await client.query<ExistingJourneyLeadRow>(
@@ -240,76 +252,31 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
                   COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed,
                   d.sponsor_code AS assigned_sponsor_code,
                   (
-                    (
-                      l.booking_status = 'booked'
-                      AND l.booking_cancelled_at IS NULL
-                      AND (
-                        (l.appointment_start_at IS NOT NULL AND l.appointment_start_at > NOW())
-                        OR (
-                          l.appointment_start_at IS NULL
-                          AND l.webinar_id IS NULL
-                          AND COALESCE(
-                            CASE WHEN l.booked_at ~ '^\\d{4}-\\d{2}-\\d{2}' THEN l.booked_at::timestamptz ELSE NULL END,
-                            l.created_at::timestamptz
-                          ) >= NOW() - INTERVAL '7 days'
-                        )
-                      )
-                    )
+                    ${activeCalSqlL}
                     OR EXISTS (
                       SELECT 1 FROM webinar_registrations wr
+                      LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
                       WHERE wr.lead_id = l.id
-                        AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule')
-                        AND wr.cancelled_at IS NULL
-                        AND (
-                          (wr.webinar_start_utc IS NOT NULL AND wr.webinar_start_utc > NOW())
-                          OR (
-                            wr.webinar_start_utc IS NULL
-                            AND wr.status = 'pending_schedule'
-                            AND wr.created_at >= NOW() - INTERVAL '7 days'
-                          )
-                        )
+                        AND ${activeWrSql}
                     )
                   ) AS has_active_booking
            FROM leads l
            LEFT JOIN downlines d ON d.id = l.assigned_downline_id
            WHERE l.session_id = $1
-             AND right(regexp_replace(l.phone, '[^0-9]', '', 'g'), 10) = $2
+             AND ${normLeadPhoneSqlL} = $2
              AND (
-               l.created_at::timestamptz >= NOW() - INTERVAL '24 hours'
-               OR (
+               (
                  l.booking_status = 'lead'
                  AND l.nudge_cancelled_at IS NULL
                  AND l.booking_cancelled_at IS NULL
                  AND COALESCE(l.nudge_anchor_at, l.created_at::timestamptz) >= NOW() - INTERVAL '72 hours'
                )
-               OR (
-                 l.booking_status = 'booked'
-                 AND l.booking_cancelled_at IS NULL
-                 AND (
-                   (l.appointment_start_at IS NOT NULL AND l.appointment_start_at > NOW())
-                   OR (
-                     l.appointment_start_at IS NULL
-                     AND l.webinar_id IS NULL
-                     AND COALESCE(
-                       CASE WHEN l.booked_at ~ '^\\d{4}-\\d{2}-\\d{2}' THEN l.booked_at::timestamptz ELSE NULL END,
-                       l.created_at::timestamptz
-                     ) >= NOW() - INTERVAL '7 days'
-                   )
-                 )
-               )
+               OR ${activeCalSqlL}
                OR EXISTS (
                  SELECT 1 FROM webinar_registrations wr
+                 LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
                  WHERE wr.lead_id = l.id
-                   AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule')
-                   AND wr.cancelled_at IS NULL
-                   AND (
-                     (wr.webinar_start_utc IS NOT NULL AND wr.webinar_start_utc > NOW())
-                     OR (
-                       wr.webinar_start_utc IS NULL
-                       AND wr.status = 'pending_schedule'
-                       AND wr.created_at >= NOW() - INTERVAL '7 days'
-                     )
-                   )
+                   AND ${activeWrSql}
                )
              )
            ORDER BY l.id DESC
@@ -343,7 +310,10 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
         // Preserve original consent evidence, opt-out/suppression, anchor timestamp, and sponsor routing.
         // Only fill missing email and reflect newly verified opt-out or explicit withdrawal (or fresh opt-in
         // when never opted out/suppressed).
-        let finalOptIn = existingJourneyLead.whatsapp_opt_in;
+        let finalOptIn =
+          whatsappOptIn === null && consentResolution.effectiveOptIn === false
+            ? false
+            : existingJourneyLead.whatsapp_opt_in;
         let finalOptOut = Boolean(
           existingJourneyLead.whatsapp_opt_out || consentResolution.effectiveOptOut
         );
@@ -353,6 +323,7 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
         let finalConsentSource = existingJourneyLead.whatsapp_consent_source;
         let finalConsentVersion = existingJourneyLead.whatsapp_consent_version;
 
+        let consentUpgradedToOptIn = false;
         if (consentResolution.effectiveOptOut || consentResolution.suppressed) {
           finalOptIn = false;
           finalOptOut = true;
@@ -406,6 +377,7 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
           !existingJourneyLead.whatsapp_suppressed
         ) {
           finalOptIn = true;
+          consentUpgradedToOptIn = true;
           finalConsentSource = consentResolution.consentSource;
           finalConsentVersion = consentResolution.consentVersion;
           await client.query(
@@ -443,16 +415,12 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
         const existingAnchorIso = Number.isNaN(parsedAnchor.getTime())
           ? now
           : parsedAnchor.toISOString();
-        const hasActiveBooking = Boolean(
-          existingJourneyLead.has_active_booking ||
-            existingJourneyLead.booking_status === 'booked' ||
-            existingJourneyLead.booking_status === 'attended' ||
-            existingJourneyLead.booking_status === 'closed'
-        );
+        const hasActiveBooking = Boolean(existingJourneyLead.has_active_booking);
 
         return {
           leadId: existingJourneyLead.id,
           deduplicated: true,
+          consentUpgradedToOptIn,
           sponsorConflict,
           hasActiveBooking,
           anchorIso: existingAnchorIso,
@@ -483,44 +451,26 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
       }
 
       // Check whether this normalized phone already has an active valid current booking
-      // (future confirmed webinar, recent pending_schedule webinar, or future Cal.id appointment).
-      // Stale historical bookings are explicitly excluded so returning prospects can start fresh.
+      // using the shared Option C eligibility predicates (future confirmed webinar,
+      // valid non-cancelled pending_schedule webinar with no 7-day threshold, or valid
+      // confirmed Cal.id appointment including unscheduled awaiting timestamp resolution).
+      // Stale historical bookings and incomplete lead rows are excluded.
       let phoneHasActiveCurrentBooking = false;
       if (phoneKeyForJourney) {
+        const activeCalSqlLb = buildActiveCalBookingSql('l_b');
+        const normLbPhoneSql = buildNormalizedPhoneSql('l_b.phone');
         const activeRes = await client.query<{ id: number }>(
           `SELECT id FROM (
              SELECT wr.id
              FROM webinar_registrations wr
              LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
-             WHERE right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10) = $1
-               AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule')
-               AND wr.cancelled_at IS NULL
-               AND COALESCE(l_wr.booking_cancelled_at IS NULL, TRUE)
-               AND (
-                 (wr.webinar_start_utc IS NOT NULL AND wr.webinar_start_utc > NOW())
-                 OR (
-                   wr.webinar_start_utc IS NULL
-                   AND wr.status = 'pending_schedule'
-                   AND wr.created_at >= NOW() - INTERVAL '7 days'
-                 )
-               )
+             WHERE ${normWrPhoneSql} = $1
+               AND ${activeWrSql}
              UNION ALL
              SELECT l_b.id
              FROM leads l_b
-             WHERE right(regexp_replace(l_b.phone, '[^0-9]', '', 'g'), 10) = $1
-               AND l_b.booking_status = 'booked'
-               AND l_b.booking_cancelled_at IS NULL
-               AND (
-                 (l_b.appointment_start_at IS NOT NULL AND l_b.appointment_start_at > NOW())
-                 OR (
-                   l_b.appointment_start_at IS NULL
-                   AND l_b.webinar_id IS NULL
-                   AND COALESCE(
-                     CASE WHEN l_b.booked_at ~ '^\\d{4}-\\d{2}-\\d{2}' THEN l_b.booked_at::timestamptz ELSE NULL END,
-                     l_b.created_at::timestamptz
-                   ) >= NOW() - INTERVAL '7 days'
-                 )
-               )
+             WHERE ${normLbPhoneSql} = $1
+               AND ${activeCalSqlLb}
            ) active_bookings
            LIMIT 1`,
           [phoneKeyForJourney]
@@ -528,9 +478,11 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
         phoneHasActiveCurrentBooking = (activeRes.rowCount ?? activeRes.rows.length) > 0;
       }
 
-      // Preserve the original qualifying event timestamp across open unbooked submissions within 72h.
+      // Preserve the original qualifying event timestamp across open unbooked submissions within 72h,
+      // and prevent scheduling a second overlapping nudge sequence for the same phone within that window.
       let preservedAnchorIso = injectedPriorAnchorIso ?? now;
-      if (!injectedPriorAnchorIso && phoneKeyForJourney && !phoneHasActiveCurrentBooking) {
+      let hasOverlappingOpenNudgeWindow = false;
+      if (phoneKeyForJourney && !phoneHasActiveCurrentBooking) {
         try {
           const existingAnchorRes = await client.query<{ anchor_at: string | Date | null }>(
             `SELECT COALESCE(nudge_anchor_at, created_at::timestamptz) AS anchor_at
@@ -546,9 +498,12 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
           );
           const priorAnchor = existingAnchorRes.rows[0]?.anchor_at;
           if (priorAnchor) {
-            const parsedPrior = new Date(priorAnchor);
-            if (!Number.isNaN(parsedPrior.getTime())) {
-              preservedAnchorIso = parsedPrior.toISOString();
+            hasOverlappingOpenNudgeWindow = true;
+            if (!injectedPriorAnchorIso) {
+              const parsedPrior = new Date(priorAnchor);
+              if (!Number.isNaN(parsedPrior.getTime())) {
+                preservedAnchorIso = parsedPrior.toISOString();
+              }
             }
           }
         } catch {
@@ -636,6 +591,7 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
       return {
         leadId: createdId,
         deduplicated: false,
+        consentUpgradedToOptIn: false,
         sponsorConflict: false,
         hasActiveBooking: phoneHasActiveCurrentBooking,
         anchorIso: preservedAnchorIso,
@@ -648,6 +604,7 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
         effectiveEmail: email || null,
         nudgeEligible:
           !phoneHasActiveCurrentBooking &&
+          !hasOverlappingOpenNudgeWindow &&
           consentResolution.effectiveOptIn === true &&
           !consentResolution.effectiveOptOut &&
           !consentResolution.suppressed,
@@ -659,6 +616,7 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
 
     if (
       txOutcome.nudgeEligible &&
+      (!txOutcome.deduplicated || txOutcome.consentUpgradedToOptIn) &&
       (scheduleNudges || (!hasExplicitTxMock && (process.env.DATABASE_URL || '').trim()))
     ) {
       const nudgeRunner = scheduleNudges ?? scheduleLeadNudgeSequence;

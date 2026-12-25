@@ -1039,7 +1039,7 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
 
       // 15. Webinar registrations queries
       if (
-        /SELECT id FROM webinar_registrations\s+WHERE lead_id = \$1 AND COALESCE\(status, 'confirmed'\) (?:= 'confirmed'|IN \('confirmed', 'pending_schedule'\))/i.test(
+        /SELECT (?:wr\.)?id\s+FROM webinar_registrations(?:\s+wr[\s\S]*WHERE wr\.lead_id = \$1|\s+WHERE lead_id = \$1 AND COALESCE\(status, 'confirmed'\) (?:= 'confirmed'|IN \('confirmed', 'pending_schedule'\)))/i.test(
           text
         )
       ) {
@@ -1208,22 +1208,58 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       }
 
       // 17. Lead capture & webhook dedup
-      if (/pg_advisory_xact_lock/i.test(text)) {
+      if (/SET LOCAL lock_timeout|pg_advisory_xact_lock/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }
       if (/SELECT l\.id, l\.email, l\.ref_id/i.test(text) || /active_bookings/i.test(text)) {
         return { rows: [], rowCount: 0 };
       }
+      if (/^SELECT j\.id FROM whatsapp_outbound_jobs j[\s\S]*j\.last_error_code = '131049'/i.test(text.trim())) {
+        const [phoneKey, workflows, excludeId] = params as [string, string[], number];
+        const hit = jobs.find(
+          (j) =>
+            normalizePhoneKey(j.phone_key || j.destination_phone) === phoneKey &&
+            workflows.includes(j.workflow) &&
+            j.status === 'dead_letter' &&
+            j.last_error_code === '131049' &&
+            j.id !== excludeId
+        );
+        return { rows: hit ? ([{ id: hit.id }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
+      }
+      if (/^SELECT wml\.id FROM whatsapp_message_logs wml[\s\S]*wml\.error_code = '131049'/i.test(text.trim())) {
+        const [phoneKey, workflows] = params as [string, string[]];
+        const hit = logs.find(
+          (l) =>
+            normalizePhoneKey(l.phoneKey) === phoneKey &&
+            workflows.includes(String(l.workflow)) &&
+            l.errorCode === '131049' &&
+            ['dead_letter', 'rejected_permanent'].includes(String(l.status)) &&
+            !l.reconciledAt
+        );
+        return { rows: hit ? ([{ id: Number(hit.id) }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
+      }
+      if (/^SELECT j\.id,\s+j\.lead_id,\s+j\.status,\s+j\.last_error_code/i.test(text.trim())) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^SELECT wml\.id\s+FROM whatsapp_message_logs wml\s+LEFT JOIN leads l_u/i.test(text.trim())) {
+        return { rows: [], rowCount: 0 };
+      }
       if (/UNION ALL\s+SELECT l_b\.id/i.test(text)) {
         return { rows: [], rowCount: 0 };
       }
-      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1/i.test(text)) {
-        const lid = Number(params[0]);
-        const workflows = params[1] as string[];
-        const excludeId = Number(params[2]);
+      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE[\s\S]*lead_id = \$1/i.test(text)) {
+        const [lid, workflows, excludeId, phoneKey] = params as [
+          number,
+          string[],
+          number,
+          string | undefined,
+        ];
         const hit = jobs.find(
           (j) =>
-            j.lead_id === lid &&
+            (j.lead_id === lid ||
+              (phoneKey !== undefined &&
+                j.phone_key === phoneKey &&
+                Date.parse(String(j.created_at)) >= nowMs - 72 * 60 * 60 * 1000)) &&
             workflows.includes(j.workflow) &&
             ['suppressed', 'dead_letter', 'uncertain_timeout'].includes(j.status) &&
             j.id !== excludeId
@@ -1834,6 +1870,23 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
     assert.equal(telegramCalls.length, 1);
 
     // Webinar.gg registration confirmation strips one-time token from DL 60-min reminder URL
+    db.webinarRegs.push({
+      id: 99,
+      lead_id: lead.id,
+      webinar_id: 'w1',
+      webinar_title: 'Crestline Live Briefing',
+      webinar_start_utc: '2026-12-21T13:30:00.000Z',
+      webinar_url: 'https://webinar.gg/room/w1?token=secret-user-token',
+      email: lead.email || 'meera@example.com',
+      phone: lead.phone,
+      full_name: lead.name,
+      status: 'confirmed',
+      cancelled_at: null,
+      reminder_24h_sent: false,
+      reminder_1h_sent: false,
+      last_morning_reminder_date: null,
+      created_at: db.getNowMs() ? new Date(db.getNowMs()).toISOString() : '2026-12-18T10:00:00.000Z',
+    });
     const webOut = await handlePostBookingNotifications(
       {
         bookingType: 'webinar_gg',

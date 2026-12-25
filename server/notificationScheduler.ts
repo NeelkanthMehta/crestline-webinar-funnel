@@ -29,6 +29,77 @@ const ONE_DAY_MS = 24 * ONE_HOUR_MS;
 const MORNING_REMINDER_WINDOW_MS = 3 * ONE_HOUR_MS;
 export const NUDGE_SEQUENCE_EXPIRY_MS = 72 * ONE_HOUR_MS;
 
+/**
+ * Shared SQL helper normalizing phone strings to trailing 10 digits for
+ * consistent cross-format matching without mutating stored rows.
+ */
+export function buildNormalizedPhoneSql(expr: string): string {
+  const safeExpr = /^COALESCE\(/i.test(expr.trim()) ? expr : `COALESCE(${expr}, '')`;
+  return `right(regexp_replace(${safeExpr}, '[^0-9]', '', 'g'), 10)`;
+}
+
+/**
+ * Shared SQL predicate for a valid, non-cancelled Webinar.gg registration.
+ * Approved Option C policy:
+ * - No arbitrary 7-day threshold on pending_schedule registrations.
+ * - Valid pending_schedule registrations stay active until schedule resolution,
+ *   explicit cancellation, or approved booking lifecycle invalidation.
+ * - Excludes cancelled, past confirmed, deleted/erased linked leads, and
+ *   admin-reverted webinar bookings.
+ */
+export function buildActiveWebinarRegistrationSql(
+  wrAlias = 'wr',
+  leadAlias = 'l_wr'
+): string {
+  return `(
+    COALESCE(${wrAlias}.status, 'confirmed') IN ('confirmed', 'pending_schedule')
+    AND ${wrAlias}.cancelled_at IS NULL
+    AND (
+      ${wrAlias}.lead_id IS NULL
+      OR (
+        ${leadAlias}.id IS NOT NULL
+        AND ${leadAlias}.booking_cancelled_at IS NULL
+        AND NOT (
+          ${leadAlias}.booking_status = 'lead'
+          AND (${leadAlias}.webinar_id IS NULL OR ${leadAlias}.webinar_id = ${wrAlias}.webinar_id)
+        )
+      )
+    )
+    AND (
+      (${wrAlias}.webinar_start_utc IS NOT NULL AND ${wrAlias}.webinar_start_utc > NOW())
+      OR (
+        ${wrAlias}.webinar_start_utc IS NULL
+        AND COALESCE(${wrAlias}.status, 'confirmed') = 'pending_schedule'
+      )
+    )
+  )`;
+}
+
+/**
+ * Shared SQL predicate for a valid, non-cancelled confirmed Cal.id booking.
+ * Approved Option C policy:
+ * - No arbitrary 7-day threshold when appointment_start_at is temporarily NULL.
+ * - Excludes arbitrary incomplete lead records lacking both cal_booking_uid and booked_at.
+ * - Excludes cancelled bookings and webinar bookings (tracked via webinar_registrations).
+ */
+export function buildActiveCalBookingSql(leadAlias = 'l_b'): string {
+  return `(
+    ${leadAlias}.booking_status = 'booked'
+    AND ${leadAlias}.booking_cancelled_at IS NULL
+    AND ${leadAlias}.webinar_id IS NULL
+    AND (
+      (${leadAlias}.appointment_start_at IS NOT NULL AND ${leadAlias}.appointment_start_at > NOW())
+      OR (
+        ${leadAlias}.appointment_start_at IS NULL
+        AND (
+          NULLIF(BTRIM(COALESCE(${leadAlias}.cal_booking_uid, '')), '') IS NOT NULL
+          OR NULLIF(BTRIM(COALESCE(${leadAlias}.booked_at, '')), '') IS NOT NULL
+        )
+      )
+    )
+  )`;
+}
+
 export const NUDGE_WORKFLOWS = [
   'crestline_nudge_01_gentle',
   'crestline_nudge_02_interest',
@@ -1093,16 +1164,24 @@ export async function scheduleBookingReminders(
         : input.dlJoinUrl || input.leadJoinUrl;
 
     let participantCount = 1;
+    let shouldScheduleDl = true;
     if (input.bookingType === 'webinar_gg' && input.webinarId) {
       participantCount = await countConfirmedWebinarParticipantsForDownline(
         input.downline.id,
         input.webinarId,
-        runner
+        runner,
+        eventIso
       );
-      if (participantCount < 1) participantCount = 1;
+      if (participantCount <= 0) {
+        shouldScheduleDl = false;
+      }
     }
 
-    if (!dlEligibility.allowed) {
+    if (!shouldScheduleDl) {
+      console.info(
+        `[ReminderSchedule] Skipping DL 60-min Telegram reminder for downline=${input.downline.id}: 0 eligible confirmed participants for webinar=${input.webinarId}.`
+      );
+    } else if (!dlEligibility.allowed) {
       if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
         await recordBlockedOutboundJob(
           {
@@ -1186,19 +1265,42 @@ export async function scheduleBookingReminders(
 export async function countConfirmedWebinarParticipantsForDownline(
   downlineId: number,
   webinarId: string,
-  runner: QueryRunner = getPool()
+  runner: QueryRunner = getPool(),
+  eventStartUtc?: string | Date | null
 ): Promise<number> {
-  const res = await runner.query<{ count: string | number }>(
-    `SELECT COUNT(DISTINCT wr.id)::int AS count
-     FROM webinar_registrations wr
-     INNER JOIN leads l ON l.id = wr.lead_id
-     WHERE wr.webinar_id = $1
-       AND COALESCE(wr.status, 'confirmed') = 'confirmed'
-       AND wr.cancelled_at IS NULL
-       AND l.assigned_downline_id = $2
-       AND l.booking_cancelled_at IS NULL`,
-    [webinarId, downlineId]
-  );
+  const parsedStartMs = eventStartUtc
+    ? eventStartUtc instanceof Date
+      ? eventStartUtc.getTime()
+      : Date.parse(eventStartUtc)
+    : NaN;
+  const startIso = Number.isFinite(parsedStartMs) ? new Date(parsedStartMs).toISOString() : null;
+
+  const res = startIso
+    ? await runner.query<{ count: string | number }>(
+        `SELECT COUNT(DISTINCT wr.id)::int AS count
+         FROM webinar_registrations wr
+         INNER JOIN leads l ON l.id = wr.lead_id
+         WHERE wr.webinar_id = $1
+           AND COALESCE(wr.status, 'confirmed') = 'confirmed'
+           AND wr.cancelled_at IS NULL
+           AND wr.webinar_start_utc = $3::timestamptz
+           AND l.assigned_downline_id = $2
+           AND l.booking_cancelled_at IS NULL
+           AND NOT (l.booking_status = 'lead' AND (l.webinar_id IS NULL OR l.webinar_id = wr.webinar_id))`,
+        [webinarId, downlineId, startIso]
+      )
+    : await runner.query<{ count: string | number }>(
+        `SELECT COUNT(DISTINCT wr.id)::int AS count
+         FROM webinar_registrations wr
+         INNER JOIN leads l ON l.id = wr.lead_id
+         WHERE wr.webinar_id = $1
+           AND COALESCE(wr.status, 'confirmed') = 'confirmed'
+           AND wr.cancelled_at IS NULL
+           AND l.assigned_downline_id = $2
+           AND l.booking_cancelled_at IS NULL
+           AND NOT (l.booking_status = 'lead' AND (l.webinar_id IS NULL OR l.webinar_id = wr.webinar_id))`,
+        [webinarId, downlineId]
+      );
   const raw = res.rows[0]?.count ?? 0;
   return typeof raw === 'number' ? raw : Number.parseInt(String(raw), 10) || 0;
 }

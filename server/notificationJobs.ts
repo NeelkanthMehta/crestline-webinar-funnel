@@ -1121,16 +1121,21 @@ export function deriveWhatsAppDeliveryStages(input: {
   accepted_at?: string | Date | null;
   reconciled_at?: string | Date | null;
   last_error_code?: string | null;
+  cancel_reason?: string | null;
 }): HonestDeliveryStages {
   const status = String(input.status || '').trim().toLowerCase();
   const provider = String(input.provider || '').trim().toLowerCase();
   const lastErrorCode = String(input.last_error_code || '').trim();
+  const cancelReason = String(input.cancel_reason || '').trim();
   const attempts = Number(input.attempts ?? 0);
   const isBlockedUnavailable =
     status === 'blocked_provider_unavailable' || status === 'provider_unavailable';
   const isSuppressed =
     status === 'suppressed' || status === 'suppressed_opt_out' || status === 'suppressed_no_consent';
   const isCancelled = status === 'cancelled';
+  const isDeferred =
+    lastErrorCode === 'BUDGET_DEFERRED' &&
+    (status === 'pending' || status === 'failed_retryable');
   const requestAttempted = !isBlockedUnavailable && !isSuppressed && !isCancelled && attempts > 0;
 
   const isAccepted =
@@ -1138,6 +1143,7 @@ export function deriveWhatsAppDeliveryStages(input: {
     (status === 'accepted' || input.accepted === true || Boolean(input.accepted_at));
   const isFailed =
     !isBlockedUnavailable &&
+    !isDeferred &&
     (status === 'dead_letter' ||
       status === 'rejected_permanent' ||
       status === 'failed_transient' ||
@@ -1163,8 +1169,16 @@ export function deriveWhatsAppDeliveryStages(input: {
       provider === 'wanotifier'
         ? 'Blocked: Outbound WhatsApp lead notifications are disabled (WHATSAPP_LEAD_NOTIFICATIONS_ENABLED is not "true") — retained in outbox (no HTTP attempt, not delivered)'
         : 'Blocked: Telegram delivery is unavailable (unconfigured or global kill switch disabled) — retained in outbox (no WhatsApp fallback, not delivered)';
+  } else if (isDeferred) {
+    honestSummary =
+      'Deferred before provider request (cron execution budget reserve reached); retained for next cycle';
   } else if (isCancelled) {
-    honestSummary = 'Cancelled before send (booking confirmed, rescheduled, cancelled, or expired)';
+    honestSummary =
+      cancelReason === 'prior_nudge_marketing_restricted_131049'
+        ? 'Cancelled before send (held after prior Meta 131049 marketing restriction; consent unchanged, pending provider guidance)'
+        : cancelReason === 'duplicate_nudge_phone_journey_already_sent'
+          ? 'Cancelled before send (duplicate overlapping nudge journey already sent for this phone)'
+          : 'Cancelled before send (booking confirmed, rescheduled, cancelled, or expired)';
   } else if (isSuppressed) {
     honestSummary =
       provider === 'telegram'

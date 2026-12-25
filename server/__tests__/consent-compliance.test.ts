@@ -264,7 +264,7 @@ function createPhase6Db() {
         return { rows: [], rowCount: 1 };
       }
 
-      if (/pg_advisory_xact_lock/i.test(text)) {
+      if (/SET LOCAL lock_timeout|pg_advisory_xact_lock/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }
 

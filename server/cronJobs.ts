@@ -23,6 +23,7 @@ import {
 import {
   cancelOutboundJobById,
   claimExistingDueJob,
+  claimOrEnqueueOutboundJob,
   enqueueAndDispatchWhatsAppJob,
   executeClaimedOutboundJob,
   findDueRetryableOutboundJobs,
@@ -33,13 +34,17 @@ import {
   reconcileAcceptedJobFlags,
   recordBlockedOutboundJob,
   recoverStaleProcessingJobs,
+  releaseUnstartedClaimedJob,
   type TelegramSendRequest,
   type WhatsAppOutboundJobRow,
 } from './notificationJobs.ts';
 import {
   addDaysToIstDate,
   type BookingNotificationDeps,
+  buildActiveCalBookingSql,
+  buildActiveWebinarRegistrationSql,
   buildLeadResumeUrl,
+  buildNormalizedPhoneSql,
   cancelPendingLeadNudges,
   computeBookingReminderPlan,
   countConfirmedWebinarParticipantsForDownline,
@@ -173,7 +178,8 @@ async function checkCandidateBeforeDispatch(
   sentMorningPhonesToday: Set<string>,
   dispatchedNudgeLeadIds: Set<number>,
   checkDlTelegram: NonNullable<BookingNotificationDeps['checkDownlineTelegramEligible']> = isDownlineTelegramEligible,
-  whatsappEnabled = true
+  whatsappEnabled = true,
+  dispatchedNudgePhoneKeys: Set<string> = new Set()
 ): Promise<
   | { action: 'dispatch' }
   | { action: 'cancel'; reason: string; status: 'cancelled' | 'suppressed' }
@@ -226,7 +232,11 @@ async function checkCandidateBeforeDispatch(
     if (!candidate.lead_id) {
       return { action: 'cancel', reason: 'missing_lead_id', status: 'cancelled' };
     }
-    if (dispatchedNudgeLeadIds.has(candidate.lead_id)) {
+    const candidatePhoneKey = normalizePhoneKey(candidate.phone_key || candidate.destination_phone);
+    if (
+      dispatchedNudgeLeadIds.has(candidate.lead_id) ||
+      (candidatePhoneKey && dispatchedNudgePhoneKeys.has(candidatePhoneKey))
+    ) {
       return { action: 'defer' };
     }
 
@@ -259,9 +269,13 @@ async function checkCandidateBeforeDispatch(
       return { action: 'cancel', reason: 'lead_opted_out_or_no_consent', status: 'suppressed' };
     }
 
+    const activeWrSqlForLead = buildActiveWebinarRegistrationSql('wr', 'l_wr');
     const regCheck = await runner.query<{ id: number }>(
-      `SELECT id FROM webinar_registrations
-       WHERE lead_id = $1 AND COALESCE(status, 'confirmed') IN ('confirmed', 'pending_schedule') AND cancelled_at IS NULL
+      `SELECT wr.id
+       FROM webinar_registrations wr
+       LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
+       WHERE wr.lead_id = $1
+         AND ${activeWrSqlForLead}
        LIMIT 1`,
       [candidate.lead_id]
     );
@@ -269,11 +283,16 @@ async function checkCandidateBeforeDispatch(
       return { action: 'cancel', reason: 'lead_has_webinar_registration', status: 'cancelled' };
     }
 
-    // Check if an earlier stage for this lead became suppressed/dead_letter (including Meta 131049)
-    // or has an unreconciled uncertain_timeout delivery.
-    // Fail closed on subsequent marketing nudges when provider contract does not confirm eligibility,
-    // without interpreting Meta 131049 as an explicit consent withdrawal.
-    const blockedPrior = await runner.query<{
+    const anchorRaw = lead.nudge_anchor_at || lead.created_at;
+    const anchorMs = new Date(anchorRaw).getTime();
+    const candidateAnchorIso = Number.isFinite(anchorMs)
+      ? new Date(anchorMs).toISOString()
+      : new Date(nowMs).toISOString();
+    const normJobPhoneSql = buildNormalizedPhoneSql("COALESCE(NULLIF(j.phone_key, ''), j.destination_phone)");
+    const normLogPhoneSql = buildNormalizedPhoneSql('wml.phone_key');
+
+    // 1. Check prior blocked/suppressed/uncertain nudge jobs on the same lead.
+    const blockedPriorLead = await runner.query<{
       id: number;
       status?: string;
       last_error_code?: string | null;
@@ -286,15 +305,15 @@ async function checkCandidateBeforeDispatch(
        LIMIT 1`,
       [candidate.lead_id, [...NUDGE_WORKFLOWS], candidate.id]
     );
-    const priorRow = blockedPrior.rows[0];
-    if (priorRow) {
-      if (priorRow.status === 'uncertain_timeout') {
+    const priorLeadRow = blockedPriorLead.rows[0];
+    if (priorLeadRow) {
+      if (priorLeadRow.status === 'uncertain_timeout') {
         return { action: 'defer' };
       }
-      if (priorRow.status === 'suppressed') {
+      if (priorLeadRow.status === 'suppressed') {
         return { action: 'cancel', reason: 'prior_nudge_suppressed', status: 'suppressed' };
       }
-      if (priorRow.status === 'dead_letter' && priorRow.last_error_code === '131049') {
+      if (priorLeadRow.status === 'dead_letter' && priorLeadRow.last_error_code === '131049') {
         return {
           action: 'cancel',
           reason: 'prior_nudge_marketing_restricted_131049',
@@ -304,34 +323,178 @@ async function checkCandidateBeforeDispatch(
       return { action: 'cancel', reason: 'prior_nudge_ineligible', status: 'cancelled' };
     }
 
-    // Also block nudges if the normalized phone already holds an active valid current booking
-    // (future confirmed webinar, recent pending_schedule webinar, or future Cal.id appointment).
-    const candidatePhoneKey = normalizePhoneKey(candidate.phone_key || candidate.destination_phone);
+    // 2. Approved conservative fail-closed Meta 131049 policy (pending verified WANotifier/Meta
+    // guidance): NEVER automatically clear an unresolved 131049 marketing restriction after the
+    // 72h nudge lifecycle (the 72h lifecycle is NOT a Meta-approved cooldown). Check durable
+    // job AND message-log evidence across the normalized recipient phone with no expiry window,
+    // without modifying consent or blocking utility confirmations/reminders or DL Telegram.
     if (candidatePhoneKey) {
+      const restrictedJob = await runner.query<{ id: number }>(
+        `SELECT j.id FROM whatsapp_outbound_jobs j
+         WHERE ${normJobPhoneSql} = $1
+           AND j.workflow = ANY($2::text[])
+           AND j.status = 'dead_letter'
+           AND j.last_error_code = '131049'
+           AND j.id <> $3
+         LIMIT 1`,
+        [candidatePhoneKey, [...NUDGE_WORKFLOWS], candidate.id]
+      );
+      if ((restrictedJob.rowCount ?? restrictedJob.rows.length) > 0) {
+        return {
+          action: 'cancel',
+          reason: 'prior_nudge_marketing_restricted_131049',
+          status: 'cancelled',
+        };
+      }
+
+      const restrictedLog = await runner.query<{ id: number }>(
+        `SELECT wml.id FROM whatsapp_message_logs wml
+         WHERE ${normLogPhoneSql} = $1
+           AND wml.workflow = ANY($2::text[])
+           AND wml.error_code = '131049'
+           AND wml.status IN ('dead_letter', 'rejected_permanent')
+           AND wml.reconciled_at IS NULL
+         LIMIT 1`,
+        [candidatePhoneKey, [...NUDGE_WORKFLOWS]]
+      );
+      if ((restrictedLog.rowCount ?? restrictedLog.rows.length) > 0) {
+        return {
+          action: 'cancel',
+          reason: 'prior_nudge_marketing_restricted_131049',
+          status: 'cancelled',
+        };
+      }
+
+      // 3. Durable cross-cycle, cross-lead nudge deduplication across separate cron cycles,
+      // process restarts, and historical duplicate leads sharing the same normalized phone
+      // within overlapping 72h journey anchor windows (never relies solely on in-memory Sets).
+      // Legitimate later stages on the owning lead (j.lead_id = candidate.lead_id) are untouched;
+      // subsequent journeys whose anchor is >= 72h apart remain eligible.
+      const siblingPhoneJobs = await runner.query<{
+        id: number;
+        lead_id: number | null;
+        status: string;
+        last_error_code: string | null;
+        other_anchor_at: string | Date | null;
+        other_eligible: boolean | null;
+      }>(
+        `SELECT j.id,
+                j.lead_id,
+                j.status,
+                j.last_error_code,
+                COALESCE(l_j.nudge_anchor_at, l_j.created_at::timestamptz, j.created_at) AS other_anchor_at,
+                (
+                  l_j.id IS NOT NULL
+                  AND l_j.booking_status = 'lead'
+                  AND l_j.nudge_cancelled_at IS NULL
+                  AND l_j.booking_cancelled_at IS NULL
+                  AND l_j.whatsapp_opt_in = TRUE
+                  AND COALESCE(l_j.whatsapp_opt_out, FALSE) = FALSE
+                  AND COALESCE(l_j.whatsapp_suppressed, FALSE) = FALSE
+                ) AS other_eligible
+         FROM whatsapp_outbound_jobs j
+         LEFT JOIN leads l_j ON l_j.id = j.lead_id
+         WHERE ${normJobPhoneSql} = $1
+           AND j.workflow = ANY($2::text[])
+           AND j.id <> $3
+           AND (j.lead_id IS NULL OR j.lead_id <> $4)
+           AND j.status IN ('accepted', 'processing', 'failed_retryable', 'uncertain_timeout', 'suppressed', 'dead_letter', 'pending')
+           AND COALESCE(l_j.nudge_anchor_at, l_j.created_at::timestamptz, j.created_at) >= $5::timestamptz - INTERVAL '72 hours'
+           AND COALESCE(l_j.nudge_anchor_at, l_j.created_at::timestamptz, j.created_at) <= $5::timestamptz + INTERVAL '72 hours'
+         ORDER BY
+           CASE j.status
+             WHEN 'dead_letter' THEN 0
+             WHEN 'suppressed' THEN 1
+             WHEN 'accepted' THEN 2
+             WHEN 'uncertain_timeout' THEN 3
+             WHEN 'processing' THEN 4
+             WHEN 'failed_retryable' THEN 5
+             ELSE 6
+           END ASC,
+           COALESCE(l_j.nudge_anchor_at, l_j.created_at::timestamptz, j.created_at) ASC,
+           COALESCE(j.lead_id, 0) ASC,
+           j.id ASC
+         LIMIT 20`,
+        [candidatePhoneKey, [...NUDGE_WORKFLOWS], candidate.id, candidate.lead_id, candidateAnchorIso]
+      );
+      const candidateAnchorMs = Date.parse(candidateAnchorIso);
+      for (const sib of siblingPhoneJobs.rows) {
+        if (sib.status === 'dead_letter' && sib.last_error_code === '131049') {
+          return {
+            action: 'cancel',
+            reason: 'prior_nudge_marketing_restricted_131049',
+            status: 'cancelled',
+          };
+        }
+        if (sib.status === 'suppressed') {
+          return { action: 'cancel', reason: 'prior_nudge_suppressed', status: 'suppressed' };
+        }
+        if (sib.status === 'dead_letter') {
+          return { action: 'cancel', reason: 'prior_nudge_ineligible', status: 'cancelled' };
+        }
+        if (sib.status === 'accepted') {
+          return {
+            action: 'cancel',
+            reason: 'duplicate_nudge_phone_journey_already_sent',
+            status: 'cancelled',
+          };
+        }
+        if (
+          sib.status === 'processing' ||
+          sib.status === 'failed_retryable' ||
+          sib.status === 'uncertain_timeout'
+        ) {
+          return { action: 'defer' };
+        }
+        // Deterministic ownership when multiple overlapping leads only have pending jobs:
+        // defer to the strictly earlier eligible (anchor_at, lead_id) owner.
+        if (sib.status === 'pending' && sib.other_eligible === true && sib.lead_id !== null) {
+          const sibAnchorMs = sib.other_anchor_at ? new Date(sib.other_anchor_at).getTime() : NaN;
+          if (
+            Number.isFinite(sibAnchorMs) &&
+            (sibAnchorMs < candidateAnchorMs ||
+              (sibAnchorMs === candidateAnchorMs && sib.lead_id < candidate.lead_id))
+          ) {
+            return { action: 'defer' };
+          }
+        }
+      }
+
+      // Check unreconciled uncertain_timeout logs for the same phone in an overlapping 72h anchor window
+      const uncertainLog = await runner.query<{ id: number }>(
+        `SELECT wml.id
+         FROM whatsapp_message_logs wml
+         LEFT JOIN leads l_u ON l_u.id = wml.lead_id
+         WHERE ${normLogPhoneSql} = $1
+           AND wml.workflow = ANY($2::text[])
+           AND wml.status = 'uncertain_timeout'
+           AND wml.reconciled_at IS NULL
+           AND COALESCE(l_u.nudge_anchor_at, l_u.created_at::timestamptz, wml.created_at) >= $3::timestamptz - INTERVAL '72 hours'
+           AND COALESCE(l_u.nudge_anchor_at, l_u.created_at::timestamptz, wml.created_at) <= $3::timestamptz + INTERVAL '72 hours'
+         LIMIT 1`,
+        [candidatePhoneKey, [...NUDGE_WORKFLOWS], candidateAnchorIso]
+      );
+      if ((uncertainLog.rowCount ?? uncertainLog.rows.length) > 0) {
+        return { action: 'defer' };
+      }
+
+      // Also block nudges if the normalized phone already holds an active valid current booking
+      // using shared Option C eligibility predicates (no 7-day threshold on pending_schedule
+      // Webinar.gg or unscheduled confirmed Cal.id bookings).
+      const activeCalSqlLb = buildActiveCalBookingSql('l_b');
+      const normWrPhoneSql = buildNormalizedPhoneSql('wr.phone');
+      const normLbPhoneSql = buildNormalizedPhoneSql('l_b.phone');
       const activePhoneBooking = await runner.query<{ id: number }>(
         `SELECT wr.id
          FROM webinar_registrations wr
          LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
-         WHERE right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10) = $1
-           AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule')
-           AND wr.cancelled_at IS NULL
-           AND COALESCE(l_wr.booking_cancelled_at IS NULL, TRUE)
-           AND (
-             (wr.webinar_start_utc IS NOT NULL AND wr.webinar_start_utc > NOW())
-             OR (
-               wr.webinar_start_utc IS NULL
-               AND wr.status = 'pending_schedule'
-               AND wr.created_at >= NOW() - INTERVAL '7 days'
-             )
-           )
+         WHERE ${normWrPhoneSql} = $1
+           AND ${activeWrSqlForLead}
          UNION ALL
          SELECT l_b.id
          FROM leads l_b
-         WHERE right(regexp_replace(l_b.phone, '[^0-9]', '', 'g'), 10) = $1
-           AND l_b.booking_status = 'booked'
-           AND l_b.booking_cancelled_at IS NULL
-           AND l_b.appointment_start_at IS NOT NULL
-           AND l_b.appointment_start_at > NOW()
+         WHERE ${normLbPhoneSql} = $1
+           AND ${activeCalSqlLb}
          LIMIT 1`,
         [candidatePhoneKey]
       );
@@ -340,8 +503,6 @@ async function checkCandidateBeforeDispatch(
       }
     }
 
-    const anchorRaw = lead.nudge_anchor_at || lead.created_at;
-    const anchorMs = new Date(anchorRaw).getTime();
     const evalOutcome = evaluateDueNudgeStage(anchorMs, nowMs, lead.nudge_stage_sent);
     if (evalOutcome.kind === 'expired') {
       return { action: 'cancel', reason: 'nudge_sequence_expired', status: 'cancelled' };
@@ -447,6 +608,9 @@ async function checkCandidateBeforeDispatch(
         regLeadBookingCancelled;
 
       if (isAggregatedDlWebinar) {
+        if (reg && reg.webinar_id && reg.webinar_id !== metadata.webinarId) {
+          return { action: 'cancel', reason: 'webinar_lead_identity_mismatch', status: 'cancelled' };
+        }
         // An aggregated DL webinar reminder stays valid if another participant for the
         // same DL and webinar remains confirmed (checked below via countConfirmedWebinarParticipantsForDownline).
         if (!regCancelledOrInvalid && Number.isFinite(regStartMs) && regStartMs <= nowMs) {
@@ -573,7 +737,8 @@ async function checkCandidateBeforeDispatch(
         const count = await countConfirmedWebinarParticipantsForDownline(
           dl.id,
           metadata.webinarId,
-          runner
+          runner,
+          eventStartIso
         );
         if (count <= 0) {
           return { action: 'cancel', reason: 'no_confirmed_participants_for_dl', status: 'cancelled' };
@@ -884,7 +1049,9 @@ export async function runWhatsAppCronCycle(
 
   const sentMorningPhonesToday = new Set<string>();
   const dispatchedNudgeLeadIds = new Set<number>();
+  const dispatchedNudgePhoneKeys = new Set<string>();
   const attemptedNudgeLeadIds = new Set<number>();
+  const attemptedNudgePhoneKeys = new Set<string>();
   const attemptedCalLeadIds = new Set<number>();
   const attemptedWebinarRegIds = new Set<number>();
   const checkDlTelegram = deps.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
@@ -969,7 +1136,8 @@ export async function runWhatsAppCronCycle(
         sentMorningPhonesToday,
         dispatchedNudgeLeadIds,
         checkDlTelegram,
-        whatsappEnabled
+        whatsappEnabled,
+        dispatchedNudgePhoneKeys
       );
       if (decision.action === 'cancel') {
         const changed = await cancelOutboundJobById(
@@ -1032,6 +1200,8 @@ export async function runWhatsAppCronCycle(
       if (outcome.finalStatus === 'accepted') {
         if (isNudgeWorkflow(claimed.workflow) && claimed.lead_id) {
           dispatchedNudgeLeadIds.add(claimed.lead_id);
+          const pk = normalizePhoneKey(claimed.phone_key || claimed.destination_phone);
+          if (pk) dispatchedNudgePhoneKeys.add(pk);
         }
         if (isMorningReminderWorkflow(claimed.workflow)) {
           const p = parseJobPayload(claimed.payload);
@@ -1067,6 +1237,14 @@ export async function runWhatsAppCronCycle(
       return { processed: 0, deferred: true };
     }
 
+    const activeWrSql = buildActiveWebinarRegistrationSql('wr', 'l_wr');
+    const activeCalSqlLb = buildActiveCalBookingSql('l_b');
+    const normLeadPhoneSql = buildNormalizedPhoneSql('leads.phone');
+    const normWrPhoneSql = buildNormalizedPhoneSql('wr.phone');
+    const normLbPhoneSql = buildNormalizedPhoneSql('l_b.phone');
+    const normJobPhoneSql = buildNormalizedPhoneSql("COALESCE(NULLIF(j.phone_key, ''), j.destination_phone)");
+    const normLogPhoneSql = buildNormalizedPhoneSql('wml.phone_key');
+    const normOtherLeadPhoneSql = buildNormalizedPhoneSql('l_w.phone');
     const nudgeRows = await runner.query<{
       id: number;
       name: string;
@@ -1092,58 +1270,107 @@ export async function runWhatsAppCronCycle(
            LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
            WHERE (
              wr.lead_id = leads.id
-             OR (
-               right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10) = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
-               AND (
-                 (wr.webinar_start_utc IS NOT NULL AND wr.webinar_start_utc > NOW())
-                 OR (
-                   wr.webinar_start_utc IS NULL
-                   AND wr.status = 'pending_schedule'
-                   AND wr.created_at >= NOW() - INTERVAL '7 days'
-                 )
-               )
-             )
+             OR ${normWrPhoneSql} = ${normLeadPhoneSql}
            )
-             AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule')
-             AND wr.cancelled_at IS NULL
-             AND COALESCE(l_wr.booking_cancelled_at IS NULL, TRUE)
+             AND ${activeWrSql}
          )
          AND NOT EXISTS (
            SELECT 1 FROM leads l_b
            WHERE l_b.id <> leads.id
-             AND right(regexp_replace(l_b.phone, '[^0-9]', '', 'g'), 10) = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
-             AND l_b.booking_status = 'booked'
-             AND l_b.booking_cancelled_at IS NULL
-             AND l_b.appointment_start_at IS NOT NULL
-             AND l_b.appointment_start_at > NOW()
+             AND ${normLbPhoneSql} = ${normLeadPhoneSql}
+             AND ${activeCalSqlLb}
          )
          AND NOT EXISTS (
            SELECT 1 FROM whatsapp_opt_outs wo
-           WHERE wo.phone_key = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
+           WHERE wo.phone_key = ${normLeadPhoneSql}
              AND wo.is_opted_out = TRUE
          )
          AND NOT EXISTS (
            SELECT 1 FROM whatsapp_consents wc
-           WHERE wc.phone_key = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
+           WHERE wc.phone_key = ${normLeadPhoneSql}
              AND (wc.suppressed = TRUE OR wc.opt_in_status = FALSE)
          )
+         -- Unresolved Meta 131049 marketing restriction (NO 72h expiry window; 72h is NOT a Meta cooldown)
          AND NOT EXISTS (
            SELECT 1 FROM whatsapp_outbound_jobs j
-           WHERE j.lead_id = leads.id
+           WHERE ${normJobPhoneSql} = ${normLeadPhoneSql}
              AND j.workflow = ANY($1::text[])
+             AND j.status = 'dead_letter'
+             AND j.last_error_code = '131049'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM whatsapp_message_logs wml
+           WHERE ${normLogPhoneSql} = ${normLeadPhoneSql}
+             AND wml.workflow = ANY($1::text[])
+             AND wml.error_code = '131049'
+             AND wml.status IN ('dead_letter', 'rejected_permanent')
+             AND wml.reconciled_at IS NULL
+         )
+         -- Prior blocked/suppressed/dead_letter on same lead or overlapping 72h anchor window,
+         -- and durable cross-cycle dedup against sibling leads with accepted/in-flight/retryable/uncertain jobs.
+         AND NOT EXISTS (
+           SELECT 1 FROM whatsapp_outbound_jobs j
+           LEFT JOIN leads l_j ON l_j.id = j.lead_id
+           WHERE (
+             (
+               j.lead_id = leads.id
+               AND j.status IN ('suppressed', 'dead_letter', 'uncertain_timeout')
+             )
+             OR (
+               j.lead_id = leads.id
+               AND j.status = 'blocked_provider_unavailable'
+               AND COALESCE(j.last_error_code, '') = 'WHATSAPP_NOTIFICATIONS_DISABLED'
+             )
+             OR (
+               (j.lead_id IS NULL OR j.lead_id <> leads.id)
+               AND ${normJobPhoneSql} = ${normLeadPhoneSql}
+               AND COALESCE(l_j.nudge_anchor_at, l_j.created_at::timestamptz, j.created_at) >= COALESCE(leads.nudge_anchor_at, leads.created_at::timestamptz) - INTERVAL '72 hours'
+               AND COALESCE(l_j.nudge_anchor_at, l_j.created_at::timestamptz, j.created_at) <= COALESCE(leads.nudge_anchor_at, leads.created_at::timestamptz) + INTERVAL '72 hours'
+               AND (
+                 j.status IN ('accepted', 'processing', 'failed_retryable', 'uncertain_timeout', 'suppressed', 'dead_letter')
+                 OR (j.status = 'blocked_provider_unavailable' AND COALESCE(j.last_error_code, '') = 'WHATSAPP_NOTIFICATIONS_DISABLED')
+               )
+             )
+           )
+             AND j.workflow = ANY($1::text[])
+         )
+         -- Deterministic owner selection across overlapping eligible open leads sharing the same phone
+         AND NOT EXISTS (
+           SELECT 1 FROM leads l_w
+           WHERE l_w.id <> leads.id
+             AND ${normOtherLeadPhoneSql} = ${normLeadPhoneSql}
+             AND l_w.booking_status = 'lead'
+             AND l_w.nudge_cancelled_at IS NULL
+             AND l_w.booking_cancelled_at IS NULL
+             AND COALESCE(l_w.whatsapp_opt_out, FALSE) = FALSE
+             AND COALESCE(l_w.whatsapp_suppressed, FALSE) = FALSE
+             AND l_w.whatsapp_opt_in = TRUE
+             AND COALESCE(l_w.nudge_anchor_at, l_w.created_at::timestamptz) >= COALESCE(leads.nudge_anchor_at, leads.created_at::timestamptz) - INTERVAL '72 hours'
+             AND COALESCE(l_w.nudge_anchor_at, l_w.created_at::timestamptz) <= COALESCE(leads.nudge_anchor_at, leads.created_at::timestamptz)
              AND (
-               j.status IN ('suppressed', 'dead_letter')
-               OR (j.status = 'blocked_provider_unavailable' AND COALESCE(j.last_error_code, '') = 'WHATSAPP_NOTIFICATIONS_DISABLED')
+               COALESCE(l_w.nudge_anchor_at, l_w.created_at::timestamptz) < COALESCE(leads.nudge_anchor_at, leads.created_at::timestamptz)
+               OR (
+                 COALESCE(l_w.nudge_anchor_at, l_w.created_at::timestamptz) = COALESCE(leads.nudge_anchor_at, leads.created_at::timestamptz)
+                 AND l_w.id < leads.id
+               )
              )
          )
          AND NOT EXISTS (
            SELECT 1 FROM whatsapp_message_logs wml
-           WHERE wml.lead_id = leads.id
+           LEFT JOIN leads l_u ON l_u.id = wml.lead_id
+           WHERE (
+             wml.lead_id = leads.id
+             OR (
+               ${normLogPhoneSql} = ${normLeadPhoneSql}
+               AND COALESCE(l_u.nudge_anchor_at, l_u.created_at::timestamptz, wml.created_at) >= COALESCE(leads.nudge_anchor_at, leads.created_at::timestamptz) - INTERVAL '72 hours'
+               AND COALESCE(l_u.nudge_anchor_at, l_u.created_at::timestamptz, wml.created_at) <= COALESCE(leads.nudge_anchor_at, leads.created_at::timestamptz) + INTERVAL '72 hours'
+             )
+           )
              AND wml.workflow = ANY($1::text[])
              AND wml.status = 'uncertain_timeout'
              AND wml.reconciled_at IS NULL
          )
-       ORDER BY COALESCE(nudge_anchor_at, created_at::timestamptz) ASC
+       ORDER BY COALESCE(nudge_anchor_at, created_at::timestamptz) ASC, id ASC
        LIMIT 200`,
       [[...NUDGE_WORKFLOWS]]
     );
@@ -1155,10 +1382,17 @@ export async function runWhatsAppCronCycle(
 
     for (let i = 0; i < nudgeRows.rows.length; i += 1) {
       const lead = nudgeRows.rows[i];
-      if (dispatchedNudgeLeadIds.has(lead.id) || attemptedNudgeLeadIds.has(lead.id)) continue;
-
       const recipientCheck = normalizeWhatsAppRecipient(lead.phone);
       if (!recipientCheck.ok) continue;
+      const leadPhoneKey = recipientCheck.recipient.phoneKey;
+      if (
+        dispatchedNudgeLeadIds.has(lead.id) ||
+        attemptedNudgeLeadIds.has(lead.id) ||
+        dispatchedNudgePhoneKeys.has(leadPhoneKey) ||
+        attemptedNudgePhoneKeys.has(leadPhoneKey)
+      ) {
+        continue;
+      }
 
       const anchorRaw = lead.nudge_anchor_at || lead.created_at;
       const anchorMs = new Date(anchorRaw).getTime();
@@ -1233,6 +1467,7 @@ export async function runWhatsAppCronCycle(
           processed += 1;
         }
         attemptedNudgeLeadIds.add(lead.id);
+        attemptedNudgePhoneKeys.add(leadPhoneKey);
         continue;
       }
 
@@ -1242,8 +1477,93 @@ export async function runWhatsAppCronCycle(
         break;
       }
 
+      // Claim durably first (using the real job row id so id <> candidate.id never self-blocks),
+      // then re-validate live booking/cancellation/consent/dedup/131049/expiry eligibility via
+      // the shared checkCandidateBeforeDispatch() immediately before provider transmission.
+      // No DB transaction or row lock is held across the external HTTP request, so an irreducible
+      // window remains between this final check and provider acceptance.
+      const claimedJob = await claimOrEnqueueOutboundJob(nudgeInput, runner);
+      if (!claimedJob) {
+        continue;
+      }
+
+      if (!budget.canStartDbOp(sectionDeadlineMs)) {
+        await releaseUnstartedClaimedJob(
+          claimedJob.id,
+          'Insufficient remaining execution budget before final eligibility check; deferred safely.',
+          runner
+        );
+        deferredCount = nudgeRows.rows.length - i;
+        stoppedEarly = true;
+        break;
+      }
+
+      const preDecision = await checkCandidateBeforeDispatch(
+        claimedJob,
+        nowMs,
+        runner,
+        sentMorningPhonesToday,
+        dispatchedNudgeLeadIds,
+        checkDlTelegram,
+        whatsappEnabled,
+        dispatchedNudgePhoneKeys
+      );
+
+      if (preDecision.action === 'cancel') {
+        const changed = await cancelOutboundJobById(
+          claimedJob.id,
+          preDecision.reason,
+          runner,
+          preDecision.status
+        );
+        if (changed) {
+          processed += 1;
+          if (preDecision.status === 'suppressed') summary.suppressed += 1;
+          else summary.cancelledOrExpired += 1;
+        }
+        attemptedNudgeLeadIds.add(lead.id);
+        attemptedNudgePhoneKeys.add(leadPhoneKey);
+        continue;
+      }
+      if (preDecision.action === 'block_unavailable') {
+        const changed = await markOutboundJobBlockedUnavailable(
+          claimedJob.id,
+          preDecision.reason,
+          preDecision.message,
+          runner,
+          preDecision.provider
+        );
+        if (changed) {
+          processed += 1;
+          summary.blockedUnavailable += 1;
+        }
+        attemptedNudgeLeadIds.add(lead.id);
+        attemptedNudgePhoneKeys.add(leadPhoneKey);
+        continue;
+      }
+      if (preDecision.action === 'defer') {
+        await releaseUnstartedClaimedJob(
+          claimedJob.id,
+          'Deferred by final pre-dispatch eligibility check; no provider request started.',
+          runner
+        );
+        continue;
+      }
+
+      if (!budget.canStartProviderOp('whatsapp', sectionDeadlineMs)) {
+        await releaseUnstartedClaimedJob(
+          claimedJob.id,
+          'Insufficient remaining execution budget after final eligibility check; deferred safely.',
+          runner
+        );
+        deferredCount = nudgeRows.rows.length - i;
+        stoppedEarly = true;
+        break;
+      }
+
       attemptedNudgeLeadIds.add(lead.id);
-      const outcome = await enqueueAndDispatchWhatsAppJob(nudgeInput, {
+      attemptedNudgePhoneKeys.add(leadPhoneKey);
+      const executed = await executeClaimedOutboundJob(claimedJob, {
         runner,
         sendWhatsAppNotification: deps.sendWhatsAppNotification,
         getNowMs: deps.getNowMs,
@@ -1251,12 +1571,11 @@ export async function runWhatsAppCronCycle(
         attemptBudget: budget.createAttemptBudget('whatsapp', sectionDeadlineMs),
       });
 
-      if (outcome.claimed) {
-        processed += 1;
-        tallyOutcome(summary, outcome.finalStatus, def.workflow, (outcome.attempts ?? 1) > 1);
-        if (outcome.finalStatus === 'accepted') {
-          dispatchedNudgeLeadIds.add(lead.id);
-        }
+      processed += 1;
+      tallyOutcome(summary, executed.finalStatus, def.workflow, claimedJob.attempts > 1);
+      if (executed.finalStatus === 'accepted') {
+        dispatchedNudgeLeadIds.add(lead.id);
+        dispatchedNudgePhoneKeys.add(leadPhoneKey);
       }
     }
 
@@ -1983,53 +2302,54 @@ export async function runWhatsAppCronCycle(
             if (!budget.canStartProviderOp('telegram', sectionDeadlineMs)) {
               tgBudgetDeferred = true;
             } else {
-              let count = await countConfirmedWebinarParticipantsForDownline(
+              const count = await countConfirmedWebinarParticipantsForDownline(
                 dl.id,
                 webinarKeyId,
-                runner
+                runner,
+                new Date(eventStartMs).toISOString()
               );
-              if (count < 1) count = 1;
-
-              const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
-                {
-                  jobKey: `crestline_reminder_final_dl:dl:${dl.id}:webinar:${webinarKeyId}:${startEpochSec}`,
-                  channel: 'telegram',
-                  recipientRole: 'downline',
-                  workflow: 'crestline_reminder_final_dl',
-                  destinationPhone: '',
-                  recipientName: dl.member_name || dl.sponsor_code || 'Partner',
-                  webinarRegistrationId: booking.id,
-                  downlineId: dl.id,
-                  scheduledFor: plan.final60m.scheduledForUtc,
-                  expiresAt: plan.final60m.expiresAtUtc,
-                  variables: {
-                    eventDate,
-                    eventTime,
-                    participantCount: String(count),
-                    joinUrl: sanitizeDlWebinarJoinUrl(joinUrl),
-                  },
-                  metadata: {
-                    bookingType: 'webinar_gg',
-                    webinarId: webinarKeyId,
+              if (count > 0) {
+                const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
+                  {
+                    jobKey: `crestline_reminder_final_dl:dl:${dl.id}:webinar:${webinarKeyId}:${startEpochSec}`,
+                    channel: 'telegram',
+                    recipientRole: 'downline',
+                    workflow: 'crestline_reminder_final_dl',
+                    destinationPhone: '',
+                    recipientName: dl.member_name || dl.sponsor_code || 'Partner',
+                    webinarRegistrationId: booking.id,
                     downlineId: dl.id,
-                    eventStartUtc: new Date(eventStartMs).toISOString(),
+                    scheduledFor: plan.final60m.scheduledForUtc,
+                    expiresAt: plan.final60m.expiresAtUtc,
+                    variables: {
+                      eventDate,
+                      eventTime,
+                      participantCount: String(count),
+                      joinUrl: sanitizeDlWebinarJoinUrl(joinUrl),
+                    },
+                    metadata: {
+                      bookingType: 'webinar_gg',
+                      webinarId: webinarKeyId,
+                      downlineId: dl.id,
+                      eventStartUtc: new Date(eventStartMs).toISOString(),
+                    },
                   },
-                },
-                {
-                  runner,
-                  sendTelegramNotification: deps.sendTelegramNotification,
-                  getNowMs: deps.getNowMs,
-                  attemptBudget: budget.createAttemptBudget('telegram', sectionDeadlineMs),
-                }
-              );
-              if (dlFinalOutcome.claimed) {
-                processed += 1;
-                tallyOutcome(
-                  summary,
-                  dlFinalOutcome.finalStatus,
-                  'crestline_reminder_final_dl',
-                  (dlFinalOutcome.attempts ?? 1) > 1
+                  {
+                    runner,
+                    sendTelegramNotification: deps.sendTelegramNotification,
+                    getNowMs: deps.getNowMs,
+                    attemptBudget: budget.createAttemptBudget('telegram', sectionDeadlineMs),
+                  }
                 );
+                if (dlFinalOutcome.claimed) {
+                  processed += 1;
+                  tallyOutcome(
+                    summary,
+                    dlFinalOutcome.finalStatus,
+                    'crestline_reminder_final_dl',
+                    (dlFinalOutcome.attempts ?? 1) > 1
+                  );
+                }
               }
             }
           }
