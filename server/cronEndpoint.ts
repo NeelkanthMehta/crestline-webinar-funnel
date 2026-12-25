@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { Request, Response } from 'express';
-import type { PoolClient } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
 import {
   classifyDbErrorCode,
   computeCronRotationIndex,
@@ -93,6 +93,53 @@ function isUnlockConfirmed(rows: Array<Record<string, unknown>> | undefined): bo
   return false;
 }
 
+interface CheckedOutSessionFailure {
+  sqlState: string | null;
+  errorCode: string;
+  message: string;
+  capturedAtMs: number;
+}
+
+const PG_URI_REDACT_PATTERN = /postgres(?:ql)?:\/\/[^\s"'`]+/gi;
+const SENSITIVE_QUERY_PARAM_PATTERN =
+  /([?&](?:password|sslpassword|token|secret|api[_-]?key)=)[^&\s"'`]+/gi;
+
+function extractSafePgSqlState(err: unknown): string | null {
+  if (!err || typeof err !== 'object') return null;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : null;
+}
+
+function sanitizeClientErrorMessage(err: unknown): string {
+  try {
+    const raw =
+      err instanceof Error ? err.message : typeof err === 'string' ? err : 'Unknown client error';
+    return raw
+      .replace(PG_URI_REDACT_PATTERN, '[REDACTED_DATABASE_URL]')
+      .replace(SENSITIVE_QUERY_PARAM_PATTERN, '$1[REDACTED]')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
+  } catch {
+    return 'Unknown client error';
+  }
+}
+
+function createSessionBrokenError(
+  failure: CheckedOutSessionFailure
+): Error & { code?: string; cronSessionBroken: true; cronSessionErrorCode: string } {
+  const suffix = failure.sqlState ? ` (SQLSTATE ${failure.sqlState})` : '';
+  const err = new Error(
+    `Cron database session failed asynchronously${suffix}; refusing further operations on this session.`
+  ) as Error & { code?: string; cronSessionBroken: true; cronSessionErrorCode: string };
+  if (failure.sqlState) {
+    err.code = failure.sqlState;
+  }
+  err.cronSessionBroken = true;
+  err.cronSessionErrorCode = failure.errorCode;
+  return err;
+}
+
 export function createCronRunHandler(deps: CronEndpointDeps = {}) {
   const getCronSecret = deps.getCronSecret ?? (() => process.env.CRON_SECRET);
   const connectCronClient = deps.connectCronClient ?? (() => getCronPool().connect());
@@ -134,6 +181,13 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
     let sessionTimeoutsApplied = false;
     let discardClient = false;
     let clientReleased = false;
+    let releaseAttempted = false;
+    const sessionState: { failure: CheckedOutSessionFailure | null } = { failure: null };
+    const getSessionFailure = (): CheckedOutSessionFailure | null => sessionState.failure;
+    let onClientError: ((err: unknown) => void) | null = null;
+    let originalClientQuery: PoolClient['query'] | null = null;
+    let hadOwnQueryProp = false;
+    let originalOwnQueryDescriptor: PropertyDescriptor | undefined;
     let primaryError: unknown = null;
     let primaryErrorCode: string | null = null;
     let cleanupErrorCode: string | null = null;
@@ -177,10 +231,55 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
           throw connectErr;
         }
 
+        // Attach a scoped error listener IMMEDIATELY after checkout and before any
+        // SET / advisory lock queries so async PoolClient errors (e.g. SQLSTATE 25P03
+        // while awaiting non-DB work) cannot surface as uncaught exceptions and always
+        // preserve the original SQLSTATE classification. Never throws or runs async DB work.
+        onClientError = (err: unknown): void => {
+          try {
+            if (!sessionState.failure) {
+              sessionState.failure = {
+                sqlState: extractSafePgSqlState(err),
+                errorCode: classifyDbErrorCode(err),
+                message: sanitizeClientErrorMessage(err),
+                capturedAtMs: getNowMs(),
+              };
+            }
+            discardClient = true;
+            budget.markExhausted();
+          } catch {
+            discardClient = true;
+          }
+        };
+        if (typeof lockClient.on === 'function') {
+          lockClient.on('error', onClientError);
+        }
+
+        const checkedOutClient = lockClient;
+        originalClientQuery = checkedOutClient.query;
+        hadOwnQueryProp = Object.prototype.hasOwnProperty.call(checkedOutClient, 'query');
+        originalOwnQueryDescriptor = hadOwnQueryProp
+          ? Object.getOwnPropertyDescriptor(checkedOutClient, 'query')
+          : undefined;
+        const boundOriginalQuery = originalClientQuery.bind(checkedOutClient);
+        checkedOutClient.query = ((...args: unknown[]) => {
+          const failure = getSessionFailure();
+          if (failure) {
+            return Promise.reject(createSessionBrokenError(failure));
+          }
+          return boundOriginalQuery(...(args as Parameters<PoolClient['query']>));
+        }) as PoolClient['query'];
+
         if (applySessionTimeouts) {
           try {
+            const f0 = getSessionFailure();
+            if (f0) throw createSessionBrokenError(f0);
             await lockClient.query(`SET statement_timeout = '${Math.trunc(statementTimeoutMs)}ms'`);
+            const f1 = getSessionFailure();
+            if (f1) throw createSessionBrokenError(f1);
             await lockClient.query(`SET lock_timeout = '${Math.trunc(lockTimeoutMs)}ms'`);
+            const f2 = getSessionFailure();
+            if (f2) throw createSessionBrokenError(f2);
             await lockClient.query(
               `SET idle_in_transaction_session_timeout = '${Math.trunc(idleTxTimeoutMs)}ms'`
             );
@@ -188,7 +287,8 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
           } catch (setErr) {
             discardClient = true;
             primaryError = setErr;
-            primaryErrorCode = classifyDbErrorCode(setErr);
+            const failure = getSessionFailure();
+            primaryErrorCode = failure ? failure.errorCode : classifyDbErrorCode(setErr);
             httpStatus = 503;
             responseBody = {
               ok: false,
@@ -198,6 +298,11 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
             };
             throw setErr;
           }
+        }
+
+        {
+          const failure = getSessionFailure();
+          if (failure) throw createSessionBrokenError(failure);
         }
 
         if (!budget.canStartDbOp()) {
@@ -221,7 +326,8 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
             // Lock query failed (e.g. read timeout); PG may still hold the lock server-side.
             discardClient = true;
             primaryError = lockErr;
-            primaryErrorCode = classifyDbErrorCode(lockErr);
+            const failure = getSessionFailure();
+            primaryErrorCode = failure ? failure.errorCode : classifyDbErrorCode(lockErr);
             httpStatus = 503;
             responseBody = {
               ok: false,
@@ -230,6 +336,11 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
               durationMs: budget.elapsedMs(),
             };
             throw lockErr;
+          }
+
+          {
+            const failure = getSessionFailure();
+            if (failure) throw createSessionBrokenError(failure);
           }
 
           if (!lockAcquired) {
@@ -252,14 +363,18 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
               maxAttempts: budget.config.whatsappMaxAttempts,
               retryDelayMs: budget.config.whatsappRetryDelayMs,
               checkOptOut: async (phoneKey: string) => {
+                const failure = getSessionFailure();
+                if (failure) throw createSessionBrokenError(failure);
                 try {
                   return await isWhatsAppPhoneOptedOut(phoneKey, activeClient);
                 } catch (err) {
-                  if (isUncertainSessionError(err)) throw err;
+                  if (getSessionFailure() || isUncertainSessionError(err)) throw err;
                   return true;
                 }
               },
               checkConsent: async (phoneKey: string, requireExplicitConsent: boolean) => {
+                const failure = getSessionFailure();
+                if (failure) throw createSessionBrokenError(failure);
                 try {
                   return await checkWhatsAppConsentAndSuppression(
                     phoneKey,
@@ -267,7 +382,7 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
                     activeClient
                   );
                 } catch (err) {
-                  if (isUncertainSessionError(err)) throw err;
+                  if (getSessionFailure() || isUncertainSessionError(err)) throw err;
                   return {
                     allowed: false,
                     reasonCode: 'MISSING_WHATSAPP_CONSENT' as const,
@@ -277,14 +392,24 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
                 }
               },
               logAttempt: async (entry: WhatsAppMessageLogEntry) => {
+                const failure = getSessionFailure();
+                if (failure) throw createSessionBrokenError(failure);
                 try {
                   return await logWhatsAppMessageAttempt(entry, activeClient);
                 } catch (err) {
-                  if (isUncertainSessionError(err)) throw err;
+                  if (getSessionFailure() || isUncertainSessionError(err)) throw err;
                   return null;
                 }
               },
             });
+
+            const guardedSendWhatsApp: typeof scopedWhatsApp.sendNotification = async (reqArgs) => {
+              const failure = getSessionFailure();
+              if (failure) {
+                throw createSessionBrokenError(failure);
+              }
+              return scopedWhatsApp.sendNotification(reqArgs);
+            };
 
             const scopedTelegramClient = createTelegramBotClient({
               getEnv,
@@ -295,19 +420,29 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
               runner: activeClient,
               client: scopedTelegramClient,
               logAttempt: async (entry: WhatsAppMessageLogEntry) => {
+                const failure = getSessionFailure();
+                if (failure) throw createSessionBrokenError(failure);
                 try {
                   return await logWhatsAppMessageAttempt(entry, activeClient);
                 } catch (err) {
-                  if (isUncertainSessionError(err)) throw err;
+                  if (getSessionFailure() || isUncertainSessionError(err)) throw err;
                   return null;
                 }
               },
             });
 
+            const guardedSendTelegram: typeof scopedTelegram = async (reqArgs) => {
+              const failure = getSessionFailure();
+              if (failure) {
+                throw createSessionBrokenError(failure);
+              }
+              return scopedTelegram(reqArgs);
+            };
+
             cronSummary = await runCronCycle({
               runner: activeClient,
-              sendWhatsAppNotification: scopedWhatsApp.sendNotification,
-              sendTelegramNotification: scopedTelegram,
+              sendWhatsAppNotification: guardedSendWhatsApp,
+              sendTelegramNotification: guardedSendTelegram,
               getCalIdUrl: () => funnelConfig.CAL_ID_URL,
               getWebinarUrl: () => funnelConfig.WEBINAR_GG_URL,
               formatReminderTime,
@@ -316,10 +451,14 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
               budget,
               rotationIndex,
               runWebhookRecovery: async ({ budget: b, sectionDeadlineMs, runner: r }) => {
+                const failure = getSessionFailure();
+                if (failure) {
+                  throw createSessionBrokenError(failure);
+                }
                 try {
                   const resRecovery = await recoverWebhooks({
                     runner: r,
-                    sendWhatsAppNotification: scopedWhatsApp.sendNotification,
+                    sendWhatsAppNotification: guardedSendWhatsApp,
                     getNowMs,
                     getEnv,
                     budget: b,
@@ -328,7 +467,7 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
                   webhookRecovery = resRecovery;
                   return resRecovery;
                 } catch (err) {
-                  if (isUncertainSessionError(err)) {
+                  if (getSessionFailure() || isUncertainSessionError(err)) {
                     throw err;
                   }
                   const errCode = classifyDbErrorCode(err);
@@ -345,6 +484,11 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
                 }
               },
             });
+
+            {
+              const failure = getSessionFailure();
+              if (failure) throw createSessionBrokenError(failure);
+            }
 
             executionMeta = cronSummary.execution ?? budget.buildExecutionMeta(rotationIndex);
             httpStatus = 200;
@@ -366,7 +510,13 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
       if (!primaryError) {
         primaryError = err;
       }
-      if (!primaryErrorCode) {
+      const failure = getSessionFailure();
+      if (failure) {
+        // Preserve original asynchronous SQLSTATE classification rather than overwriting
+        // it with a follow-on generic "client is not queryable" error.
+        primaryErrorCode = failure.errorCode;
+        discardClient = true;
+      } else if (!primaryErrorCode) {
         primaryErrorCode = classifyDbErrorCode(err);
       }
       if (isUncertainSessionError(err)) {
@@ -378,12 +528,13 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
           ok: false,
           error: 'Cron execution failed.',
           errorCode: primaryErrorCode,
+          ...(failure?.sqlState ? { sqlState: failure.sqlState } : {}),
           durationMs: budget.elapsedMs(),
         };
       }
     } finally {
       if (lockClient) {
-        if (lockAcquired && !discardClient) {
+        if (lockAcquired && !discardClient && !getSessionFailure()) {
           try {
             const unlockRes = await lockClient.query<Record<string, unknown>>(
               `SELECT pg_advisory_unlock(${CRON_ADVISORY_LOCK_KEY}::bigint) AS unlocked`
@@ -394,14 +545,15 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
             }
           } catch (unlockErr) {
             discardClient = true;
-            cleanupErrorCode = `ADVISORY_UNLOCK_${classifyDbErrorCode(unlockErr)}`;
+            const failure = getSessionFailure();
+            cleanupErrorCode = `ADVISORY_UNLOCK_${failure ? failure.errorCode : classifyDbErrorCode(unlockErr)}`;
           }
-        } else if (lockAcquired && discardClient) {
+        } else if (lockAcquired && (discardClient || getSessionFailure())) {
           // Discarding closes the TCP session so PostgreSQL releases the session advisory lock.
           cleanupErrorCode = cleanupErrorCode ?? 'ADVISORY_LOCK_CLIENT_DISCARDED';
         }
 
-        if (sessionTimeoutsApplied && !discardClient) {
+        if (sessionTimeoutsApplied && !discardClient && !getSessionFailure()) {
           if (budget.remainingMs() < budget.config.minDbOpBudgetMs) {
             discardClient = true;
             cleanupErrorCode =
@@ -413,18 +565,53 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
               await lockClient.query('RESET idle_in_transaction_session_timeout');
             } catch (resetErr) {
               discardClient = true;
+              const failure = getSessionFailure();
               cleanupErrorCode =
-                cleanupErrorCode ?? `SESSION_TIMEOUT_RESET_${classifyDbErrorCode(resetErr)}`;
+                cleanupErrorCode ??
+                `SESSION_TIMEOUT_RESET_${failure ? failure.errorCode : classifyDbErrorCode(resetErr)}`;
             }
           }
         }
 
-        try {
-          lockClient.release(discardClient ? true : undefined);
-          clientReleased = true;
-        } catch (releaseErr) {
-          cleanupErrorCode =
-            cleanupErrorCode ?? `CLIENT_RELEASE_${classifyDbErrorCode(releaseErr)}`;
+        // Restore original query method before returning a healthy client to the pool.
+        if (originalClientQuery) {
+          try {
+            if (hadOwnQueryProp && originalOwnQueryDescriptor) {
+              Object.defineProperty(lockClient, 'query', originalOwnQueryDescriptor);
+            } else {
+              delete (lockClient as unknown as { query?: unknown }).query;
+            }
+          } catch {
+            discardClient = true;
+          }
+        }
+
+        if (!releaseAttempted) {
+          releaseAttempted = true;
+          try {
+            lockClient.release(discardClient ? true : undefined);
+            clientReleased = true;
+          } catch (releaseErr) {
+            discardClient = true;
+            cleanupErrorCode =
+              cleanupErrorCode ?? `CLIENT_RELEASE_${classifyDbErrorCode(releaseErr)}`;
+          } finally {
+            // Detach scoped listener strictly AFTER pg-pool's release() synchronously re-attaches
+            // idleListener on healthy handoff so there is zero unhandled-error window.
+            // Keep listener attached on discarded/failed clients while teardown completes.
+            if (
+              onClientError &&
+              !discardClient &&
+              clientReleased &&
+              typeof lockClient.removeListener === 'function'
+            ) {
+              try {
+                lockClient.removeListener('error', onClientError);
+              } catch {
+                // ignore listener removal errors
+              }
+            }
+          }
         }
       }
     }
@@ -460,6 +647,13 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
       rotationIndex,
       ...(primaryErrorCode ? { primaryErrorCode } : {}),
       ...(cleanupErrorCode ? { cleanupErrorCode } : {}),
+      ...(sessionState.failure
+        ? {
+            sessionFailureErrorCode: sessionState.failure.errorCode,
+            ...(sessionState.failure.sqlState ? { sessionFailureSqlState: sessionState.failure.sqlState } : {}),
+            sessionFailureMessage: sessionState.failure.message,
+          }
+        : {}),
       ...(cronSummary
         ? {
             nudges: cronSummary.nudges,

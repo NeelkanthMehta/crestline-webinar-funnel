@@ -464,7 +464,11 @@ export function classifyDbErrorCode(err: unknown): string {
  * Such clients MUST be discarded (`release(true)`) rather than returned to the pool.
  */
 export function isUncertainSessionError(err: unknown): boolean {
-  const rec = err && typeof err === 'object' ? (err as { code?: unknown; message?: unknown }) : null;
+  const rec =
+    err && typeof err === 'object'
+      ? (err as { code?: unknown; message?: unknown; cronSessionBroken?: unknown })
+      : null;
+  if (rec?.cronSessionBroken === true) return true;
   const code = typeof rec?.code === 'string' ? rec.code.trim() : '';
   const msg = typeof rec?.message === 'string' ? rec.message : '';
 
