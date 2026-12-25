@@ -352,7 +352,7 @@ export function createTelegramBotClient(deps: TelegramClientDeps = {}) {
   async function callMethod<T>(
     method: string,
     payload?: Record<string, unknown>,
-    options: { requireFullConfig?: boolean } = {}
+    options: { requireFullConfig?: boolean; timeoutMs?: number } = {}
   ): Promise<TelegramApiResult<T>> {
     const env = getEnv();
     const rawToken = (env.TELEGRAM_BOT_TOKEN || '').trim();
@@ -380,8 +380,12 @@ export function createTelegramBotClient(deps: TelegramClientDeps = {}) {
     }
 
     const endpoint = `${apiBaseUrl}/bot${rawToken}/${method}`;
+    const effectiveTimeoutMs =
+      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+        ? Math.max(100, Math.min(timeoutMs, Math.trunc(options.timeoutMs)))
+        : timeoutMs;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
     try {
       const response = await fetchImpl(endpoint, {
@@ -441,7 +445,7 @@ export function createTelegramBotClient(deps: TelegramClientDeps = {}) {
           reconciliationRequired: true,
           httpStatus: null,
           errorCode: 'TELEGRAM_REQUEST_TIMEOUT',
-          errorMessage: `Telegram ${method} timed out after ${timeoutMs}ms; delivery outcome is uncertain (no automatic retry).`,
+          errorMessage: `Telegram ${method} timed out after ${effectiveTimeoutMs}ms; delivery outcome is uncertain (no automatic retry).`,
           errorCategory: 'network_timeout',
           retryAfterSeconds: null,
           botBlocked: false,
@@ -472,6 +476,7 @@ export function createTelegramBotClient(deps: TelegramClientDeps = {}) {
       parseMode?: 'HTML';
       replyMarkup?: TelegramInlineKeyboardMarkup;
       disableWebPagePreview?: boolean;
+      timeoutMs?: number;
     }): Promise<TelegramApiResult<TelegramMessageResult>> {
       const safeChatId = parsePositiveTelegramId(input.chatId);
       if (!safeChatId) {
@@ -501,7 +506,9 @@ export function createTelegramBotClient(deps: TelegramClientDeps = {}) {
         body.reply_markup = input.replyMarkup;
       }
 
-      return callMethod<TelegramMessageResult>('sendMessage', body);
+      return callMethod<TelegramMessageResult>('sendMessage', body, {
+        timeoutMs: input.timeoutMs,
+      });
     },
 
     async answerCallbackQuery(input: {
@@ -988,12 +995,17 @@ export function createTelegramNotificationService(deps: TelegramNotificationServ
       req.variables as DownlineTelegramWorkflowVariablesMap[typeof workflow]
     );
 
+    const effectiveTimeoutMs =
+      typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs)
+        ? Math.max(100, Math.trunc(req.timeoutMs))
+        : undefined;
     const apiRes = await client.sendMessage({
       chatId,
       text: formatted.text,
       parseMode: formatted.parseMode,
       replyMarkup: formatted.replyMarkup,
       disableWebPagePreview: true,
+      timeoutMs: effectiveTimeoutMs,
     });
 
     let result: WhatsAppSendResult;

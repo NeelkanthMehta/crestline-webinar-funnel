@@ -25,6 +25,7 @@ import {
   sendViaWaNotifierMessagingApi,
   type WaNotifierMessagingSendInput,
 } from './wanotifierMessaging.ts';
+import type { CronAttemptBudget } from './cronBudget.ts';
 import {
   isWhatsAppLeadNotificationsEnabled,
   WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
@@ -82,6 +83,11 @@ export interface WhatsAppSendRequest<W extends LeadWhatsAppWorkflowId = LeadWhat
    * for session replies. Must return true to permit the retry; any false or error aborts.
    */
   acquireRetryDispatchFence?: () => Promise<boolean>;
+  /**
+   * Optional monotonic execution budget capping per-attempt HTTP timeouts and
+   * preventing retry delays or follow-up attempts from overrunning a cron deadline.
+   */
+  attemptBudget?: CronAttemptBudget;
 }
 
 export interface WhatsAppSendResult {
@@ -633,6 +639,57 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
         }
       }
 
+      let attemptTimeoutMs = timeoutMs;
+      if (request.attemptBudget) {
+        const budget = request.attemptBudget;
+        if (attempt > 1) {
+          const delayMs = retryDelayMs * (attempt - 1);
+          const remAfterDelay = Math.floor(
+            budget.remainingProcessingMs() - delayMs - budget.minFinalizeBufferMs
+          );
+          if (remAfterDelay < budget.minAttemptMs) {
+            // Do not sleep or start a retry attempt that cannot safely finish in budget;
+            // keep attempt 1's retryable failure so the outbox defers it cleanly.
+            break;
+          }
+          if (delayMs > 0) {
+            await sleep(delayMs);
+          }
+          const postDelayAvail = Math.floor(
+            budget.remainingProcessingMs() - budget.minFinalizeBufferMs
+          );
+          if (postDelayAvail < budget.minAttemptMs) {
+            break;
+          }
+          attemptTimeoutMs = Math.min(timeoutMs, budget.maxTimeoutMs, postDelayAvail);
+        } else {
+          const avail = Math.floor(budget.remainingProcessingMs() - budget.minFinalizeBufferMs);
+          if (avail < budget.minAttemptMs) {
+            totalAttempts = Math.max(0, attempt - 1);
+            lastResult = {
+              ok: false,
+              accepted: false,
+              deliveryConfirmed: false,
+              reconciliationRequired: false,
+              state: 'failed_transient',
+              retryable: true,
+              provider: 'wanotifier',
+              workflow: request.workflow,
+              recipientPhone: recipientResult.recipient.digits,
+              httpStatus: null,
+              providerMessageId: null,
+              providerResponse: null,
+              errorCategory: 'network_timeout',
+              errorCode: 'BUDGET_DEFERRED',
+              errorMessage:
+                'Insufficient remaining execution budget before starting outbound HTTP attempt; deferred safely.',
+            };
+            break;
+          }
+          attemptTimeoutMs = Math.min(timeoutMs, budget.maxTimeoutMs, avail);
+        }
+      }
+
       totalAttempts = attempt;
       const current = isSessionReply
         ? await sendSessionAdapter({
@@ -642,7 +699,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
               (request.variables as { trackedUrl?: unknown }).trackedUrl ?? ''
             ),
             serviceWindow: request.serviceWindow,
-            timeoutMs,
+            timeoutMs: attemptTimeoutMs,
             fetchImpl,
             env: attemptEnv,
             nowMs: getNowMs(),
@@ -652,7 +709,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
             recipient: recipientResult.recipient,
             recipientName,
             template,
-            timeoutMs,
+            timeoutMs: attemptTimeoutMs,
             fetchImpl,
             env: attemptEnv,
             serviceWindow: request.serviceWindow,
@@ -669,7 +726,7 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
         break;
       }
 
-      if (attempt < maxAttempts && retryDelayMs > 0) {
+      if (!request.attemptBudget && attempt < maxAttempts && retryDelayMs > 0) {
         await sleep(retryDelayMs * attempt);
       }
     }

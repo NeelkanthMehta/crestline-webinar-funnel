@@ -74,6 +74,7 @@ export async function fetchWebinarOccurrenceMetadata(
     fetchImpl?: typeof fetch;
     token?: string;
     apiBase?: string;
+    timeoutMs?: number;
   } = {}
 ): Promise<WebinarOccurrenceMetadata | null> {
   const cleanId = webinarId.trim();
@@ -88,9 +89,13 @@ export async function fetchWebinarOccurrenceMetadata(
     WEBINAR_API_BASE
   ).replace(/\/+$/, '');
   const fetchFn = options.fetchImpl ?? fetch;
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.max(100, Math.min(8_000, Math.trunc(options.timeoutMs)))
+      : 8_000;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetchFn(`${apiBase}/webinar/${encodeURIComponent(cleanId)}`, {
       headers: buildHeaders(token),

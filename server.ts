@@ -6,7 +6,6 @@ import path from 'path';
 import {
   type AssignmentMode,
   closePool,
-  getPool,
   getAssignmentMode,
   getSavedFunnelSettings,
   initDb,
@@ -16,13 +15,14 @@ import {
   normalizeRefId,
   parseBrowserEnv,
   query,
+  type QueryRunner,
   resolveLeadBookingRouting,
   sanitizeUtm,
   saveFunnelSettings,
   setAssignmentMode,
   withTransaction,
 } from './server/db.ts';
-import { runWhatsAppCronCycle } from './server/cronJobs.ts';
+import { createCronRunHandler } from './server/cronEndpoint.ts';
 import {
   deriveWhatsAppDeliveryStages,
   inspectBlockedTelegramJobs,
@@ -43,10 +43,7 @@ import {
   safeHttpUrl,
   webhookText,
 } from './server/webhookUtils.ts';
-import {
-  createWaNotifierWebhookHandler,
-  recoverPendingWaNotifierWebhooks,
-} from './server/wanotifierWebhook.ts';
+import { createWaNotifierWebhookHandler } from './server/wanotifierWebhook.ts';
 import { createLeadCaptureHandler } from './server/leadCapture.ts';
 import {
   isSubstantiveTelemetryEngagement,
@@ -155,8 +152,8 @@ function formatReminderTime(value: Date | string): string {
 }
 
 // Public funnel configuration (non-secret; DB admin settings override env defaults)
-async function getPublicFunnelConfig() {
-  const saved = await getSavedFunnelSettings();
+async function getPublicFunnelConfig(runner?: QueryRunner) {
+  const saved = await getSavedFunnelSettings(runner);
   const unlockRaw =
     saved.unlock_at_percent ?? parseInt(process.env.FUNNEL_UNLOCK_AT_PERCENT || '90', 10);
   const unlockAtPercent = Number.isFinite(unlockRaw)
@@ -758,56 +755,12 @@ async function startServer() {
 
   app.get(
     '/api/cron/run',
-    asyncHandler(async (req, res) => {
-      const expectedSecret = (process.env.CRON_SECRET || '').trim();
-      if (!expectedSecret) {
-        res.status(503).json({ error: 'CRON_SECRET is not configured.' });
-        return;
-      }
-      const providedSecret = String(req.headers['x-cron-secret'] || req.query.secret || '');
-      if (!secretsMatch(expectedSecret, providedSecret)) {
-        res.status(401).json({ error: 'Invalid cron secret.' });
-        return;
-      }
-
-      const lockClient = await getPool().connect();
-      let lockAcquired = false;
-      try {
-        const lockResult = await lockClient.query<{ locked: boolean }>(
-          'SELECT pg_try_advisory_lock(724190317::bigint) AS locked'
-        );
-        lockAcquired = lockResult.rows[0]?.locked === true;
-        if (!lockAcquired) {
-          res.status(409).json({ ok: false, skipped: true });
-          return;
-        }
-
-        const funnelConfig = await getPublicFunnelConfig();
-        const cronSummary = await runWhatsAppCronCycle({
-          getCalIdUrl: () => funnelConfig.CAL_ID_URL,
-          getWebinarUrl: () => funnelConfig.WEBINAR_GG_URL,
-          formatReminderTime,
-        });
-
-        const webhookRecovery = await recoverPendingWaNotifierWebhooks().catch((err) => {
-          console.warn('[Cron] WANotifier webhook recovery failed:', (err as Error).message);
-          return { attempted: 0, recovered: 0 };
-        });
-
-        res.status(200).json({
-          ok: true,
-          nudges: cronSummary.nudges,
-          reminders: cronSummary.reminders,
-          cronSummary,
-          webhookRecovery,
-        });
-      } finally {
-        if (lockAcquired) {
-          await lockClient.query('SELECT pg_advisory_unlock(724190317::bigint)');
-        }
-        lockClient.release();
-      }
-    })
+    asyncHandler(
+      createCronRunHandler({
+        getPublicFunnelConfig: (runner) => getPublicFunnelConfig(runner),
+        formatReminderTime,
+      })
+    )
   );
 
   /**

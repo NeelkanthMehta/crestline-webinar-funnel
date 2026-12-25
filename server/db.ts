@@ -7,7 +7,25 @@ import {
 export const INIT_DB_LOCK_TIMEOUT_MS = 5_000;
 export const INIT_DB_STATEMENT_TIMEOUT_MS = 30_000;
 
+/**
+ * Scoped timeouts exclusively for the bounded cron pool/client (P0-B).
+ * Never applied globally to unrelated application routes.
+ *
+ * Rationale (30s cron-job.org timeout, 23s total budget, 3s cleanup reserve):
+ * - CRON_DB_CONNECTION_TIMEOUT_MS (3.5s): bounds TCP/SSL/PG connect wait (vs 10s global).
+ * - CRON_DB_LOCK_TIMEOUT_MS (1.5s): fails fast on row/table lock contention.
+ * - CRON_DB_STATEMENT_TIMEOUT_MS (3.0s): cancels runaway SQL server-side cleanly.
+ * - CRON_DB_IDLE_TX_TIMEOUT_MS (4.0s): safety net against stuck idle transactions.
+ * - CRON_DB_QUERY_TIMEOUT_MS (4.5s): JS-side pg guard against half-open socket hangs.
+ */
+export const CRON_DB_CONNECTION_TIMEOUT_MS = 3_500;
+export const CRON_DB_LOCK_TIMEOUT_MS = 1_500;
+export const CRON_DB_STATEMENT_TIMEOUT_MS = 3_000;
+export const CRON_DB_IDLE_TX_TIMEOUT_MS = 4_000;
+export const CRON_DB_QUERY_TIMEOUT_MS = 4_500;
+
 let poolInstance: Pool | null = null;
+let cronPoolInstance: Pool | null = null;
 
 export function buildPoolConfig(rawUrl: string) {
   const trimmed = rawUrl.trim();
@@ -76,7 +94,36 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>)
   }
 }
 
+export function buildCronPoolConfig(rawUrl: string) {
+  return {
+    ...buildPoolConfig(rawUrl),
+    max: 2,
+    idleTimeoutMillis: 15_000,
+    connectionTimeoutMillis: CRON_DB_CONNECTION_TIMEOUT_MS,
+    query_timeout: CRON_DB_QUERY_TIMEOUT_MS,
+  };
+}
+
+export function getCronPool(): Pool {
+  if (cronPoolInstance) return cronPoolInstance;
+  const rawUrl = (process.env.DATABASE_URL || '').trim();
+  if (!rawUrl) {
+    throw new Error(
+      'DATABASE_URL environment variable is required. Add your NeonDB PostgreSQL connection string to .env.'
+    );
+  }
+  cronPoolInstance = new Pool(buildCronPoolConfig(rawUrl));
+  cronPoolInstance.on('error', (err) => {
+    console.error('[PostgreSQL Cron Pool] Unexpected idle client error:', err.message);
+  });
+  return cronPoolInstance;
+}
+
 export async function closePool(): Promise<void> {
+  if (cronPoolInstance) {
+    await cronPoolInstance.end();
+    cronPoolInstance = null;
+  }
   if (poolInstance) {
     await poolInstance.end();
     poolInstance = null;
@@ -2146,8 +2193,10 @@ const SETTINGS_KEYS = [
   'funnel_unlock_at_percent',
 ] as const;
 
-export async function getSavedFunnelSettings(): Promise<SavedFunnelSettings> {
-  const res = await query<{ key: string; value: string }>(
+export async function getSavedFunnelSettings(
+  runner: QueryRunner = getPool()
+): Promise<SavedFunnelSettings> {
+  const res = await runner.query<{ key: string; value: string }>(
     'SELECT key, value FROM app_meta WHERE key = ANY($1::text[])',
     [[...SETTINGS_KEYS]]
   );

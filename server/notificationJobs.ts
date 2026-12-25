@@ -1,3 +1,4 @@
+import type { CronAttemptBudget } from './cronBudget.ts';
 import { getPool, normalizePhoneKey, type QueryRunner } from './db.ts';
 import {
   type DownlineTelegramWorkflowId,
@@ -153,6 +154,7 @@ export interface TelegramSendRequest {
   webinarRegistrationId?: number | null;
   jobId?: number | null;
   jobKey?: string | null;
+  timeoutMs?: number;
 }
 
 export interface WhatsAppJobsDeps {
@@ -161,6 +163,7 @@ export interface WhatsAppJobsDeps {
   sendTelegramNotification?: (req: TelegramSendRequest) => Promise<WhatsAppSendResult>;
   getNowMs?: () => number;
   getEnv?: () => Record<string, string | undefined>;
+  attemptBudget?: CronAttemptBudget;
 }
 
 const VALID_FLAG_TABLES = new Set(['leads', 'webinar_registrations']);
@@ -562,6 +565,27 @@ function computeRetryDelaySeconds(attemptNumber: number): number {
   return Math.min(3600, 60 * 2 ** Math.max(0, attemptNumber - 1));
 }
 
+export async function releaseUnstartedClaimedJob(
+  id: number,
+  reasonMessage: string,
+  runner: QueryRunner = getPool()
+): Promise<boolean> {
+  const res = await runner.query<{ id: number }>(
+    `UPDATE whatsapp_outbound_jobs
+     SET status = CASE WHEN attempts <= 1 THEN 'pending' ELSE 'failed_retryable' END,
+         attempts = GREATEST(0, attempts - 1),
+         locked_at = NULL,
+         last_error_code = 'BUDGET_DEFERRED',
+         last_error_message = $2,
+         updated_at = NOW()
+     WHERE id = $1
+       AND status = 'processing'
+     RETURNING id`,
+    [id, reasonMessage.slice(0, 300)]
+  );
+  return (res.rowCount ?? res.rows.length) > 0;
+}
+
 export async function finalizeOutboundJobFromResult(
   job: WhatsAppOutboundJobRow,
   result: WhatsAppSendResult,
@@ -573,29 +597,54 @@ export async function finalizeOutboundJobFromResult(
 }> {
   if (result.accepted) {
     const acceptedIso = new Date(nowMs).toISOString();
-    await runner.query(
-      `UPDATE whatsapp_outbound_jobs
-       SET status = 'accepted',
-           provider = $2,
-           provider_message_id = $3,
-           locked_at = NULL,
-           last_http_status = $4,
-           last_error_code = NULL,
-           last_error_message = NULL,
-           accepted_at = COALESCE(accepted_at, $5::timestamptz),
-           updated_at = NOW()
-       WHERE id = $1`,
-      [
-        job.id,
-        result.provider,
-        result.providerMessageId ? result.providerMessageId.slice(0, 128) : null,
-        result.httpStatus ?? null,
-        acceptedIso,
-      ]
-    );
+    try {
+      await runner.query(
+        `UPDATE whatsapp_outbound_jobs
+         SET status = 'accepted',
+             provider = $2,
+             provider_message_id = $3,
+             locked_at = NULL,
+             last_http_status = $4,
+             last_error_code = NULL,
+             last_error_message = NULL,
+             accepted_at = COALESCE(accepted_at, $5::timestamptz),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          job.id,
+          result.provider,
+          result.providerMessageId ? result.providerMessageId.slice(0, 128) : null,
+          result.httpStatus ?? null,
+          acceptedIso,
+        ]
+      );
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'DB_ERROR';
+      console.error(
+        `[Outbox] CRITICAL: FINALIZE_AFTER_ACCEPT_FAILED jobId=${job.id} workflow=${job.workflow} provider=${result.provider} errorCode=${code}; leaving job in processing for uncertain_timeout recovery (no auto-retry).`
+      );
+      throw err;
+    }
     const parsedPayload = parseJobPayload(job.payload);
     const flagSynced = await syncLegacySentFlag(parsedPayload.flagSync, runner);
     return { finalStatus: 'accepted', flagSynced };
+  }
+
+  // Only safe to release without consuming an attempt or applying retry backoff
+  // when zero provider HTTP transmission occurred.
+  if (result.errorCode === 'BUDGET_DEFERRED' && result.attempts === 0) {
+    await releaseUnstartedClaimedJob(
+      job.id,
+      result.errorMessage || 'Deferred before provider request due to execution budget.',
+      runner
+    );
+    return {
+      finalStatus: job.attempts <= 1 ? 'pending' : 'failed_retryable',
+      flagSynced: false,
+    };
   }
 
   let nextStatus: OutboundJobStatus;
@@ -670,6 +719,40 @@ export async function executeClaimedOutboundJob(
     const dispatchTelegram =
       deps.sendTelegramNotification ??
       (deps.runner ? createTelegramNotificationService({ runner: deps.runner }) : sendDownlineTelegramNotification);
+    let telegramTimeoutMs: number | undefined;
+    if (deps.attemptBudget) {
+      const avail = Math.floor(
+        deps.attemptBudget.remainingProcessingMs() - deps.attemptBudget.minFinalizeBufferMs
+      );
+      if (avail < deps.attemptBudget.minAttemptMs) {
+        const deferredMessage =
+          'Insufficient remaining execution budget before starting Telegram send; deferred safely.';
+        await releaseUnstartedClaimedJob(job.id, deferredMessage, runner);
+        return {
+          finalStatus: job.attempts <= 1 ? 'pending' : 'failed_retryable',
+          flagSynced: false,
+          result: {
+            ok: false,
+            accepted: false,
+            deliveryConfirmed: false,
+            reconciliationRequired: false,
+            state: 'failed_transient',
+            retryable: true,
+            provider: 'telegram',
+            workflow: job.workflow,
+            recipientPhone: null,
+            httpStatus: null,
+            providerMessageId: null,
+            providerResponse: null,
+            errorCategory: 'network_timeout',
+            errorCode: 'BUDGET_DEFERRED',
+            errorMessage: deferredMessage,
+            attempts: 0,
+          },
+        };
+      }
+      telegramTimeoutMs = Math.min(deps.attemptBudget.maxTimeoutMs, avail);
+    }
     result = await dispatchTelegram({
       workflow: job.workflow,
       downlineId: job.downline_id ?? null,
@@ -680,6 +763,7 @@ export async function executeClaimedOutboundJob(
       webinarRegistrationId: job.webinar_registration_id,
       jobId: job.id,
       jobKey: job.job_key,
+      ...(telegramTimeoutMs !== undefined ? { timeoutMs: telegramTimeoutMs } : {}),
     });
   } else {
     const leadWorkflow = job.workflow as LeadWhatsAppWorkflowId;
@@ -714,6 +798,7 @@ export async function executeClaimedOutboundJob(
         sentIstDate: payload.sentIstDate ?? null,
         jobId: job.id,
         jobKey: job.job_key,
+        ...(deps.attemptBudget ? { attemptBudget: deps.attemptBudget } : {}),
       });
     }
   }
@@ -735,6 +820,7 @@ export async function enqueueAndDispatchWhatsAppJob<W extends NotificationWorkfl
   deps: WhatsAppJobsDeps = {}
 ): Promise<{
   claimed: boolean;
+  attempts?: number;
   finalStatus?: OutboundJobStatus;
   flagSynced?: boolean;
   result?: WhatsAppSendResult;
@@ -747,6 +833,7 @@ export async function enqueueAndDispatchWhatsAppJob<W extends NotificationWorkfl
   const executed = await executeClaimedOutboundJob(claimedJob, deps);
   return {
     claimed: true,
+    attempts: claimedJob.attempts,
     finalStatus: executed.finalStatus,
     flagSynced: executed.flagSynced,
     result: executed.result,
@@ -823,13 +910,45 @@ export async function findDueRetryableOutboundJobs(
   limit = 100,
   runner: QueryRunner = getPool()
 ): Promise<WhatsAppOutboundJobRow[]> {
+  // Prioritize time-sensitive reminders expiring within the next 2 hours (soonest expiry first)
+  // so non-expiring nudges cannot push imminent session reminders past expiry.
   const res = await runner.query<WhatsAppOutboundJobRow>(
     `SELECT *
      FROM whatsapp_outbound_jobs
      WHERE status IN ('pending', 'failed_retryable')
        AND next_attempt_at <= NOW()
        AND attempts < max_attempts
-     ORDER BY next_attempt_at ASC, id ASC
+     ORDER BY
+       CASE
+         WHEN expires_at IS NOT NULL
+           AND expires_at > NOW()
+           AND expires_at <= NOW() + INTERVAL '2 hours'
+           AND workflow IN (
+             'crestline_reminder_final_lead',
+             'crestline_reminder_final_dl',
+             'crestline_reminder_event_day',
+             'crestline_reminder_booking',
+             'session_reminder'
+           )
+         THEN 0
+         ELSE 1
+       END ASC,
+       CASE
+         WHEN expires_at IS NOT NULL
+           AND expires_at > NOW()
+           AND expires_at <= NOW() + INTERVAL '2 hours'
+           AND workflow IN (
+             'crestline_reminder_final_lead',
+             'crestline_reminder_final_dl',
+             'crestline_reminder_event_day',
+             'crestline_reminder_booking',
+             'session_reminder'
+           )
+         THEN expires_at
+         ELSE NULL
+       END ASC NULLS LAST,
+       next_attempt_at ASC,
+       id ASC
      LIMIT $1`,
     [limit]
   );

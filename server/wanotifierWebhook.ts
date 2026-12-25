@@ -13,6 +13,11 @@ import {
   webhookText,
 } from './webhookUtils.ts';
 import {
+  isUncertainSessionError,
+  type CronAttemptBudget,
+  type CronExecutionBudget,
+} from './cronBudget.ts';
+import {
   acquireWebhookDispatchFence,
   claimDurableWebhookEvent,
   claimLogicalInboundMessageKey,
@@ -22,6 +27,7 @@ import {
   findWhatsAppReferralByPhone,
   markStaleDispatchedWebhookEventsUncertain,
   normalizePhoneKey,
+  type QueryRunner,
   recordWhatsAppOptOut,
   syncProviderContactSubscription,
   updateDurableWebhookEventStatus,
@@ -115,6 +121,9 @@ export interface WaNotifierWebhookDeps {
     source: MeaningfulInteractionSource;
     nowMs?: number;
   }) => Promise<unknown>;
+  runner?: QueryRunner;
+  budget?: CronExecutionBudget;
+  sectionDeadlineMs?: number;
 }
 
 function firstHeaderValue(value: unknown): string {
@@ -568,6 +577,9 @@ async function dispatchFencedInboundFunnelReply(
     getAppUrl: () => string | undefined;
     getNowMs: () => number;
     getEnv: () => Record<string, string | undefined>;
+    attemptBudget?: CronAttemptBudget;
+    budget?: CronExecutionBudget;
+    sectionDeadlineMs?: number;
   }
 ): Promise<DispatchOutcome> {
   const windowCheck = evaluateServiceWindowEligibility(input.serviceWindow, deps.getNowMs());
@@ -609,6 +621,30 @@ async function dispatchFencedInboundFunnelReply(
         0,
         300
       ),
+      dispatchFenceBlocked: false,
+      dispatchOwner: null,
+      dispatchStartedAtIso: null,
+    };
+  }
+
+  // Verify execution budget BEFORE acquiring dispatch_started fence so a deferred
+  // recovery never leaves an ambiguous dispatch marker without sending.
+  if (
+    deps.budget &&
+    !deps.budget.canStartProviderOp('whatsapp', deps.sectionDeadlineMs)
+  ) {
+    return {
+      templateSent: false,
+      sessionReplySent: false,
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      suppressed: false,
+      reconciliationRequired: false,
+      queuedForRecovery: true,
+      eventStatus: 'failed',
+      clearRecoveryPayload: false,
+      outcomeLabel: 'budget_deferred',
+      errorDetails: 'BUDGET_DEFERRED: Insufficient remaining execution budget before dispatch fence.',
       dispatchFenceBlocked: false,
       dispatchOwner: null,
       dispatchStartedAtIso: null,
@@ -680,6 +716,7 @@ async function dispatchFencedInboundFunnelReply(
     // Internal retries must never blindly proceed once dispatch_started is owned;
     // require explicit fresh ownership confirmation only if a caller supports it.
     acquireRetryDispatchFence: async () => false,
+    ...(deps.attemptBudget ? { attemptBudget: deps.attemptBudget } : {}),
   });
 
   return {
@@ -1319,42 +1356,105 @@ function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
 export async function recoverPendingWaNotifierWebhooks(
   deps: WaNotifierWebhookDeps = {},
   limit = 50
-): Promise<{ attempted: number; recovered: number; expired: number; markedUncertain: number }> {
-  const findPending = deps.findRecoverableEvents ?? findRecoverableWebhookEvents;
-  const claimPending = deps.claimRecoverableEvent ?? claimRecoverableWebhookEvent;
-  const acquireDispatchFence = deps.acquireDispatchFence ?? acquireWebhookDispatchFence;
+): Promise<{
+  attempted: number;
+  recovered: number;
+  expired: number;
+  markedUncertain: number;
+  deferred?: number;
+  budgetExhausted?: boolean;
+  partial?: boolean;
+}> {
+  const runner = deps.runner;
+  const budget = deps.budget;
+  const sectionDeadlineMs = deps.sectionDeadlineMs;
+  const findPending =
+    deps.findRecoverableEvents ??
+    ((provider: string, lim = 50) => findRecoverableWebhookEvents(provider, lim, runner));
+  const claimPending =
+    deps.claimRecoverableEvent ??
+    ((id: number) => claimRecoverableWebhookEvent(id, runner));
+  const acquireDispatchFence =
+    deps.acquireDispatchFence ??
+    ((
+      id: number,
+      input: { phoneKey?: string | null; refId?: string | null; recoveryPayload: unknown }
+    ) => acquireWebhookDispatchFence(id, input, runner));
   const markStaleUncertain =
     deps.markStaleUncertainEvents ??
-    (deps.findRecoverableEvents ? async () => 0 : markStaleDispatchedWebhookEventsUncertain);
-  const updateEventStatus = deps.updateEventStatus ?? updateDurableWebhookEventStatus;
-  const upsertReferral = deps.upsertWhatsAppReferral ?? upsertWhatsAppReferral;
-  const findReferral = deps.findWhatsAppReferralByPhone ?? findWhatsAppReferralByPhone;
-  const recordOptOut = deps.recordOptOut ?? recordWhatsAppOptOut;
-  const clearOptOut = deps.clearOptOut ?? clearWhatsAppOptOut;
+    (deps.findRecoverableEvents
+      ? async () => 0
+      : (provider: string, lim = 50) =>
+          markStaleDispatchedWebhookEventsUncertain(provider, lim, runner));
+  const updateEventStatus =
+    deps.updateEventStatus ??
+    ((id: number, updates: Parameters<typeof updateDurableWebhookEventStatus>[1]) =>
+      updateDurableWebhookEventStatus(id, updates, runner));
+  const upsertReferral =
+    deps.upsertWhatsAppReferral ??
+    ((rawPhone: string, rawRefId: string) => upsertWhatsAppReferral(rawPhone, rawRefId, runner));
+  const findReferral =
+    deps.findWhatsAppReferralByPhone ??
+    ((rawPhone: string) => findWhatsAppReferralByPhone(rawPhone, runner));
+  const recordOptOut =
+    deps.recordOptOut ??
+    ((rawPhone: string, source?: string, reason?: string) =>
+      recordWhatsAppOptOut(rawPhone, source, reason, runner));
+  const clearOptOut =
+    deps.clearOptOut ??
+    ((rawPhone: string) => clearWhatsAppOptOut(rawPhone, runner));
   const suppressPendingJobs =
     deps.suppressPendingJobs ??
     (deps.recordOptOut
       ? async () => 0
       : async (rawPhone: string, reason: string) => {
-          if (!(process.env.DATABASE_URL || '').trim()) return 0;
-          return suppressPendingJobsForPhone(rawPhone, reason);
+          if (!runner && !(process.env.DATABASE_URL || '').trim()) return 0;
+          return suppressPendingJobsForPhone(rawPhone, reason, runner);
         });
   const notifyWhatsApp = deps.sendWhatsAppNotification ?? sendWhatsAppNotification;
   const getAppUrl = deps.getAppUrl ?? (() => process.env.APP_URL);
   const getNowMs = deps.getNowMs ?? (() => Date.now());
   const getEnv = deps.getEnv ?? (() => process.env);
 
+  if (budget && !budget.canStartDbOp(sectionDeadlineMs)) {
+    return {
+      attempted: 0,
+      recovered: 0,
+      expired: 0,
+      markedUncertain: 0,
+      deferred: 0,
+      budgetExhausted: true,
+      partial: true,
+    };
+  }
+
   // 1. First transition stale dispatch_started & ambiguous legacy processing rows to manual review.
   const markedUncertain = await markStaleUncertain('wanotifier', limit);
 
+  if (budget && !budget.canStartDbOp(sectionDeadlineMs)) {
+    return {
+      attempted: 0,
+      recovered: 0,
+      expired: 0,
+      markedUncertain,
+      deferred: 0,
+      budgetExhausted: true,
+      partial: true,
+    };
+  }
+
   // 2. Only inspect explicitly pre-dispatch recoverable rows.
   const rows: WebhookEventRow[] = await findPending('wanotifier', limit);
+  const whatsappEnabled = isWhatsAppLeadNotificationsEnabled(getEnv());
   let attempted = 0;
   let recovered = 0;
   let expired = 0;
   let legacyUncertain = 0;
+  let deferred = 0;
+  let budgetExhausted = false;
 
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
     const recoveryInput = parseRecoveryPayload(row.recovery_payload);
     if (!recoveryInput) {
       continue;
@@ -1368,6 +1468,19 @@ export async function recoverPendingWaNotifierWebhooks(
       recoveryInput.dispatchOwner
     ) {
       continue;
+    }
+
+    // Check budget BEFORE claiming so unstarted recovery events keep attempts untouched.
+    if (budget) {
+      const canProceed =
+        recoveryInput.dispatchState !== 'pending' || !whatsappEnabled || recoveryInput.optAction === 'opt_out'
+          ? budget.canStartDbOp(sectionDeadlineMs)
+          : budget.canStartProviderOp('whatsapp', sectionDeadlineMs);
+      if (!canProceed) {
+        deferred = rows.length - i;
+        budgetExhausted = true;
+        break;
+      }
     }
 
     const auditBase = {
@@ -1485,11 +1598,37 @@ export async function recoverPendingWaNotifierWebhooks(
           getAppUrl,
           getNowMs,
           getEnv,
+          attemptBudget: budget?.createAttemptBudget('whatsapp', sectionDeadlineMs),
+          budget,
+          sectionDeadlineMs,
         }
       );
 
       if (outcome.dispatchFenceBlocked) {
         continue;
+      }
+
+      if (outcome.outcomeLabel === 'budget_deferred') {
+        await updateEventStatus(row.id, {
+          status: 'failed',
+          phoneKey: recoveryInput.phoneKey,
+          refId: stateOutcome.effectiveRefId,
+          errorDetails: outcome.errorDetails,
+          replacementRecoveryPayload: {
+            ...recoveryInput,
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: true,
+              dispatchState: 'pending',
+              dispatchOwner: null,
+              dispatchStartedAtIso: null,
+              outcome: 'budget_deferred',
+              providerAccepted: false,
+            }),
+          },
+        }).catch(() => {});
+        deferred = Math.max(1, rows.length - i);
+        budgetExhausted = true;
+        break;
       }
 
       const finalDispatchState: WebhookDispatchState = outcome.queuedForRecovery
@@ -1534,6 +1673,9 @@ export async function recoverPendingWaNotifierWebhooks(
         recovered += 1;
       }
     } catch (err) {
+      if (isUncertainSessionError(err)) {
+        throw err;
+      }
       await updateEventStatus(row.id, {
         status: 'failed',
         errorDetails: sanitizeErrorText((err as Error).message || 'Recovery failed').slice(0, 300),
@@ -1541,5 +1683,17 @@ export async function recoverPendingWaNotifierWebhooks(
     }
   }
 
-  return { attempted, recovered, expired, markedUncertain: markedUncertain + legacyUncertain };
+  return {
+    attempted,
+    recovered,
+    expired,
+    markedUncertain: markedUncertain + legacyUncertain,
+    ...(budget !== undefined
+      ? {
+          deferred,
+          budgetExhausted,
+          partial: budgetExhausted || deferred > 0,
+        }
+      : {}),
+  };
 }
