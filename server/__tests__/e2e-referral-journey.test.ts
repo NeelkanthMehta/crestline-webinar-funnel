@@ -172,6 +172,13 @@ function createInMemoryDb(initialDownlines: DownlineRecord[]): InMemoryDb {
         return { rows: [], rowCount: 1 };
       }
 
+      if (/pg_advisory_xact_lock/i.test(text)) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (/SELECT l\.id, l\.email, l\.ref_id/i.test(text) || /active_bookings/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+
       if (/INSERT INTO leads/i.test(text)) {
         const [
           sessionId,

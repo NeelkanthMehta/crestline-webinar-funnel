@@ -1195,12 +1195,50 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
               whatsapp_opt_in: lead.whatsapp_opt_in,
               whatsapp_opt_out: lead.whatsapp_opt_out,
               whatsapp_suppressed: lead.whatsapp_suppressed,
+              lead_whatsapp_opt_in: lead.whatsapp_opt_in,
+              lead_whatsapp_opt_out: lead.whatsapp_opt_out,
+              lead_whatsapp_suppressed: lead.whatsapp_suppressed,
+              has_wa_opt_out: false,
+              has_wa_consent_block: false,
+              has_wa_consent_allow: lead.whatsapp_opt_in === true,
+              has_wa_uncertain: false,
             };
           });
         return { rows: matched as unknown as T[], rowCount: matched.length };
       }
 
       // 17. Lead capture & webhook dedup
+      if (/pg_advisory_xact_lock/i.test(text)) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (/SELECT l\.id, l\.email, l\.ref_id/i.test(text) || /active_bookings/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/UNION ALL\s+SELECT l_b\.id/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1/i.test(text)) {
+        const lid = Number(params[0]);
+        const workflows = params[1] as string[];
+        const excludeId = Number(params[2]);
+        const hit = jobs.find(
+          (j) =>
+            j.lead_id === lid &&
+            workflows.includes(j.workflow) &&
+            ['suppressed', 'dead_letter', 'uncertain_timeout'].includes(j.status) &&
+            j.id !== excludeId
+        );
+        return {
+          rows: hit
+            ? ([{ id: hit.id, status: hit.status, last_error_code: hit.last_error_code }] as unknown as T[])
+            : [],
+          rowCount: hit ? 1 : 0,
+        };
+      }
+      if (/SELECT booking_status, booking_cancelled_at, webinar_id,/i.test(text)) {
+        const l = leads.find((item) => item.id === Number(params[0]));
+        return { rows: l ? ([l] as unknown as T[]) : [], rowCount: l ? 1 : 0 };
+      }
       if (/SELECT id, created_at, booking_status, nudge_anchor_at\s+FROM leads/i.test(text)) {
         const pk = String(params[0]);
         const match = leads

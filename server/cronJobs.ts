@@ -269,18 +269,75 @@ async function checkCandidateBeforeDispatch(
       return { action: 'cancel', reason: 'lead_has_webinar_registration', status: 'cancelled' };
     }
 
-    // Check if an earlier stage for this lead became suppressed/dead_letter
-    const blockedPrior = await runner.query<{ id: number }>(
-      `SELECT id FROM whatsapp_outbound_jobs
+    // Check if an earlier stage for this lead became suppressed/dead_letter (including Meta 131049)
+    // or has an unreconciled uncertain_timeout delivery.
+    // Fail closed on subsequent marketing nudges when provider contract does not confirm eligibility,
+    // without interpreting Meta 131049 as an explicit consent withdrawal.
+    const blockedPrior = await runner.query<{
+      id: number;
+      status?: string;
+      last_error_code?: string | null;
+    }>(
+      `SELECT id, status, last_error_code FROM whatsapp_outbound_jobs
        WHERE lead_id = $1
          AND workflow = ANY($2::text[])
-         AND status IN ('suppressed', 'dead_letter')
+         AND status IN ('suppressed', 'dead_letter', 'uncertain_timeout')
          AND id <> $3
        LIMIT 1`,
       [candidate.lead_id, [...NUDGE_WORKFLOWS], candidate.id]
     );
-    if ((blockedPrior.rowCount ?? blockedPrior.rows.length) > 0) {
+    const priorRow = blockedPrior.rows[0];
+    if (priorRow) {
+      if (priorRow.status === 'uncertain_timeout') {
+        return { action: 'defer' };
+      }
+      if (priorRow.status === 'suppressed') {
+        return { action: 'cancel', reason: 'prior_nudge_suppressed', status: 'suppressed' };
+      }
+      if (priorRow.status === 'dead_letter' && priorRow.last_error_code === '131049') {
+        return {
+          action: 'cancel',
+          reason: 'prior_nudge_marketing_restricted_131049',
+          status: 'cancelled',
+        };
+      }
       return { action: 'cancel', reason: 'prior_nudge_ineligible', status: 'cancelled' };
+    }
+
+    // Also block nudges if the normalized phone already holds an active valid current booking
+    // (future confirmed webinar, recent pending_schedule webinar, or future Cal.id appointment).
+    const candidatePhoneKey = normalizePhoneKey(candidate.phone_key || candidate.destination_phone);
+    if (candidatePhoneKey) {
+      const activePhoneBooking = await runner.query<{ id: number }>(
+        `SELECT wr.id
+         FROM webinar_registrations wr
+         LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
+         WHERE right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10) = $1
+           AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule')
+           AND wr.cancelled_at IS NULL
+           AND COALESCE(l_wr.booking_cancelled_at IS NULL, TRUE)
+           AND (
+             (wr.webinar_start_utc IS NOT NULL AND wr.webinar_start_utc > NOW())
+             OR (
+               wr.webinar_start_utc IS NULL
+               AND wr.status = 'pending_schedule'
+               AND wr.created_at >= NOW() - INTERVAL '7 days'
+             )
+           )
+         UNION ALL
+         SELECT l_b.id
+         FROM leads l_b
+         WHERE right(regexp_replace(l_b.phone, '[^0-9]', '', 'g'), 10) = $1
+           AND l_b.booking_status = 'booked'
+           AND l_b.booking_cancelled_at IS NULL
+           AND l_b.appointment_start_at IS NOT NULL
+           AND l_b.appointment_start_at > NOW()
+         LIMIT 1`,
+        [candidatePhoneKey]
+      );
+      if ((activePhoneBooking.rowCount ?? activePhoneBooking.rows.length) > 0) {
+        return { action: 'cancel', reason: 'active_booking_exists_for_phone', status: 'cancelled' };
+      }
     }
 
     const anchorRaw = lead.nudge_anchor_at || lead.created_at;
@@ -316,21 +373,144 @@ async function checkCandidateBeforeDispatch(
     }
 
     if (candidate.webinar_registration_id) {
+      const isAggregatedDlWebinar =
+        candidate.workflow === 'crestline_reminder_final_dl' &&
+        metadata.bookingType === 'webinar_gg' &&
+        typeof metadata.webinarId === 'string' &&
+        metadata.webinarId.trim().length > 0;
+
       const regRes = await runner.query<{
         status: string;
         cancelled_at: string | Date | null;
-        webinar_start_utc: string | Date;
+        webinar_start_utc: string | Date | null;
+        lead_id?: number | null;
+        webinar_id?: string | null;
+        linked_lead_id?: number | null;
+        lead_booking_status?: string | null;
+        lead_booking_cancelled_at?: string | Date | null;
+        lead_webinar_id?: string | null;
+        lead_whatsapp_opt_in?: boolean | null;
+        lead_whatsapp_opt_out?: boolean | null;
+        lead_whatsapp_suppressed?: boolean | null;
       }>(
-        `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at, webinar_start_utc
-         FROM webinar_registrations WHERE id = $1 LIMIT 1`,
+        `SELECT COALESCE(wr.status, 'confirmed') AS status,
+                wr.cancelled_at,
+                wr.webinar_start_utc,
+                wr.lead_id,
+                wr.webinar_id,
+                l.id AS linked_lead_id,
+                l.booking_status AS lead_booking_status,
+                l.booking_cancelled_at AS lead_booking_cancelled_at,
+                l.webinar_id AS lead_webinar_id,
+                l.whatsapp_opt_in AS lead_whatsapp_opt_in,
+                COALESCE(l.whatsapp_opt_out, FALSE) AS lead_whatsapp_opt_out,
+                COALESCE(l.whatsapp_suppressed, FALSE) AS lead_whatsapp_suppressed
+         FROM webinar_registrations wr
+         LEFT JOIN leads l ON l.id = wr.lead_id
+         WHERE wr.id = $1
+         LIMIT 1`,
         [candidate.webinar_registration_id]
       );
       const reg = regRes.rows[0];
-      if (!reg || reg.status === 'cancelled' || reg.cancelled_at) {
-        return { action: 'cancel', reason: 'webinar_registration_cancelled', status: 'cancelled' };
+
+      // Always reject explicit registration-to-lead identity mismatch when candidate specifies lead_id.
+      if (
+        candidate.lead_id !== null &&
+        candidate.lead_id !== undefined &&
+        reg &&
+        'lead_id' in reg &&
+        (reg.lead_id === null || reg.lead_id === undefined || Number(reg.lead_id) !== Number(candidate.lead_id))
+      ) {
+        return { action: 'cancel', reason: 'webinar_lead_identity_mismatch', status: 'cancelled' };
       }
-      if (new Date(reg.webinar_start_utc).getTime() <= nowMs) {
-        return { action: 'cancel', reason: 'webinar_already_started', status: 'cancelled' };
+
+      const regStartMs =
+        reg?.webinar_start_utc ? new Date(reg.webinar_start_utc).getTime() : NaN;
+      const regLeadMissing = Boolean(
+        reg &&
+          'linked_lead_id' in reg &&
+          ((candidate.lead_id !== null && candidate.lead_id !== undefined) ||
+            (reg.lead_id !== null && reg.lead_id !== undefined)) &&
+          reg.linked_lead_id === null
+      );
+      const regLeadBookingCancelled = Boolean(
+        reg &&
+          (reg.lead_booking_cancelled_at ||
+            (reg.lead_booking_status === 'lead' &&
+              (!reg.lead_webinar_id || !reg.webinar_id || reg.lead_webinar_id === reg.webinar_id)))
+      );
+      const regCancelledOrInvalid =
+        !reg ||
+        reg.status === 'cancelled' ||
+        Boolean(reg.cancelled_at) ||
+        regLeadMissing ||
+        regLeadBookingCancelled;
+
+      if (isAggregatedDlWebinar) {
+        // An aggregated DL webinar reminder stays valid if another participant for the
+        // same DL and webinar remains confirmed (checked below via countConfirmedWebinarParticipantsForDownline).
+        if (!regCancelledOrInvalid && Number.isFinite(regStartMs) && regStartMs <= nowMs) {
+          return { action: 'cancel', reason: 'webinar_already_started', status: 'cancelled' };
+        }
+      } else {
+        if (!reg || reg.status === 'cancelled' || reg.cancelled_at) {
+          return { action: 'cancel', reason: 'webinar_registration_cancelled', status: 'cancelled' };
+        }
+        if (reg.status === 'pending_schedule') {
+          return { action: 'cancel', reason: 'webinar_not_confirmed', status: 'cancelled' };
+        }
+        if (!Number.isFinite(regStartMs)) {
+          return { action: 'cancel', reason: 'webinar_schedule_missing', status: 'cancelled' };
+        }
+        if (regStartMs <= nowMs) {
+          return { action: 'cancel', reason: 'webinar_already_started', status: 'cancelled' };
+        }
+        if (regLeadMissing) {
+          return { action: 'cancel', reason: 'lead_missing_for_webinar_reminder', status: 'cancelled' };
+        }
+        if (regLeadBookingCancelled) {
+          return { action: 'cancel', reason: 'booking_cancelled_or_reverted', status: 'cancelled' };
+        }
+
+        // Enforce lead-level WhatsApp consent/suppression on Lead WhatsApp webinar reminders
+        // (never skip just because webinar_registration_id is set; never apply to DL Telegram).
+        if (candidate.workflow !== 'crestline_reminder_final_dl') {
+          if ('lead_whatsapp_opt_in' in reg) {
+            if (
+              reg.lead_whatsapp_opt_out === true ||
+              reg.lead_whatsapp_suppressed === true ||
+              reg.lead_whatsapp_opt_in !== true
+            ) {
+              return { action: 'cancel', reason: 'lead_opted_out_or_no_consent', status: 'suppressed' };
+            }
+          } else if (candidate.lead_id) {
+            const leadRes = await runner.query<{
+              booking_status: string;
+              booking_cancelled_at: string | Date | null;
+              webinar_id?: string | null;
+              whatsapp_opt_in: boolean | null;
+              whatsapp_opt_out: boolean;
+              whatsapp_suppressed: boolean;
+            }>(
+              `SELECT booking_status, booking_cancelled_at, webinar_id,
+                      whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+               FROM leads WHERE id = $1 LIMIT 1`,
+              [candidate.lead_id]
+            );
+            const lead = leadRes.rows[0];
+            if (
+              !lead ||
+              lead.booking_cancelled_at ||
+              (lead.booking_status === 'lead' &&
+                (!lead.webinar_id || !reg.webinar_id || lead.webinar_id === reg.webinar_id))
+            ) {
+              return { action: 'cancel', reason: 'booking_cancelled_or_reverted', status: 'cancelled' };
+            }
+            if (lead.whatsapp_opt_out || lead.whatsapp_suppressed || lead.whatsapp_opt_in !== true) {
+              return { action: 'cancel', reason: 'lead_opted_out_or_no_consent', status: 'suppressed' };
+            }
+          }
+        }
       }
     } else if (candidate.lead_id) {
       const leadRes = await runner.query<{
@@ -909,9 +1089,33 @@ export async function runWhatsAppCronCycle(
          AND whatsapp_opt_in = TRUE
          AND NOT EXISTS (
            SELECT 1 FROM webinar_registrations wr
-           WHERE wr.lead_id = leads.id
+           LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
+           WHERE (
+             wr.lead_id = leads.id
+             OR (
+               right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10) = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
+               AND (
+                 (wr.webinar_start_utc IS NOT NULL AND wr.webinar_start_utc > NOW())
+                 OR (
+                   wr.webinar_start_utc IS NULL
+                   AND wr.status = 'pending_schedule'
+                   AND wr.created_at >= NOW() - INTERVAL '7 days'
+                 )
+               )
+             )
+           )
              AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule')
              AND wr.cancelled_at IS NULL
+             AND COALESCE(l_wr.booking_cancelled_at IS NULL, TRUE)
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM leads l_b
+           WHERE l_b.id <> leads.id
+             AND right(regexp_replace(l_b.phone, '[^0-9]', '', 'g'), 10) = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
+             AND l_b.booking_status = 'booked'
+             AND l_b.booking_cancelled_at IS NULL
+             AND l_b.appointment_start_at IS NOT NULL
+             AND l_b.appointment_start_at > NOW()
          )
          AND NOT EXISTS (
            SELECT 1 FROM whatsapp_opt_outs wo
@@ -928,8 +1132,7 @@ export async function runWhatsAppCronCycle(
            WHERE j.lead_id = leads.id
              AND j.workflow = ANY($1::text[])
              AND (
-               j.status = 'suppressed'
-               OR (j.status = 'dead_letter' AND COALESCE(j.last_error_code, '') <> '131049')
+               j.status IN ('suppressed', 'dead_letter')
                OR (j.status = 'blocked_provider_unavailable' AND COALESCE(j.last_error_code, '') = 'WHATSAPP_NOTIFICATIONS_DISABLED')
              )
          )
@@ -1091,35 +1294,41 @@ export async function runWhatsAppCronCycle(
       appointment_join_url: string | null;
       reminder_24h_sent: boolean;
       reminder_1h_sent: boolean;
+      whatsapp_opt_in?: boolean | null;
+      whatsapp_opt_out?: boolean;
+      whatsapp_suppressed?: boolean;
+      has_wa_opt_out?: boolean;
+      has_wa_consent_block?: boolean;
+      has_wa_uncertain?: boolean;
     }>(
-      `SELECT id, name, phone, assigned_downline_id, booked_at, created_at,
-              appointment_start_at, appointment_join_url,
-              reminder_24h_sent, reminder_1h_sent
+      `SELECT leads.id, leads.name, leads.phone, leads.assigned_downline_id, leads.booked_at, leads.created_at,
+              leads.appointment_start_at, leads.appointment_join_url,
+              leads.reminder_24h_sent, leads.reminder_1h_sent,
+              leads.whatsapp_opt_in,
+              COALESCE(leads.whatsapp_opt_out, FALSE) AS whatsapp_opt_out,
+              COALESCE(leads.whatsapp_suppressed, FALSE) AS whatsapp_suppressed,
+              EXISTS (
+                SELECT 1 FROM whatsapp_opt_outs wo
+                WHERE wo.phone_key = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
+                  AND wo.is_opted_out = TRUE
+              ) AS has_wa_opt_out,
+              EXISTS (
+                SELECT 1 FROM whatsapp_consents wc
+                WHERE wc.phone_key = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
+                  AND (wc.suppressed = TRUE OR wc.opt_in_status = FALSE)
+              ) AS has_wa_consent_block,
+              EXISTS (
+                SELECT 1 FROM whatsapp_message_logs wml
+                WHERE wml.lead_id = leads.id
+                  AND wml.workflow IN ('session_reminder', 'crestline_reminder_booking', 'crestline_reminder_event_day', 'crestline_reminder_final_lead')
+                  AND wml.status = 'uncertain_timeout'
+                  AND wml.reconciled_at IS NULL
+                  AND wml.created_at >= NOW() - INTERVAL '6 hours'
+              ) AS has_wa_uncertain
        FROM leads
        WHERE booking_status = 'booked'
          AND booking_cancelled_at IS NULL
          AND appointment_start_at > NOW()
-         AND COALESCE(whatsapp_opt_out, FALSE) = FALSE
-         AND COALESCE(whatsapp_suppressed, FALSE) = FALSE
-         AND whatsapp_opt_in = TRUE
-         AND NOT EXISTS (
-           SELECT 1 FROM whatsapp_opt_outs wo
-           WHERE wo.phone_key = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
-             AND wo.is_opted_out = TRUE
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM whatsapp_consents wc
-           WHERE wc.phone_key = right(regexp_replace(leads.phone, '[^0-9]', '', 'g'), 10)
-             AND (wc.suppressed = TRUE OR wc.opt_in_status = FALSE)
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM whatsapp_message_logs wml
-           WHERE wml.lead_id = leads.id
-             AND wml.workflow IN ('session_reminder', 'crestline_reminder_booking', 'crestline_reminder_event_day', 'crestline_reminder_final_lead')
-             AND wml.status = 'uncertain_timeout'
-             AND wml.reconciled_at IS NULL
-             AND wml.created_at >= NOW() - INTERVAL '6 hours'
-         )
        ORDER BY appointment_start_at ASC
        LIMIT 200`
     );
@@ -1137,8 +1346,15 @@ export async function runWhatsAppCronCycle(
       if (!Number.isFinite(eventStartMs) || eventStartMs <= nowMs) continue;
 
       const recipientCheck = normalizeWhatsAppRecipient(booking.phone);
-      if (!recipientCheck.ok) continue;
-      const phoneKey = recipientCheck.recipient.phoneKey;
+      const phoneKey = recipientCheck.ok ? recipientCheck.recipient.phoneKey : '';
+      const leadWaEligible =
+        recipientCheck.ok &&
+        booking.whatsapp_opt_in === true &&
+        !booking.whatsapp_opt_out &&
+        !booking.whatsapp_suppressed &&
+        !booking.has_wa_opt_out &&
+        !booking.has_wa_consent_block &&
+        !booking.has_wa_uncertain;
 
       const bookedAtMs = Date.parse(booking.booked_at || booking.created_at || '');
       const effectiveBookedMs = Number.isFinite(bookedAtMs) ? bookedAtMs : nowMs - 1000;
@@ -1151,233 +1367,245 @@ export async function runWhatsAppCronCycle(
       const eventDate = formatIstEventDate(eventStartMs);
       const eventTime = formatIstEventTime(eventStartMs);
       const joinUrl = booking.appointment_join_url || calIdFallback;
+      let waBudgetDeferred = false;
 
-      for (const rem of plan.morningReminders) {
-        const schedMs = rem.scheduledForUtc.getTime();
-        const expMs = rem.expiresAtUtc.getTime();
-        if (nowMs < schedMs || nowMs >= expMs) continue;
+      if (leadWaEligible) {
+        for (const rem of plan.morningReminders) {
+          const schedMs = rem.scheduledForUtc.getTime();
+          const expMs = rem.expiresAtUtc.getTime();
+          if (nowMs < schedMs || nowMs >= expMs) continue;
 
-        const morningKey = `${phoneKey}:${rem.istDateKey}`;
-        if (
-          sentMorningPhonesToday.has(morningKey) ||
-          (await hasMorningReminderSentOnIstDate(phoneKey, rem.istDateKey, runner))
-        ) {
-          continue;
-        }
-
-        if (rem.workflow === 'crestline_reminder_event_day') {
-          const prevDateKey = getPreviousIstDateKey(rem.istDateKey);
+          const morningKey = `${phoneKey}:${rem.istDateKey}`;
           if (
-            sentMorningPhonesToday.has(`${phoneKey}:${prevDateKey}`) ||
-            (await hasMorningReminderSentOnIstDate(phoneKey, prevDateKey, runner))
+            sentMorningPhonesToday.has(morningKey) ||
+            (await hasMorningReminderSentOnIstDate(phoneKey, rem.istDateKey, runner))
           ) {
             continue;
           }
-        }
 
-        const calMorningInput = {
-          jobKey: `${rem.workflow}:lead:${booking.id}:cal:${startEpochSec}:${rem.istDateKey}`,
-          workflow: rem.workflow,
-          destinationPhone: booking.phone,
-          recipientName: booking.name,
-          leadId: booking.id,
-          scheduledFor: rem.scheduledForUtc,
-          expiresAt: rem.expiresAtUtc,
-          sentIstDate: rem.istDateKey,
-          variables: {
-            leadName: booking.name,
-            eventDate,
-            eventTime,
-            joinUrl,
-          },
-          flagSync: {
-            table: 'leads' as const,
-            id: booking.id,
-            column: 'reminder_24h_sent' as const,
-            morningIstDate: rem.istDateKey,
-          },
-          metadata: {
-            bookingType: 'cal_id',
-            eventStartUtc: new Date(eventStartMs).toISOString(),
-            istDateKey: rem.istDateKey,
-          },
-        };
-
-        if (!whatsappEnabled) {
-          if (!budget.canStartDbOp(sectionDeadlineMs)) {
-            stoppedEarly = true;
-            break;
+          if (rem.workflow === 'crestline_reminder_event_day') {
+            const prevDateKey = getPreviousIstDateKey(rem.istDateKey);
+            if (
+              sentMorningPhonesToday.has(`${phoneKey}:${prevDateKey}`) ||
+              (await hasMorningReminderSentOnIstDate(phoneKey, prevDateKey, runner))
+            ) {
+              continue;
+            }
           }
-          const blocked = await recordBlockedOutboundJob(
-            {
-              ...calMorningInput,
-              channel: 'whatsapp',
-              recipientRole: 'lead',
-              provider: 'wanotifier',
-              reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
-              reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+
+          const calMorningInput = {
+            jobKey: `${rem.workflow}:lead:${booking.id}:cal:${startEpochSec}:${rem.istDateKey}`,
+            workflow: rem.workflow,
+            destinationPhone: booking.phone,
+            recipientName: booking.name,
+            leadId: booking.id,
+            scheduledFor: rem.scheduledForUtc,
+            expiresAt: rem.expiresAtUtc,
+            sentIstDate: rem.istDateKey,
+            variables: {
+              leadName: booking.name,
+              eventDate,
+              eventTime,
+              joinUrl,
             },
-            runner
-          );
-          if (blocked) {
-            summary.blockedUnavailable += 1;
-            processed += 1;
-          }
-          continue;
-        }
-
-        if (!budget.canStartProviderOp('whatsapp', sectionDeadlineMs)) {
-          stoppedEarly = true;
-          break;
-        }
-
-        const outcome = await enqueueAndDispatchWhatsAppJob(calMorningInput, {
-          runner,
-          sendWhatsAppNotification: deps.sendWhatsAppNotification,
-          getNowMs: deps.getNowMs,
-          getEnv,
-          attemptBudget: budget.createAttemptBudget('whatsapp', sectionDeadlineMs),
-        });
-
-        if (outcome.claimed) {
-          processed += 1;
-          tallyOutcome(summary, outcome.finalStatus, rem.workflow, (outcome.attempts ?? 1) > 1);
-          if (outcome.finalStatus === 'accepted') {
-            sentMorningPhonesToday.add(morningKey);
-          }
-        }
-      }
-
-      if (stoppedEarly) {
-        deferredCount = appointmentRows.rows.length - i;
-        break;
-      }
-
-      if (
-        plan.final60m &&
-        nowMs >= plan.final60m.scheduledForUtc.getTime() &&
-        nowMs < plan.final60m.expiresAtUtc.getTime() &&
-        !booking.reminder_1h_sent
-      ) {
-        const calFinalLeadInput = {
-          jobKey: `crestline_reminder_final_lead:lead:${booking.id}:cal:${startEpochSec}`,
-          workflow: 'crestline_reminder_final_lead' as const,
-          destinationPhone: booking.phone,
-          recipientName: booking.name,
-          leadId: booking.id,
-          scheduledFor: plan.final60m.scheduledForUtc,
-          expiresAt: plan.final60m.expiresAtUtc,
-          variables: {
-            leadName: booking.name,
-            eventDate,
-            eventTime,
-            joinUrl,
-          },
-          flagSync: {
-            table: 'leads' as const,
-            id: booking.id,
-            column: 'reminder_1h_sent' as const,
-          },
-          metadata: {
-            bookingType: 'cal_id',
-            eventStartUtc: new Date(eventStartMs).toISOString(),
-          },
-        };
-        if (!whatsappEnabled) {
-          if (!budget.canStartDbOp(sectionDeadlineMs)) {
-            deferredCount = appointmentRows.rows.length - i;
-            stoppedEarly = true;
-            break;
-          }
-          const blocked = await recordBlockedOutboundJob(
-            {
-              ...calFinalLeadInput,
-              channel: 'whatsapp',
-              recipientRole: 'lead',
-              provider: 'wanotifier',
-              reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
-              reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+            flagSync: {
+              table: 'leads' as const,
+              id: booking.id,
+              column: 'reminder_24h_sent' as const,
+              morningIstDate: rem.istDateKey,
             },
-            runner
-          );
-          if (blocked) {
-            summary.blockedUnavailable += 1;
-            processed += 1;
+            metadata: {
+              bookingType: 'cal_id',
+              eventStartUtc: new Date(eventStartMs).toISOString(),
+              istDateKey: rem.istDateKey,
+            },
+          };
+
+          if (!whatsappEnabled) {
+            if (!budget.canStartDbOp(sectionDeadlineMs)) {
+              waBudgetDeferred = true;
+              break;
+            }
+            const blocked = await recordBlockedOutboundJob(
+              {
+                ...calMorningInput,
+                channel: 'whatsapp',
+                recipientRole: 'lead',
+                provider: 'wanotifier',
+                reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+                reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+              },
+              runner
+            );
+            if (blocked) {
+              summary.blockedUnavailable += 1;
+              processed += 1;
+            }
+            continue;
           }
-        } else {
+
           if (!budget.canStartProviderOp('whatsapp', sectionDeadlineMs)) {
-            deferredCount = appointmentRows.rows.length - i;
-            stoppedEarly = true;
+            waBudgetDeferred = true;
             break;
           }
-          const leadFinalOutcome = await enqueueAndDispatchWhatsAppJob(calFinalLeadInput, {
+
+          const outcome = await enqueueAndDispatchWhatsAppJob(calMorningInput, {
             runner,
             sendWhatsAppNotification: deps.sendWhatsAppNotification,
             getNowMs: deps.getNowMs,
             getEnv,
             attemptBudget: budget.createAttemptBudget('whatsapp', sectionDeadlineMs),
           });
-          if (leadFinalOutcome.claimed) {
+
+          if (outcome.claimed) {
             processed += 1;
-            tallyOutcome(
-              summary,
-              leadFinalOutcome.finalStatus,
-              'crestline_reminder_final_lead',
-              (leadFinalOutcome.attempts ?? 1) > 1
-            );
+            tallyOutcome(summary, outcome.finalStatus, rem.workflow, (outcome.attempts ?? 1) > 1);
+            if (outcome.finalStatus === 'accepted') {
+              sentMorningPhonesToday.add(morningKey);
+            }
           }
         }
 
-        if (booking.assigned_downline_id) {
-          const dl = await loadActiveDownlineForNotification(booking.assigned_downline_id, runner);
-          if (dl && (await checkDlTelegram(dl, runner)).allowed) {
-            if (!budget.canStartProviderOp('telegram', sectionDeadlineMs)) {
-              deferredCount = appointmentRows.rows.length - i;
-              stoppedEarly = true;
-              break;
-            }
-            const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
-              {
-                jobKey: `crestline_reminder_final_dl:dl:${dl.id}:lead:${booking.id}:cal:${startEpochSec}`,
-                channel: 'telegram',
-                recipientRole: 'downline',
-                workflow: 'crestline_reminder_final_dl',
-                destinationPhone: '',
-                recipientName: dl.member_name || dl.sponsor_code || 'Partner',
-                leadId: booking.id,
-                downlineId: dl.id,
-                scheduledFor: plan.final60m.scheduledForUtc,
-                expiresAt: plan.final60m.expiresAtUtc,
-                variables: {
-                  eventDate,
-                  eventTime,
-                  participantCount: '1',
-                  joinUrl,
+        if (
+          !waBudgetDeferred &&
+          plan.final60m &&
+          nowMs >= plan.final60m.scheduledForUtc.getTime() &&
+          nowMs < plan.final60m.expiresAtUtc.getTime() &&
+          !booking.reminder_1h_sent
+        ) {
+          const calFinalLeadInput = {
+            jobKey: `crestline_reminder_final_lead:lead:${booking.id}:cal:${startEpochSec}`,
+            workflow: 'crestline_reminder_final_lead' as const,
+            destinationPhone: booking.phone,
+            recipientName: booking.name,
+            leadId: booking.id,
+            scheduledFor: plan.final60m.scheduledForUtc,
+            expiresAt: plan.final60m.expiresAtUtc,
+            variables: {
+              leadName: booking.name,
+              eventDate,
+              eventTime,
+              joinUrl,
+            },
+            flagSync: {
+              table: 'leads' as const,
+              id: booking.id,
+              column: 'reminder_1h_sent' as const,
+            },
+            metadata: {
+              bookingType: 'cal_id',
+              eventStartUtc: new Date(eventStartMs).toISOString(),
+            },
+          };
+          if (!whatsappEnabled) {
+            if (!budget.canStartDbOp(sectionDeadlineMs)) {
+              waBudgetDeferred = true;
+            } else {
+              const blocked = await recordBlockedOutboundJob(
+                {
+                  ...calFinalLeadInput,
+                  channel: 'whatsapp',
+                  recipientRole: 'lead',
+                  provider: 'wanotifier',
+                  reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+                  reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
                 },
-                metadata: {
-                  bookingType: 'cal_id',
-                  downlineId: dl.id,
-                  eventStartUtc: new Date(eventStartMs).toISOString(),
-                },
-              },
-              {
-                runner,
-                sendTelegramNotification: deps.sendTelegramNotification,
-                getNowMs: deps.getNowMs,
-                attemptBudget: budget.createAttemptBudget('telegram', sectionDeadlineMs),
+                runner
+              );
+              if (blocked) {
+                summary.blockedUnavailable += 1;
+                processed += 1;
               }
-            );
-            if (dlFinalOutcome.claimed) {
+            }
+          } else if (!budget.canStartProviderOp('whatsapp', sectionDeadlineMs)) {
+            waBudgetDeferred = true;
+          } else {
+            const leadFinalOutcome = await enqueueAndDispatchWhatsAppJob(calFinalLeadInput, {
+              runner,
+              sendWhatsAppNotification: deps.sendWhatsAppNotification,
+              getNowMs: deps.getNowMs,
+              getEnv,
+              attemptBudget: budget.createAttemptBudget('whatsapp', sectionDeadlineMs),
+            });
+            if (leadFinalOutcome.claimed) {
               processed += 1;
               tallyOutcome(
                 summary,
-                dlFinalOutcome.finalStatus,
-                'crestline_reminder_final_dl',
-                (dlFinalOutcome.attempts ?? 1) > 1
+                leadFinalOutcome.finalStatus,
+                'crestline_reminder_final_lead',
+                (leadFinalOutcome.attempts ?? 1) > 1
               );
             }
           }
         }
+      }
+
+      // Independent DL Telegram final reminder path (never coupled to Lead WhatsApp eligibility,
+      // phone validity, reminder_1h_sent, lead delivery outcome, or WhatsApp kill switch).
+      let tgBudgetDeferred = false;
+      if (
+        plan.final60m &&
+        nowMs >= plan.final60m.scheduledForUtc.getTime() &&
+        nowMs < plan.final60m.expiresAtUtc.getTime() &&
+        booking.assigned_downline_id
+      ) {
+        if (!budget.canStartDbOp(sectionDeadlineMs)) {
+          tgBudgetDeferred = true;
+        } else {
+          const dl = await loadActiveDownlineForNotification(booking.assigned_downline_id, runner);
+          if (dl && (await checkDlTelegram(dl, runner)).allowed) {
+            if (!budget.canStartProviderOp('telegram', sectionDeadlineMs)) {
+              tgBudgetDeferred = true;
+            } else {
+              const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
+                {
+                  jobKey: `crestline_reminder_final_dl:dl:${dl.id}:lead:${booking.id}:cal:${startEpochSec}`,
+                  channel: 'telegram',
+                  recipientRole: 'downline',
+                  workflow: 'crestline_reminder_final_dl',
+                  destinationPhone: '',
+                  recipientName: dl.member_name || dl.sponsor_code || 'Partner',
+                  leadId: booking.id,
+                  downlineId: dl.id,
+                  scheduledFor: plan.final60m.scheduledForUtc,
+                  expiresAt: plan.final60m.expiresAtUtc,
+                  variables: {
+                    eventDate,
+                    eventTime,
+                    participantCount: '1',
+                    joinUrl,
+                  },
+                  metadata: {
+                    bookingType: 'cal_id',
+                    downlineId: dl.id,
+                    eventStartUtc: new Date(eventStartMs).toISOString(),
+                  },
+                },
+                {
+                  runner,
+                  sendTelegramNotification: deps.sendTelegramNotification,
+                  getNowMs: deps.getNowMs,
+                  attemptBudget: budget.createAttemptBudget('telegram', sectionDeadlineMs),
+                }
+              );
+              if (dlFinalOutcome.claimed) {
+                processed += 1;
+                tallyOutcome(
+                  summary,
+                  dlFinalOutcome.finalStatus,
+                  'crestline_reminder_final_dl',
+                  (dlFinalOutcome.attempts ?? 1) > 1
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (waBudgetDeferred || tgBudgetDeferred) {
+        stoppedEarly = true;
+        deferredCount = appointmentRows.rows.length - i;
+        break;
       }
 
       attemptedCalLeadIds.add(booking.id);
@@ -1465,45 +1693,60 @@ export async function runWhatsAppCronCycle(
       reminder_24h_sent: boolean;
       reminder_1h_sent: boolean;
       assigned_downline_id: number | null;
+      lead_whatsapp_opt_in?: boolean | null;
+      lead_whatsapp_opt_out?: boolean;
+      lead_whatsapp_suppressed?: boolean;
+      has_wa_opt_out?: boolean;
+      has_wa_consent_block?: boolean;
+      has_wa_consent_allow?: boolean;
+      has_wa_uncertain?: boolean;
     }>(
       `SELECT wr.id, wr.lead_id, wr.webinar_id, wr.webinar_start_utc, wr.webinar_url,
               wr.phone, wr.full_name, wr.created_at,
               wr.reminder_24h_sent, wr.reminder_1h_sent,
-              l.assigned_downline_id
+              l.assigned_downline_id,
+              l.whatsapp_opt_in AS lead_whatsapp_opt_in,
+              COALESCE(l.whatsapp_opt_out, FALSE) AS lead_whatsapp_opt_out,
+              COALESCE(l.whatsapp_suppressed, FALSE) AS lead_whatsapp_suppressed,
+              EXISTS (
+                SELECT 1 FROM whatsapp_opt_outs wo
+                WHERE wo.phone_key = right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10)
+                  AND wo.is_opted_out = TRUE
+              ) AS has_wa_opt_out,
+              EXISTS (
+                SELECT 1 FROM whatsapp_consents wc_block
+                WHERE wc_block.phone_key = right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10)
+                  AND (wc_block.suppressed = TRUE OR wc_block.opt_in_status = FALSE)
+              ) AS has_wa_consent_block,
+              EXISTS (
+                SELECT 1 FROM whatsapp_consents wc_allow
+                WHERE wc_allow.phone_key = right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10)
+                  AND wc_allow.opt_in_status = TRUE
+                  AND wc_allow.suppressed = FALSE
+              ) AS has_wa_consent_allow,
+              EXISTS (
+                SELECT 1 FROM whatsapp_message_logs wml
+                WHERE wml.workflow IN ('session_reminder', 'crestline_reminder_booking', 'crestline_reminder_event_day', 'crestline_reminder_final_lead')
+                  AND wml.status = 'uncertain_timeout'
+                  AND wml.reconciled_at IS NULL
+                  AND wml.created_at >= NOW() - INTERVAL '6 hours'
+                  AND wml.phone_key = right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10)
+              ) AS has_wa_uncertain
        FROM webinar_registrations wr
        LEFT JOIN leads l ON l.id = wr.lead_id
        WHERE wr.webinar_start_utc > NOW()
          AND COALESCE(wr.status, 'confirmed') = 'confirmed'
          AND wr.cancelled_at IS NULL
          AND COALESCE(l.booking_cancelled_at IS NULL, TRUE)
-         AND COALESCE(l.whatsapp_opt_out, FALSE) = FALSE
-         AND COALESCE(l.whatsapp_suppressed, FALSE) = FALSE
-         AND NOT EXISTS (
-           SELECT 1 FROM whatsapp_opt_outs wo
-           WHERE wo.phone_key = right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10)
-             AND wo.is_opted_out = TRUE
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM whatsapp_consents wc_block
-           WHERE wc_block.phone_key = right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10)
-             AND (wc_block.suppressed = TRUE OR wc_block.opt_in_status = FALSE)
-         )
          AND (
-           l.whatsapp_opt_in = TRUE
-           OR EXISTS (
-             SELECT 1 FROM whatsapp_consents wc_allow
-             WHERE wc_allow.phone_key = right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10)
-               AND wc_allow.opt_in_status = TRUE
-               AND wc_allow.suppressed = FALSE
+           wr.lead_id IS NULL
+           OR (
+             l.id IS NOT NULL
+             AND NOT (
+               l.booking_status = 'lead'
+               AND (l.webinar_id IS NULL OR l.webinar_id = wr.webinar_id)
+             )
            )
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM whatsapp_message_logs wml
-           WHERE wml.workflow IN ('session_reminder', 'crestline_reminder_booking', 'crestline_reminder_event_day', 'crestline_reminder_final_lead')
-             AND wml.status = 'uncertain_timeout'
-             AND wml.reconciled_at IS NULL
-             AND wml.created_at >= NOW() - INTERVAL '6 hours'
-             AND wml.phone_key = right(regexp_replace(wr.phone, '[^0-9]', '', 'g'), 10)
          )
        ORDER BY wr.webinar_start_utc ASC
        LIMIT 200`
@@ -1522,8 +1765,17 @@ export async function runWhatsAppCronCycle(
       if (!Number.isFinite(eventStartMs) || eventStartMs <= nowMs) continue;
 
       const recipientCheck = normalizeWhatsAppRecipient(booking.phone);
-      if (!recipientCheck.ok) continue;
-      const phoneKey = recipientCheck.recipient.phoneKey;
+      const phoneKey = recipientCheck.ok ? recipientCheck.recipient.phoneKey : '';
+      const hasLeadConsent =
+        booking.lead_whatsapp_opt_in === true || booking.has_wa_consent_allow === true;
+      const leadWaEligible =
+        recipientCheck.ok &&
+        hasLeadConsent &&
+        !booking.lead_whatsapp_opt_out &&
+        !booking.lead_whatsapp_suppressed &&
+        !booking.has_wa_opt_out &&
+        !booking.has_wa_consent_block &&
+        !booking.has_wa_uncertain;
 
       const bookedAtMs = booking.created_at ? new Date(booking.created_at).getTime() : NaN;
       const effectiveBookedMs = Number.isFinite(bookedAtMs) ? bookedAtMs : nowMs - 1000;
@@ -1537,245 +1789,257 @@ export async function runWhatsAppCronCycle(
       const eventTime = formatIstEventTime(eventStartMs);
       const joinUrl = booking.webinar_url || webinarFallback;
       const webinarKeyId = booking.webinar_id || 'occ';
+      let waBudgetDeferred = false;
 
-      for (const rem of plan.morningReminders) {
-        const schedMs = rem.scheduledForUtc.getTime();
-        const expMs = rem.expiresAtUtc.getTime();
-        if (nowMs < schedMs || nowMs >= expMs) continue;
+      if (leadWaEligible) {
+        for (const rem of plan.morningReminders) {
+          const schedMs = rem.scheduledForUtc.getTime();
+          const expMs = rem.expiresAtUtc.getTime();
+          if (nowMs < schedMs || nowMs >= expMs) continue;
 
-        const morningKey = `${phoneKey}:${rem.istDateKey}`;
-        if (
-          sentMorningPhonesToday.has(morningKey) ||
-          (await hasMorningReminderSentOnIstDate(phoneKey, rem.istDateKey, runner))
-        ) {
-          continue;
-        }
-
-        if (rem.workflow === 'crestline_reminder_event_day') {
-          const prevDateKey = getPreviousIstDateKey(rem.istDateKey);
+          const morningKey = `${phoneKey}:${rem.istDateKey}`;
           if (
-            sentMorningPhonesToday.has(`${phoneKey}:${prevDateKey}`) ||
-            (await hasMorningReminderSentOnIstDate(phoneKey, prevDateKey, runner))
+            sentMorningPhonesToday.has(morningKey) ||
+            (await hasMorningReminderSentOnIstDate(phoneKey, rem.istDateKey, runner))
           ) {
             continue;
           }
-        }
 
-        const webMorningInput = {
-          jobKey: `${rem.workflow}:webinar:${booking.id}:${webinarKeyId}:${startEpochSec}:${rem.istDateKey}`,
-          workflow: rem.workflow,
-          destinationPhone: booking.phone,
-          recipientName: booking.full_name,
-          leadId: booking.lead_id,
-          webinarRegistrationId: booking.id,
-          scheduledFor: rem.scheduledForUtc,
-          expiresAt: rem.expiresAtUtc,
-          sentIstDate: rem.istDateKey,
-          variables: {
-            leadName: booking.full_name,
-            eventDate,
-            eventTime,
-            joinUrl,
-          },
-          flagSync: {
-            table: 'webinar_registrations' as const,
-            id: booking.id,
-            column: 'reminder_24h_sent' as const,
-            morningIstDate: rem.istDateKey,
-          },
-          metadata: {
-            bookingType: 'webinar_gg',
-            webinarId: booking.webinar_id,
-            eventStartUtc: new Date(eventStartMs).toISOString(),
-            istDateKey: rem.istDateKey,
-          },
-        };
-
-        if (!whatsappEnabled) {
-          if (!budget.canStartDbOp(sectionDeadlineMs)) {
-            stoppedEarly = true;
-            break;
+          if (rem.workflow === 'crestline_reminder_event_day') {
+            const prevDateKey = getPreviousIstDateKey(rem.istDateKey);
+            if (
+              sentMorningPhonesToday.has(`${phoneKey}:${prevDateKey}`) ||
+              (await hasMorningReminderSentOnIstDate(phoneKey, prevDateKey, runner))
+            ) {
+              continue;
+            }
           }
-          const blocked = await recordBlockedOutboundJob(
-            {
-              ...webMorningInput,
-              channel: 'whatsapp',
-              recipientRole: 'lead',
-              provider: 'wanotifier',
-              reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
-              reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+
+          const webMorningInput = {
+            jobKey: `${rem.workflow}:webinar:${booking.id}:${webinarKeyId}:${startEpochSec}:${rem.istDateKey}`,
+            workflow: rem.workflow,
+            destinationPhone: booking.phone,
+            recipientName: booking.full_name,
+            leadId: booking.lead_id,
+            webinarRegistrationId: booking.id,
+            scheduledFor: rem.scheduledForUtc,
+            expiresAt: rem.expiresAtUtc,
+            sentIstDate: rem.istDateKey,
+            variables: {
+              leadName: booking.full_name,
+              eventDate,
+              eventTime,
+              joinUrl,
             },
-            runner
-          );
-          if (blocked) {
-            summary.blockedUnavailable += 1;
-            processed += 1;
-          }
-          continue;
-        }
-
-        if (!budget.canStartProviderOp('whatsapp', sectionDeadlineMs)) {
-          stoppedEarly = true;
-          break;
-        }
-
-        const outcome = await enqueueAndDispatchWhatsAppJob(webMorningInput, {
-          runner,
-          sendWhatsAppNotification: deps.sendWhatsAppNotification,
-          getNowMs: deps.getNowMs,
-          getEnv,
-          attemptBudget: budget.createAttemptBudget('whatsapp', sectionDeadlineMs),
-        });
-
-        if (outcome.claimed) {
-          processed += 1;
-          tallyOutcome(summary, outcome.finalStatus, rem.workflow, (outcome.attempts ?? 1) > 1);
-          if (outcome.finalStatus === 'accepted') {
-            sentMorningPhonesToday.add(morningKey);
-          }
-        }
-      }
-
-      if (stoppedEarly) {
-        deferredCount = webinarRows.rows.length - i;
-        break;
-      }
-
-      if (
-        plan.final60m &&
-        nowMs >= plan.final60m.scheduledForUtc.getTime() &&
-        nowMs < plan.final60m.expiresAtUtc.getTime() &&
-        !booking.reminder_1h_sent
-      ) {
-        const webFinalLeadInput = {
-          jobKey: `crestline_reminder_final_lead:webinar:${booking.id}:${webinarKeyId}:${startEpochSec}`,
-          workflow: 'crestline_reminder_final_lead' as const,
-          destinationPhone: booking.phone,
-          recipientName: booking.full_name,
-          leadId: booking.lead_id,
-          webinarRegistrationId: booking.id,
-          scheduledFor: plan.final60m.scheduledForUtc,
-          expiresAt: plan.final60m.expiresAtUtc,
-          variables: {
-            leadName: booking.full_name,
-            eventDate,
-            eventTime,
-            joinUrl,
-          },
-          flagSync: {
-            table: 'webinar_registrations' as const,
-            id: booking.id,
-            column: 'reminder_1h_sent' as const,
-          },
-          metadata: {
-            bookingType: 'webinar_gg',
-            webinarId: booking.webinar_id,
-            eventStartUtc: new Date(eventStartMs).toISOString(),
-          },
-        };
-        if (!whatsappEnabled) {
-          if (!budget.canStartDbOp(sectionDeadlineMs)) {
-            deferredCount = webinarRows.rows.length - i;
-            stoppedEarly = true;
-            break;
-          }
-          const blocked = await recordBlockedOutboundJob(
-            {
-              ...webFinalLeadInput,
-              channel: 'whatsapp',
-              recipientRole: 'lead',
-              provider: 'wanotifier',
-              reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
-              reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+            flagSync: {
+              table: 'webinar_registrations' as const,
+              id: booking.id,
+              column: 'reminder_24h_sent' as const,
+              morningIstDate: rem.istDateKey,
             },
-            runner
-          );
-          if (blocked) {
-            summary.blockedUnavailable += 1;
-            processed += 1;
+            metadata: {
+              bookingType: 'webinar_gg',
+              webinarId: booking.webinar_id,
+              eventStartUtc: new Date(eventStartMs).toISOString(),
+              istDateKey: rem.istDateKey,
+            },
+          };
+
+          if (!whatsappEnabled) {
+            if (!budget.canStartDbOp(sectionDeadlineMs)) {
+              waBudgetDeferred = true;
+              break;
+            }
+            const blocked = await recordBlockedOutboundJob(
+              {
+                ...webMorningInput,
+                channel: 'whatsapp',
+                recipientRole: 'lead',
+                provider: 'wanotifier',
+                reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+                reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+              },
+              runner
+            );
+            if (blocked) {
+              summary.blockedUnavailable += 1;
+              processed += 1;
+            }
+            continue;
           }
-        } else {
+
           if (!budget.canStartProviderOp('whatsapp', sectionDeadlineMs)) {
-            deferredCount = webinarRows.rows.length - i;
-            stoppedEarly = true;
+            waBudgetDeferred = true;
             break;
           }
-          const leadFinalOutcome = await enqueueAndDispatchWhatsAppJob(webFinalLeadInput, {
+
+          const outcome = await enqueueAndDispatchWhatsAppJob(webMorningInput, {
             runner,
             sendWhatsAppNotification: deps.sendWhatsAppNotification,
             getNowMs: deps.getNowMs,
             getEnv,
             attemptBudget: budget.createAttemptBudget('whatsapp', sectionDeadlineMs),
           });
-          if (leadFinalOutcome.claimed) {
+
+          if (outcome.claimed) {
             processed += 1;
-            tallyOutcome(
-              summary,
-              leadFinalOutcome.finalStatus,
-              'crestline_reminder_final_lead',
-              (leadFinalOutcome.attempts ?? 1) > 1
-            );
+            tallyOutcome(summary, outcome.finalStatus, rem.workflow, (outcome.attempts ?? 1) > 1);
+            if (outcome.finalStatus === 'accepted') {
+              sentMorningPhonesToday.add(morningKey);
+            }
           }
         }
 
-        if (booking.assigned_downline_id) {
-          const dl = await loadActiveDownlineForNotification(booking.assigned_downline_id, runner);
-          if (dl && (await checkDlTelegram(dl, runner)).allowed) {
-            if (!budget.canStartProviderOp('telegram', sectionDeadlineMs)) {
-              deferredCount = webinarRows.rows.length - i;
-              stoppedEarly = true;
-              break;
-            }
-            let count = await countConfirmedWebinarParticipantsForDownline(
-              dl.id,
-              webinarKeyId,
-              runner
-            );
-            if (count < 1) count = 1;
-
-            const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
-              {
-                jobKey: `crestline_reminder_final_dl:dl:${dl.id}:webinar:${webinarKeyId}:${startEpochSec}`,
-                channel: 'telegram',
-                recipientRole: 'downline',
-                workflow: 'crestline_reminder_final_dl',
-                destinationPhone: '',
-                recipientName: dl.member_name || dl.sponsor_code || 'Partner',
-                webinarRegistrationId: booking.id,
-                downlineId: dl.id,
-                scheduledFor: plan.final60m.scheduledForUtc,
-                expiresAt: plan.final60m.expiresAtUtc,
-                variables: {
-                  eventDate,
-                  eventTime,
-                  participantCount: String(count),
-                  joinUrl: sanitizeDlWebinarJoinUrl(joinUrl),
+        if (
+          !waBudgetDeferred &&
+          plan.final60m &&
+          nowMs >= plan.final60m.scheduledForUtc.getTime() &&
+          nowMs < plan.final60m.expiresAtUtc.getTime() &&
+          !booking.reminder_1h_sent
+        ) {
+          const webFinalLeadInput = {
+            jobKey: `crestline_reminder_final_lead:webinar:${booking.id}:${webinarKeyId}:${startEpochSec}`,
+            workflow: 'crestline_reminder_final_lead' as const,
+            destinationPhone: booking.phone,
+            recipientName: booking.full_name,
+            leadId: booking.lead_id,
+            webinarRegistrationId: booking.id,
+            scheduledFor: plan.final60m.scheduledForUtc,
+            expiresAt: plan.final60m.expiresAtUtc,
+            variables: {
+              leadName: booking.full_name,
+              eventDate,
+              eventTime,
+              joinUrl,
+            },
+            flagSync: {
+              table: 'webinar_registrations' as const,
+              id: booking.id,
+              column: 'reminder_1h_sent' as const,
+            },
+            metadata: {
+              bookingType: 'webinar_gg',
+              webinarId: booking.webinar_id,
+              eventStartUtc: new Date(eventStartMs).toISOString(),
+            },
+          };
+          if (!whatsappEnabled) {
+            if (!budget.canStartDbOp(sectionDeadlineMs)) {
+              waBudgetDeferred = true;
+            } else {
+              const blocked = await recordBlockedOutboundJob(
+                {
+                  ...webFinalLeadInput,
+                  channel: 'whatsapp',
+                  recipientRole: 'lead',
+                  provider: 'wanotifier',
+                  reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+                  reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
                 },
-                metadata: {
-                  bookingType: 'webinar_gg',
-                  webinarId: webinarKeyId,
-                  downlineId: dl.id,
-                  eventStartUtc: new Date(eventStartMs).toISOString(),
-                },
-              },
-              {
-                runner,
-                sendTelegramNotification: deps.sendTelegramNotification,
-                getNowMs: deps.getNowMs,
-                attemptBudget: budget.createAttemptBudget('telegram', sectionDeadlineMs),
+                runner
+              );
+              if (blocked) {
+                summary.blockedUnavailable += 1;
+                processed += 1;
               }
-            );
-            if (dlFinalOutcome.claimed) {
+            }
+          } else if (!budget.canStartProviderOp('whatsapp', sectionDeadlineMs)) {
+            waBudgetDeferred = true;
+          } else {
+            const leadFinalOutcome = await enqueueAndDispatchWhatsAppJob(webFinalLeadInput, {
+              runner,
+              sendWhatsAppNotification: deps.sendWhatsAppNotification,
+              getNowMs: deps.getNowMs,
+              getEnv,
+              attemptBudget: budget.createAttemptBudget('whatsapp', sectionDeadlineMs),
+            });
+            if (leadFinalOutcome.claimed) {
               processed += 1;
               tallyOutcome(
                 summary,
-                dlFinalOutcome.finalStatus,
-                'crestline_reminder_final_dl',
-                (dlFinalOutcome.attempts ?? 1) > 1
+                leadFinalOutcome.finalStatus,
+                'crestline_reminder_final_lead',
+                (leadFinalOutcome.attempts ?? 1) > 1
               );
             }
           }
         }
+      }
+
+      // Independent DL Telegram final reminder path (never coupled to Lead WhatsApp eligibility,
+      // phone validity, reminder_1h_sent, lead delivery outcome, or WhatsApp kill switch).
+      let tgBudgetDeferred = false;
+      if (
+        plan.final60m &&
+        nowMs >= plan.final60m.scheduledForUtc.getTime() &&
+        nowMs < plan.final60m.expiresAtUtc.getTime() &&
+        booking.assigned_downline_id
+      ) {
+        if (!budget.canStartDbOp(sectionDeadlineMs)) {
+          tgBudgetDeferred = true;
+        } else {
+          const dl = await loadActiveDownlineForNotification(booking.assigned_downline_id, runner);
+          if (dl && (await checkDlTelegram(dl, runner)).allowed) {
+            if (!budget.canStartProviderOp('telegram', sectionDeadlineMs)) {
+              tgBudgetDeferred = true;
+            } else {
+              let count = await countConfirmedWebinarParticipantsForDownline(
+                dl.id,
+                webinarKeyId,
+                runner
+              );
+              if (count < 1) count = 1;
+
+              const dlFinalOutcome = await enqueueAndDispatchWhatsAppJob(
+                {
+                  jobKey: `crestline_reminder_final_dl:dl:${dl.id}:webinar:${webinarKeyId}:${startEpochSec}`,
+                  channel: 'telegram',
+                  recipientRole: 'downline',
+                  workflow: 'crestline_reminder_final_dl',
+                  destinationPhone: '',
+                  recipientName: dl.member_name || dl.sponsor_code || 'Partner',
+                  webinarRegistrationId: booking.id,
+                  downlineId: dl.id,
+                  scheduledFor: plan.final60m.scheduledForUtc,
+                  expiresAt: plan.final60m.expiresAtUtc,
+                  variables: {
+                    eventDate,
+                    eventTime,
+                    participantCount: String(count),
+                    joinUrl: sanitizeDlWebinarJoinUrl(joinUrl),
+                  },
+                  metadata: {
+                    bookingType: 'webinar_gg',
+                    webinarId: webinarKeyId,
+                    downlineId: dl.id,
+                    eventStartUtc: new Date(eventStartMs).toISOString(),
+                  },
+                },
+                {
+                  runner,
+                  sendTelegramNotification: deps.sendTelegramNotification,
+                  getNowMs: deps.getNowMs,
+                  attemptBudget: budget.createAttemptBudget('telegram', sectionDeadlineMs),
+                }
+              );
+              if (dlFinalOutcome.claimed) {
+                processed += 1;
+                tallyOutcome(
+                  summary,
+                  dlFinalOutcome.finalStatus,
+                  'crestline_reminder_final_dl',
+                  (dlFinalOutcome.attempts ?? 1) > 1
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (waBudgetDeferred || tgBudgetDeferred) {
+        stoppedEarly = true;
+        deferredCount = webinarRows.rows.length - i;
+        break;
       }
 
       attemptedWebinarRegIds.add(booking.id);

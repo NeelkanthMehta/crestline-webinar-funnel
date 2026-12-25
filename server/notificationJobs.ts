@@ -1186,7 +1186,7 @@ export function deriveWhatsAppDeliveryStages(input: {
   } else if (isFailed) {
     if (lastErrorCode === '131049') {
       honestSummary =
-        'Not delivered (Meta 131049): recipient-level marketing ecosystem restriction — no immediate retry, consent unchanged, unrelated messages unaffected';
+        'Not delivered (Meta 131049): recipient-level marketing ecosystem restriction — no auto-retry, consent unchanged, subsequent marketing nudges held pending provider guidance, utility/unrelated messages unaffected';
     } else if (lastErrorCode === '131026') {
       honestSummary =
         'Failed (Meta 131026): recipient number is invalid or undeliverable on WhatsApp';

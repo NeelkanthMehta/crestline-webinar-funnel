@@ -212,6 +212,12 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         });
         return { rows: [], rowCount: 1 };
       }
+      if (/pg_advisory_xact_lock/i.test(text)) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (/SELECT l\.id, l\.email, l\.ref_id/i.test(text) || /active_bookings/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
       if (/INSERT INTO funnel_sessions|INSERT INTO telemetry_events/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }
@@ -532,7 +538,14 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         const reg = webinarRegs.find((r) => r.id === Number(params[0]));
         return { rows: reg ? ([{ ...reg }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
       }
-      if (/SELECT id FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1/i.test(text)) {
+      if (/SELECT booking_status, booking_cancelled_at, webinar_id,/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        return { rows: lead ? ([{ ...lead }] as unknown as T[]) : [], rowCount: lead ? 1 : 0 };
+      }
+      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/UNION ALL\s+SELECT l_b\.id/i.test(text)) {
         return { rows: [], rowCount: 0 };
       }
       if (/SELECT id\s+FROM whatsapp_outbound_jobs\s+WHERE phone_key = \$1/i.test(text)) {
@@ -620,7 +633,17 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
           })
           .map((wr) => {
             const lead = leads.find((l) => l.id === wr.lead_id);
-            return { ...wr, assigned_downline_id: lead?.assigned_downline_id ?? null };
+            return {
+              ...wr,
+              assigned_downline_id: lead?.assigned_downline_id ?? null,
+              lead_whatsapp_opt_in: lead?.whatsapp_opt_in ?? null,
+              lead_whatsapp_opt_out: lead?.whatsapp_opt_out ?? false,
+              lead_whatsapp_suppressed: lead?.whatsapp_suppressed ?? false,
+              has_wa_opt_out: false,
+              has_wa_consent_block: false,
+              has_wa_consent_allow: lead?.whatsapp_opt_in === true,
+              has_wa_uncertain: false,
+            };
           });
         return { rows: rows as unknown as T[], rowCount: rows.length };
       }

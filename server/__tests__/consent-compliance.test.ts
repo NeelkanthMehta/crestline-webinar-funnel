@@ -264,6 +264,18 @@ function createPhase6Db() {
         return { rows: [], rowCount: 1 };
       }
 
+      if (/pg_advisory_xact_lock/i.test(text)) {
+        return { rows: [], rowCount: 1 };
+      }
+
+      if (/SELECT l\.id, l\.email, l\.ref_id/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (/active_bookings/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+
       if (/INSERT INTO funnel_sessions/i.test(text) || /INSERT INTO telemetry_events/i.test(text)) {
         return { rows: [], rowCount: 1 };
       }

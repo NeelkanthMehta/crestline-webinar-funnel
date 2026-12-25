@@ -1346,6 +1346,13 @@ describe('Telegram Phase 3 Stage 3: Dispatch Eligibility, Outbox Integration & B
             };
           }
 
+          if (/pg_advisory_xact_lock/i.test(sql)) {
+            return { rows: [] as T[], rowCount: 1 };
+          }
+          if (/SELECT l\.id, l\.email, l\.ref_id/i.test(sql) || /active_bookings/i.test(sql)) {
+            return { rows: [] as T[], rowCount: 0 };
+          }
+
           if (/^INSERT INTO funnel_sessions/i.test(sql) || /^INSERT INTO telemetry_events/i.test(sql)) {
             return { rows: [] as T[], rowCount: 1 };
           }

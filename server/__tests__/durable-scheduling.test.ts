@@ -183,16 +183,25 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
         };
       }
 
-      if (/SELECT id FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1[\s\S]*status IN \('suppressed', 'dead_letter'\)/i.test(text)) {
+      if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE lead_id = \$1[\s\S]*status IN \('suppressed', 'dead_letter'/i.test(text)) {
         const [leadId, workflows, excludeId] = params as [number, string[], number];
         const hit = jobs.find(
           (j) =>
             j.lead_id === leadId &&
             workflows.includes(j.workflow) &&
-            (j.status === 'suppressed' || j.status === 'dead_letter') &&
+            (j.status === 'suppressed' || j.status === 'dead_letter' || j.status === 'uncertain_timeout') &&
             j.id !== excludeId
         );
-        return { rows: hit ? ([{ id: hit.id }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
+        return {
+          rows: hit
+            ? ([{ id: hit.id, status: hit.status, last_error_code: hit.last_error_code }] as unknown as T[])
+            : [],
+          rowCount: hit ? 1 : 0,
+        };
+      }
+
+      if (/UNION ALL\s+SELECT l_b\.id/i.test(text)) {
+        return { rows: [], rowCount: 0 };
       }
 
       if (/SELECT id\s+FROM whatsapp_outbound_jobs\s+WHERE phone_key = \$1/i.test(text)) {
@@ -489,6 +498,13 @@ function createSchedulingMockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.0
             return {
               ...wr,
               assigned_downline_id: lead?.assigned_downline_id ?? null,
+              lead_whatsapp_opt_in: lead?.whatsapp_opt_in ?? null,
+              lead_whatsapp_opt_out: lead?.whatsapp_opt_out ?? false,
+              lead_whatsapp_suppressed: lead?.whatsapp_suppressed ?? false,
+              has_wa_opt_out: false,
+              has_wa_consent_block: false,
+              has_wa_consent_allow: lead?.whatsapp_opt_in === true,
+              has_wa_uncertain: false,
             };
           });
         return { rows: matched as unknown as T[], rowCount: matched.length };
