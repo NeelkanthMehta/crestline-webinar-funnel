@@ -465,6 +465,20 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           setFormError(serverError);
           return;
         }
+        let serverError =
+          res.status === 503
+            ? 'Registration is momentarily busy. Your details are still here—please submit again in a moment.'
+            : 'Unable to complete registration right now. Your details are still here—please try again.';
+        try {
+          const errBody = (await res.json()) as { error?: string };
+          if (typeof errBody.error === 'string' && errBody.error.trim()) {
+            serverError = errBody.error.trim();
+          }
+        } catch {
+          // Keep default error copy
+        }
+        setFormError(serverError);
+        return;
       } else {
         const data = (await res.json()) as { lead_id?: number; ref?: string };
         createdLeadId = data.lead_id;
@@ -473,7 +487,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         }
       }
     } catch {
-      // Proceed gracefully if network stalls
+      setFormError(
+        'Could not reach the server to save your registration. Your details are still here—please try again.'
+      );
+      return;
     } finally {
       setSubmitting(false);
     }

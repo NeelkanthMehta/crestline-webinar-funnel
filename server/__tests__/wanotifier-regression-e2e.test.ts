@@ -492,6 +492,39 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         );
         return { rows: due.map((d) => ({ ...d })) as unknown as T[], rowCount: due.length };
       }
+      if (/SELECT \* FROM whatsapp_outbound_jobs WHERE id = \$1 LIMIT 1/i.test(text)) {
+        const job = jobs.find((j) => j.id === Number(params[0]));
+        return { rows: job ? ([{ ...job }] as unknown as T[]) : [], rowCount: job ? 1 : 0 };
+      }
+      if (/FROM leads l\s+WHERE l\.id = \$1\s+LIMIT 1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        if (!lead) return { rows: [], rowCount: 0 };
+        return {
+          rows: [
+            {
+              booking_status: lead.booking_status,
+              booking_cancelled_at: lead.booking_cancelled_at,
+              whatsapp_opt_in: lead.whatsapp_opt_in,
+              whatsapp_opt_out: lead.whatsapp_opt_out,
+              whatsapp_suppressed: lead.whatsapp_suppressed,
+              has_wa_opt_out: false,
+              has_wa_consent_block: (() => {
+                const c = consents.get(normalizePhoneKey(lead.phone));
+                return Boolean(c && (c.suppressed || c.opt_in_status === false));
+              })(),
+            },
+          ] as unknown as T[],
+          rowCount: 1,
+        };
+      }
+      if (/SELECT booking_status, booking_cancelled_at FROM leads WHERE id = \$1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        return { rows: lead ? ([{ booking_status: lead.booking_status, booking_cancelled_at: lead.booking_cancelled_at }] as unknown as T[]) : [], rowCount: lead ? 1 : 0 };
+      }
+      if (/SELECT COALESCE\(status, 'confirmed'\) AS status, cancelled_at\s+FROM webinar_registrations WHERE id = \$1/i.test(text)) {
+        const reg = webinarRegs.find((r) => r.id === Number(params[0]));
+        return { rows: reg ? ([{ ...reg }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
+      }
       if (/UPDATE whatsapp_outbound_jobs\s+SET status = 'processing'[\s\S]*WHERE id = \$1/i.test(text)) {
         const job = jobs.find((j) => j.id === Number(params[0]));
         if (!job || (job.status !== 'pending' && job.status !== 'failed_retryable')) {
@@ -909,7 +942,11 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     const addr = srv.address();
     assert(addr && typeof addr === 'object');
     serversToClose.push(
-      () => new Promise<void>((resolve, reject) => srv.close((e) => (e ? reject(e) : resolve())))
+      () =>
+        new Promise<void>((resolve, reject) => {
+          srv.closeAllConnections?.();
+          srv.close((e) => (e ? reject(e) : resolve()));
+        })
     );
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 

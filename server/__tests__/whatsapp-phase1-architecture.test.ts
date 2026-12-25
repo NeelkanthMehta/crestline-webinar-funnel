@@ -1161,7 +1161,7 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
       }
 
       if (
-        /FROM leads\s+WHERE booking_status = 'booked'\s+AND booking_cancelled_at IS NULL\s+AND appointment_start_at > NOW\(\)/i.test(
+        /FROM leads\s+WHERE booking_status = 'booked'\s+AND booking_cancelled_at IS NULL(?:\s+AND webinar_id IS NULL)?\s+AND appointment_start_at > NOW\(\)/i.test(
           text
         )
       ) {
@@ -1270,6 +1270,41 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
             : [],
           rowCount: hit ? 1 : 0,
         };
+      }
+      if (/SELECT \* FROM whatsapp_outbound_jobs WHERE id = \$1 LIMIT 1/i.test(text)) {
+        const job = jobs.find((j) => j.id === Number(params[0]));
+        return { rows: job ? ([{ ...job }] as unknown as T[]) : [], rowCount: job ? 1 : 0 };
+      }
+      if (/FROM leads l\s+WHERE l\.id = \$1\s+LIMIT 1/i.test(text)) {
+        const l = leads.find((item) => item.id === Number(params[0]));
+        if (!l) return { rows: [], rowCount: 0 };
+        const pk = normalizePhoneKey(l.phone);
+        const c = consents.get(pk);
+        return {
+          rows: [
+            {
+              booking_status: l.booking_status,
+              booking_cancelled_at: l.booking_cancelled_at,
+              whatsapp_opt_in: l.whatsapp_opt_in,
+              whatsapp_opt_out: l.whatsapp_opt_out,
+              whatsapp_suppressed: l.whatsapp_suppressed,
+              has_wa_opt_out: optOuts.has(pk),
+              has_wa_consent_block: Boolean(c && (c.suppressed || c.opt_in_status === false)),
+            },
+          ] as unknown as T[],
+          rowCount: 1,
+        };
+      }
+      if (/SELECT booking_status, booking_cancelled_at FROM leads WHERE id = \$1/i.test(text)) {
+        const l = leads.find((item) => item.id === Number(params[0]));
+        return {
+          rows: l ? ([{ booking_status: l.booking_status, booking_cancelled_at: l.booking_cancelled_at }] as unknown as T[]) : [],
+          rowCount: l ? 1 : 0,
+        };
+      }
+      if (/SELECT COALESCE\(status, 'confirmed'\) AS status, cancelled_at\s+FROM webinar_registrations WHERE id = \$1/i.test(text)) {
+        const reg = webinarRegs.find((r) => r.id === Number(params[0]));
+        return { rows: reg ? ([{ ...reg }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
       }
       if (/SELECT booking_status, booking_cancelled_at, webinar_id,/i.test(text)) {
         const l = leads.find((item) => item.id === Number(params[0]));
@@ -1796,6 +1831,7 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       phone: '9812345678',
       email: 'meera@example.com',
       assigned_downline_id: dl1.id,
+      booking_status: 'booked',
     });
     const { service, sentCalls, telegramCalls, sendTelegramNotification, checkDownlineTelegramEligible } =
       createCapturingService(db);
@@ -1932,7 +1968,7 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
     const db = createPhase1MockDb();
     db.addDownline({ member_name: 'Random Inactive DL', whatsapp_phone: '9800008888', is_active: false });
     const badPhoneDl = db.addDownline({ member_name: 'Bad Phone DL', whatsapp_phone: '12345', is_active: true });
-    const lead = db.addLead({ name: 'Arjun Nair', phone: '9822334455', assigned_downline_id: null });
+    const lead = db.addLead({ name: 'Arjun Nair', phone: '9822334455', assigned_downline_id: null, booking_status: 'booked' });
     const { service, sentCalls } = createCapturingService(db);
 
     const outMissing = await handlePostBookingNotifications(
@@ -1977,6 +2013,7 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       email: 'unchecked@example.com',
       assigned_downline_id: dl.id,
       whatsapp_opt_in: false,
+      booking_status: 'booked',
     });
     const reg = db.addWebinarReg({
       lead_id: uncheckedLead.id,
@@ -2025,6 +2062,7 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       email: 'yes@example.com',
       assigned_downline_id: dl.id,
       whatsapp_opt_in: true,
+      booking_status: 'booked',
     });
     const reg2 = db.addWebinarReg({
       lead_id: consentedLead.id,
@@ -2080,6 +2118,7 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
       email: 'lead@example.com',
       assigned_downline_id: unconsentedDl.id,
       whatsapp_opt_in: true,
+      booking_status: 'booked',
     });
     const { service, sentCalls, telegramCalls, sendTelegramNotification, checkDownlineTelegramEligible } =
       createCapturingService(db);

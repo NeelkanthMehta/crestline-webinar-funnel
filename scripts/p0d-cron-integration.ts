@@ -33,7 +33,10 @@ import {
   redactP0dSecrets,
   validateP0dDatabaseConfig,
 } from '../server/p0dIntegrationRunner.ts';
-import { EXPECTED_APPLICATION_TABLE_NAMES } from '../server/p0dSchemaExpectations.ts';
+import {
+  assertP0dBaselinePassed,
+  verifyP0dDatabaseBaseline,
+} from '../server/p0dAuditBaseline.ts';
 import type { WhatsAppSendResult } from '../server/whatsapp.ts';
 
 /**
@@ -293,6 +296,11 @@ async function main() {
     if (meta.rows[0]?.db !== AUTHORIZED_P0D_DATABASE) {
       throw new Error(`Unexpected connected database "${meta.rows[0]?.db || ''}". Aborting.`);
     }
+    const preflightBaseline = await verifyP0dDatabaseBaseline(observerPool, {
+      phase: 'preflight',
+      identity,
+    });
+    assertP0dBaselinePassed(preflightBaseline);
 
     // ------------------------------------------------------------------
     // C0. Cold vs Warm empty cron execution measurement (runs FIRST on fresh coldPool!)
@@ -1636,15 +1644,11 @@ async function main() {
         await c.end().catch(() => {});
       }
 
-      // Verify remaining row counts across all 23 application tables
-      const nonEmptyTables: Array<{ table: string; rowCount: number }> = [];
-      for (const table of EXPECTED_APPLICATION_TABLE_NAMES) {
-        const cnt = await observerPool.query<{ c: string }>(
-          `SELECT COUNT(*)::text AS c FROM "public"."${table}"`
-        );
-        const n = Number(cnt.rows[0]?.c ?? 0);
-        if (n > 0) nonEmptyTables.push({ table, rowCount: n });
-      }
+      // Verify remaining row counts across 22 non-audit tables and Option C audit manifest
+      const postBaseline = await verifyP0dDatabaseBaseline(observerPool, {
+        phase: 'postcleanup',
+        identity,
+      });
 
       const locksRes = await observerPool.query<{ count: string }>(
         `SELECT COUNT(*)::text AS count
@@ -1662,7 +1666,18 @@ async function main() {
            AND state IN ('idle in transaction', 'idle in transaction (aborted)')`
       );
 
-      cleanupDetails.nonEmptyTablesAfterCleanup = nonEmptyTables;
+      cleanupDetails.nonEmptyTablesAfterCleanup = postBaseline.nonAuditNonEmptyTables;
+      cleanupDetails.auditBaseline = {
+        passed: postBaseline.passed,
+        expectedAuditRowCount: postBaseline.expectedAuditRowCount,
+        actualAuditRowCount: postBaseline.actualAuditRowCount,
+        verifiedAuditRowCount: postBaseline.verifiedAuditRowCount,
+        unexpectedAuditRows: postBaseline.unexpectedAuditRows,
+        missingAuditIds: postBaseline.missingAuditIds,
+        alteredAuditIds: postBaseline.alteredAuditIds,
+        fkMismatches: postBaseline.fkMismatches,
+        errors: postBaseline.errors,
+      };
       cleanupDetails.remainingAdvisoryLocks = Number(locksRes.rows[0]?.count ?? 0);
       cleanupDetails.remainingOpenTransactions = Number(openTxRes.rows[0]?.count ?? 0);
     } finally {

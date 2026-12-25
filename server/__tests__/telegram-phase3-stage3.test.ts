@@ -1405,6 +1405,84 @@ describe('Telegram Phase 3 Stage 3: Dispatch Eligibility, Outbox Integration & B
             return { rows: [{ ...row }] as T[], rowCount: 1 };
           }
 
+          if (/^INSERT INTO whatsapp_outbound_jobs/i.test(sql) && sql.includes("'pending'") && !sql.includes("'processing'")) {
+            const jobKey = String(params[0]);
+            if (jobs.some((j) => j.job_key === jobKey)) {
+              return { rows: [] as T[], rowCount: 0 };
+            }
+            const nowIso = new Date().toISOString();
+            const row: WhatsAppOutboundJobRow = {
+              id: nextJobId++,
+              job_key: jobKey,
+              channel: params[1] as WhatsAppOutboundJobRow['channel'],
+              recipient_role: params[2] as WhatsAppOutboundJobRow['recipient_role'],
+              workflow: params[3] as WhatsAppOutboundJobRow['workflow'],
+              lead_id: (params[4] as number | null) ?? null,
+              webinar_registration_id: (params[5] as number | null) ?? null,
+              downline_id: (params[6] as number | null) ?? null,
+              phone_key: String(params[7] || ''),
+              destination_phone: String(params[8] || ''),
+              destination_ref: (params[9] as string | null) ?? null,
+              recipient_name: String(params[10] || ''),
+              payload: JSON.parse(String(params[11])),
+              status: 'pending',
+              provider: null,
+              provider_message_id: null,
+              attempts: 0,
+              max_attempts: Number(params[12] ?? 5),
+              scheduled_for: String(params[13] ?? nowIso),
+              expires_at: (params[14] as string | null) ?? null,
+              next_attempt_at: String(params[13] ?? nowIso),
+              locked_at: null,
+              last_http_status: null,
+              last_error_code: null,
+              last_error_message: null,
+              accepted_at: null,
+              reconciled_at: null,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+            jobs.push(row);
+            jobStatusHistory.push({ jobKey, op: 'insert', status: row.status, attempts: row.attempts });
+            return { rows: [{ ...row }] as T[], rowCount: 1 };
+          }
+
+          if (/^SELECT \* FROM whatsapp_outbound_jobs WHERE id = \$1 LIMIT 1$/i.test(sql)) {
+            const job = jobs.find((j) => j.id === Number(params[0]));
+            return { rows: job ? ([{ ...job }] as T[]) : ([] as T[]), rowCount: job ? 1 : 0 };
+          }
+
+          if (/^SELECT \* FROM downlines WHERE id = \$1 AND is_active = TRUE LIMIT 1$/i.test(sql)) {
+            return { rows: [{ ...dl }] as T[], rowCount: 1 };
+          }
+
+          if (/^UPDATE whatsapp_outbound_jobs SET status = 'processing'/i.test(sql)) {
+            const job = jobs.find(
+              (j) =>
+                j.id === Number(params[0]) &&
+                (j.status === 'pending' || j.status === 'failed_retryable') &&
+                j.attempts < j.max_attempts
+            );
+            if (!job) return { rows: [] as T[], rowCount: 0 };
+            job.status = 'processing';
+            job.attempts += 1;
+            job.locked_at = new Date().toISOString();
+            jobStatusHistory.push({ jobKey: job.job_key, op: 'update', status: job.status, attempts: job.attempts });
+            return { rows: [{ ...job }] as T[], rowCount: 1 };
+          }
+
+          if (/^UPDATE whatsapp_outbound_jobs SET status = 'blocked_provider_unavailable'/i.test(sql)) {
+            const job = jobs.find((j) => j.id === Number(params[0]));
+            if (!job) return { rows: [] as T[], rowCount: 0 };
+            job.status = 'blocked_provider_unavailable';
+            job.provider = String(params[3] ?? 'telegram');
+            job.last_error_code = String(params[1] ?? '');
+            job.last_error_message = String(params[2] ?? '');
+            job.locked_at = null;
+            jobStatusHistory.push({ jobKey: job.job_key, op: 'update', status: job.status, attempts: job.attempts });
+            return { rows: [{ id: job.id }] as T[], rowCount: 1 };
+          }
+
           if (/^INSERT INTO whatsapp_outbound_jobs/i.test(sql) && sql.includes("'processing'")) {
             const jobKey = String(params[0]);
             if (jobs.some((j) => j.job_key === jobKey)) {

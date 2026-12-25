@@ -14,20 +14,202 @@ import {
 } from './whatsappConfig.ts';
 import {
   cancelOutboundJobById,
-  enqueueAndDispatchWhatsAppJob,
+  dispatchPersistedOutboundJobById,
   isTelegramUnavailableReason,
   type NotificationWorkflowId,
+  type PreClaimJobDecision,
   recordBlockedOutboundJob,
   schedulePendingOutboundJob,
   type TelegramSendRequest,
+  type WhatsAppOutboundJobRow,
 } from './notificationJobs.ts';
 
 export const BUSINESS_TIMEZONE = 'Asia/Kolkata';
+export const PHONE_LIFECYCLE_LOCK_NAMESPACE = 'lead_capture_phone';
+export const PHONE_LIFECYCLE_LOCK_TIMEOUT_MS = 3_000;
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * ONE_HOUR_MS;
 const MORNING_REMINDER_WINDOW_MS = 3 * ONE_HOUR_MS;
 export const NUDGE_SEQUENCE_EXPIRY_MS = 72 * ONE_HOUR_MS;
+
+export function isPgLockTimeoutError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      (err as { code?: unknown }).code === '55P03'
+  );
+}
+
+export function isPgPoolLike(
+  runner: QueryRunner
+): runner is QueryRunner & { connect: () => Promise<QueryRunner & { release: () => void }> } {
+  return (
+    typeof (runner as { connect?: unknown }).connect === 'function' &&
+    typeof (runner as { release?: unknown }).release !== 'function'
+  );
+}
+
+export function isPgClientLike(runner: QueryRunner): boolean {
+  return typeof (runner as { release?: unknown }).release === 'function';
+}
+
+/**
+ * Acquires the established transaction-scoped normalized-phone advisory lock
+ * with a bounded `lock_timeout`. Safe to call as the FIRST statement inside
+ * a PostgreSQL transaction before any row reads/writes that participate in
+ * phone-level lead/booking/nudge serialization.
+ */
+export async function acquirePhoneLifecycleLock(
+  client: QueryRunner,
+  rawPhoneOrKey: string | null | undefined,
+  lockTimeoutMs = PHONE_LIFECYCLE_LOCK_TIMEOUT_MS
+): Promise<string | null> {
+  const phoneKey = normalizePhoneKey(rawPhoneOrKey);
+  if (!phoneKey) return null;
+  if (lockTimeoutMs > 0) {
+    await client.query(`SET LOCAL lock_timeout = '${Math.trunc(lockTimeoutMs)}ms'`);
+  }
+  await client.query(
+    'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+    [PHONE_LIFECYCLE_LOCK_NAMESPACE, phoneKey]
+  );
+  return phoneKey;
+}
+
+/**
+ * Runs `fn` under the phone-level transaction advisory lock without introducing
+ * nested transactions or touching the global production pool when an explicit
+ * pool/runner is supplied.
+ * - If `lockAlreadyHeld` is true, reuses `runner` directly.
+ * - If `withTransaction` is provided, acquires the lock first inside it.
+ * - If `runner` is a real pg Pool, checks out a dedicated client from that Pool.
+ * - Otherwise (unit-test mock QueryRunner), executes `fn(runner)` directly.
+ */
+/**
+ * Acquires transaction-scoped normalized-phone advisory locks for one or more
+ * phones in deterministic ascending order to eliminate AB-BA deadlocks across
+ * multi-phone transitions (e.g., webinar_registrations.phone != leads.phone).
+ */
+export async function acquireOrderedPhoneLifecycleLocks(
+  client: QueryRunner,
+  rawPhonesOrKeys: Array<string | null | undefined>,
+  lockTimeoutMs = PHONE_LIFECYCLE_LOCK_TIMEOUT_MS
+): Promise<string[]> {
+  const uniqueKeys = Array.from(
+    new Set(
+      rawPhonesOrKeys
+        .map((p) => normalizePhoneKey(p))
+        .filter((k): k is string => Boolean(k))
+    )
+  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  if (uniqueKeys.length === 0) return [];
+  if (lockTimeoutMs > 0) {
+    await client.query(`SET LOCAL lock_timeout = '${Math.trunc(lockTimeoutMs)}ms'`);
+  }
+  for (const key of uniqueKeys) {
+    await client.query(
+      'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+      [PHONE_LIFECYCLE_LOCK_NAMESPACE, key]
+    );
+  }
+  return uniqueKeys;
+}
+
+/**
+ * Runs `fn` under deterministically sorted transaction-scoped phone advisory locks.
+ */
+export async function withOrderedPhoneLifecycleLocks<T>(
+  runner: QueryRunner,
+  rawPhonesOrKeys: Array<string | null | undefined>,
+  fn: (txRunner: QueryRunner, lockedPhoneKeys: string[]) => Promise<T>,
+  options: {
+    lockAlreadyHeld?: boolean;
+    withTransaction?: <R>(txFn: (client: QueryRunner) => Promise<R>) => Promise<R>;
+    lockTimeoutMs?: number;
+  } = {}
+): Promise<T> {
+  const uniqueKeys = Array.from(
+    new Set(
+      rawPhonesOrKeys
+        .map((p) => normalizePhoneKey(p))
+        .filter((k): k is string => Boolean(k))
+    )
+  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  if (uniqueKeys.length === 0 || options.lockAlreadyHeld) {
+    return fn(runner, uniqueKeys);
+  }
+  if (options.withTransaction) {
+    return options.withTransaction(async (client) => {
+      const locked = await acquireOrderedPhoneLifecycleLocks(client, uniqueKeys, options.lockTimeoutMs);
+      return fn(client, locked);
+    });
+  }
+  if (isPgPoolLike(runner)) {
+    const client = await runner.connect();
+    try {
+      await client.query('BEGIN');
+      const locked = await acquireOrderedPhoneLifecycleLocks(client, uniqueKeys, options.lockTimeoutMs);
+      const out = await fn(client, locked);
+      await client.query('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // ignore rollback error on broken connection
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  return fn(runner, uniqueKeys);
+}
+
+export async function withPhoneLifecycleLock<T>(
+  runner: QueryRunner,
+  rawPhoneOrKey: string | null | undefined,
+  fn: (txRunner: QueryRunner, phoneKey: string | null) => Promise<T>,
+  options: {
+    lockAlreadyHeld?: boolean;
+    withTransaction?: <R>(txFn: (client: QueryRunner) => Promise<R>) => Promise<R>;
+    lockTimeoutMs?: number;
+  } = {}
+): Promise<T> {
+  const phoneKey = normalizePhoneKey(rawPhoneOrKey);
+  if (!phoneKey || options.lockAlreadyHeld) {
+    return fn(runner, phoneKey || null);
+  }
+  if (options.withTransaction) {
+    return options.withTransaction(async (client) => {
+      await acquirePhoneLifecycleLock(client, phoneKey, options.lockTimeoutMs);
+      return fn(client, phoneKey);
+    });
+  }
+  if (isPgPoolLike(runner)) {
+    const client = await runner.connect();
+    try {
+      await client.query('BEGIN');
+      await acquirePhoneLifecycleLock(client, phoneKey, options.lockTimeoutMs);
+      const out = await fn(client, phoneKey);
+      await client.query('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // ignore rollback error on broken connection
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  return fn(runner, phoneKey);
+}
 
 /**
  * Shared SQL helper normalizing phone strings to trailing 10 digits for
@@ -446,6 +628,9 @@ export async function scheduleLeadNudgeSequence(
     runner?: QueryRunner;
     appUrl?: string;
     env?: Record<string, string | undefined>;
+    lockAlreadyHeld?: boolean;
+    useBatchInsert?: boolean;
+    withTransaction?: <T>(fn: (client: QueryRunner) => Promise<T>) => Promise<T>;
   } = {}
 ): Promise<number> {
   const runner = options.runner ?? getPool();
@@ -467,100 +652,215 @@ export async function scheduleLeadNudgeSequence(
 
   const firstName = extractLeadFirstName(lead.name);
   const resumeUrl = buildLeadResumeUrl(lead.phone, lead.refId, options.appUrl);
-  let scheduledCount = 0;
+  const activeWrSql = buildActiveWebinarRegistrationSql('wr', 'l_wr');
+  const activeCalSqlLb = buildActiveCalBookingSql('l_b');
+  const normWrPhoneSql = buildNormalizedPhoneSql('wr.phone');
+  const normLbPhoneSql = buildNormalizedPhoneSql('l_b.phone');
 
-  for (const def of NUDGE_STAGE_DEFS) {
-    const scheduledFor = new Date(anchorMs + def.delayMs);
-    const expiresAt = new Date(anchorMs + def.expiresAfterAnchorMs);
-    const jobInput = {
-      jobKey: `${def.workflow}:lead:${lead.id}`,
-      workflow: def.workflow,
-      destinationPhone: lead.phone,
-      recipientName: lead.name,
-      leadId: lead.id,
-      scheduledFor,
-      expiresAt,
-      variables: {
-        firstName,
-        resumeUrl,
-      },
-      flagSync: {
-        table: 'leads' as const,
-        id: lead.id,
-        column: 'dropoff_nudge_sent' as const,
-        nudgeStage: def.stage,
-      },
-      metadata: {
-        stage: def.stage,
-        anchorIso: anchorDate.toISOString(),
-      },
-    };
-    const job = whatsappEnabled
-      ? await schedulePendingOutboundJob(jobInput, runner)
-      : await recordBlockedOutboundJob(
-          {
-            ...jobInput,
-            channel: 'whatsapp',
-            recipientRole: 'lead',
-            provider: 'wanotifier',
-            reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
-            reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
-          },
-          runner
+  return withPhoneLifecycleLock(
+    runner,
+    lead.phone,
+    async (txRunner, lockedPhoneKey) => {
+      const phoneKey = lockedPhoneKey || recipientCheck.recipient.phoneKey;
+
+      // Real PostgreSQL fast path: insert all 3 nudge stages atomically in a single
+      // round trip with eligibility & active-booking guards evaluated at the INSERT boundary.
+      if (isPgClientLike(txRunner) || options.useBatchInsert === true) {
+        const status = whatsappEnabled ? 'pending' : 'blocked_provider_unavailable';
+        const provider = whatsappEnabled ? null : 'wanotifier';
+        const lastErrorCode = whatsappEnabled ? null : WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE;
+        const lastErrorMessage = whatsappEnabled ? null : WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE;
+
+        const batchParams: unknown[] = [
+          lead.id,
+          phoneKey,
+          lead.phone.slice(0, 32),
+          lead.name.slice(0, 120),
+          status,
+          provider,
+          lastErrorCode,
+          lastErrorMessage,
+        ];
+        const valueTuples: string[] = [];
+        for (const def of NUDGE_STAGE_DEFS) {
+          const scheduledIso = new Date(anchorMs + def.delayMs).toISOString();
+          const expiresIso = new Date(anchorMs + def.expiresAfterAnchorMs).toISOString();
+          const payloadJson = JSON.stringify({
+            variables: { firstName, resumeUrl },
+            flagSync: {
+              table: 'leads' as const,
+              id: lead.id,
+              column: 'dropoff_nudge_sent' as const,
+              nudgeStage: def.stage,
+            },
+            metadata: {
+              stage: def.stage,
+              anchorIso: anchorDate.toISOString(),
+            },
+          });
+          const base = batchParams.length;
+          batchParams.push(
+            `${def.workflow}:lead:${lead.id}`,
+            def.workflow,
+            payloadJson,
+            scheduledIso,
+            expiresIso
+          );
+          valueTuples.push(
+            `($${base + 1}::text, $${base + 2}::text, $${base + 3}::jsonb, $${base + 4}::timestamptz, $${base + 5}::timestamptz)`
+          );
+        }
+
+        const res = await txRunner.query<{ id: number }>(
+          `INSERT INTO whatsapp_outbound_jobs (
+            job_key, channel, recipient_role, workflow, lead_id, webinar_registration_id, downline_id, phone_key,
+            destination_phone, destination_ref, recipient_name, payload, status, provider, attempts, max_attempts,
+            scheduled_for, expires_at, next_attempt_at, last_error_code, last_error_message, updated_at
+          )
+          SELECT
+            v.job_key, 'whatsapp', 'lead', v.workflow, $1::int, NULL, NULL, $2::text,
+            $3::text, NULL, $4::text, v.payload, $5::text, $6::text, 0, 5,
+            v.scheduled_for, v.expires_at, v.scheduled_for, $7::text, $8::text, NOW()
+          FROM (VALUES ${valueTuples.join(', ')}) AS v(job_key, workflow, payload, scheduled_for, expires_at)
+          WHERE EXISTS (
+            SELECT 1 FROM leads l_own
+            WHERE l_own.id = $1::int
+              AND l_own.booking_status = 'lead'
+              AND l_own.nudge_cancelled_at IS NULL
+              AND l_own.booking_cancelled_at IS NULL
+              AND l_own.whatsapp_opt_in = TRUE
+              AND COALESCE(l_own.whatsapp_opt_out, FALSE) = FALSE
+              AND COALESCE(l_own.whatsapp_suppressed, FALSE) = FALSE
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM webinar_registrations wr
+            LEFT JOIN leads l_wr ON l_wr.id = wr.lead_id
+            WHERE ${normWrPhoneSql} = $2::text
+              AND ${activeWrSql}
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM leads l_b
+            WHERE ${normLbPhoneSql} = $2::text
+              AND ${activeCalSqlLb}
+          )
+          ON CONFLICT (job_key) DO NOTHING
+          RETURNING id`,
+          batchParams
         );
-    if (job) scheduledCount += 1;
-  }
+        return res.rowCount ?? res.rows.length;
+      }
 
-  return scheduledCount;
+      // Compatibility path for unit-test mock QueryRunners without pg Pool/Client semantics.
+      let scheduledCount = 0;
+      for (const def of NUDGE_STAGE_DEFS) {
+        const scheduledFor = new Date(anchorMs + def.delayMs);
+        const expiresAt = new Date(anchorMs + def.expiresAfterAnchorMs);
+        const jobInput = {
+          jobKey: `${def.workflow}:lead:${lead.id}`,
+          workflow: def.workflow,
+          destinationPhone: lead.phone,
+          recipientName: lead.name,
+          leadId: lead.id,
+          scheduledFor,
+          expiresAt,
+          variables: {
+            firstName,
+            resumeUrl,
+          },
+          flagSync: {
+            table: 'leads' as const,
+            id: lead.id,
+            column: 'dropoff_nudge_sent' as const,
+            nudgeStage: def.stage,
+          },
+          metadata: {
+            stage: def.stage,
+            anchorIso: anchorDate.toISOString(),
+          },
+        };
+        if (whatsappEnabled) {
+          const job = await schedulePendingOutboundJob(jobInput, txRunner);
+          if (job) scheduledCount += 1;
+        } else {
+          const job = await recordBlockedOutboundJob(
+            {
+              ...jobInput,
+              channel: 'whatsapp',
+              recipientRole: 'lead',
+              provider: 'wanotifier',
+              reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+              reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+            },
+            txRunner
+          );
+          if (job) scheduledCount += 1;
+        }
+      }
+      return scheduledCount;
+    },
+    {
+      lockAlreadyHeld: options.lockAlreadyHeld,
+      withTransaction: options.withTransaction,
+    }
+  );
 }
 
 export async function cancelPendingLeadNudges(
   leadId: number,
   reason: string,
   runner: QueryRunner = getPool(),
-  phoneKey?: string | null
+  phoneKey?: string | null,
+  options: { lockAlreadyHeld?: boolean } = {}
 ): Promise<number> {
-  let cancelled = 0;
-  const byLead = await runner.query<{ id: number }>(
-    `UPDATE whatsapp_outbound_jobs
-     SET status = 'cancelled',
-         cancelled_at = COALESCE(cancelled_at, NOW()),
-         cancel_reason = COALESCE(cancel_reason, $2),
-         locked_at = NULL,
-         updated_at = NOW()
-     WHERE lead_id = $1
-       AND workflow = ANY($3::text[])
-       AND status IN ('pending', 'failed_retryable')
-     RETURNING id`,
-    [leadId, reason.slice(0, 200), [...NUDGE_WORKFLOWS]]
-  );
-  cancelled += byLead.rowCount ?? byLead.rows.length;
-
-  if (phoneKey) {
-    const byPhone = await runner.query<{ id: number }>(
+  const execCancel = async (txRunner: QueryRunner, resolvedPhoneKey: string | null): Promise<number> => {
+    let cancelled = 0;
+    const byLead = await txRunner.query<{ id: number }>(
       `UPDATE whatsapp_outbound_jobs
        SET status = 'cancelled',
            cancelled_at = COALESCE(cancelled_at, NOW()),
            cancel_reason = COALESCE(cancel_reason, $2),
            locked_at = NULL,
            updated_at = NOW()
-       WHERE phone_key = $1
+       WHERE lead_id = $1
          AND workflow = ANY($3::text[])
          AND status IN ('pending', 'failed_retryable')
        RETURNING id`,
-      [phoneKey, reason.slice(0, 200), [...NUDGE_WORKFLOWS]]
+      [leadId, reason.slice(0, 200), [...NUDGE_WORKFLOWS]]
     );
-    cancelled += byPhone.rowCount ?? byPhone.rows.length;
+    cancelled += byLead.rowCount ?? byLead.rows.length;
+
+    const effectivePhoneKey = resolvedPhoneKey || phoneKey || null;
+    if (effectivePhoneKey) {
+      const byPhone = await txRunner.query<{ id: number }>(
+        `UPDATE whatsapp_outbound_jobs
+         SET status = 'cancelled',
+             cancelled_at = COALESCE(cancelled_at, NOW()),
+             cancel_reason = COALESCE(cancel_reason, $2),
+             locked_at = NULL,
+             updated_at = NOW()
+         WHERE phone_key = $1
+           AND workflow = ANY($3::text[])
+           AND status IN ('pending', 'failed_retryable')
+         RETURNING id`,
+        [effectivePhoneKey, reason.slice(0, 200), [...NUDGE_WORKFLOWS]]
+      );
+      cancelled += byPhone.rowCount ?? byPhone.rows.length;
+    }
+
+    await txRunner.query(
+      `UPDATE leads
+       SET nudge_cancelled_at = COALESCE(nudge_cancelled_at, NOW())
+       WHERE id = $1`,
+      [leadId]
+    );
+
+    return cancelled;
+  };
+
+  if (phoneKey && !options.lockAlreadyHeld && isPgPoolLike(runner)) {
+    return withPhoneLifecycleLock(runner, phoneKey, execCancel);
   }
-
-  await runner.query(
-    `UPDATE leads
-     SET nudge_cancelled_at = COALESCE(nudge_cancelled_at, NOW())
-     WHERE id = $1`,
-    [leadId]
-  );
-
-  return cancelled;
+  return execCancel(runner, phoneKey ? normalizePhoneKey(phoneKey) || phoneKey : null);
 }
 
 export async function suppressPendingJobsForPhone(
@@ -760,45 +1060,319 @@ export function resolveBookingDateTimeLabels(input: {
   };
 }
 
-export async function handlePostBookingNotifications(
-  input: {
-    bookingType: 'cal_id' | 'webinar_gg';
-    lead: BookingNotificationLead;
-    downlineId: number | null;
-    eventName: string;
-    eventStartUtc: string | null;
-    fallbackDateLabel?: string;
-    fallbackTimeLabel?: string;
-    leadJoinUrl: string;
-    dlJoinUrl?: string;
-    bookingRef: string;
-    bookingKeySuffix: string;
-    webinarRegistrationId?: number | null;
-    webinarId?: string | null;
-    isReschedule?: boolean;
-  },
-  deps: BookingNotificationDeps = {}
-): Promise<{
+export interface PersistedDownlineLeadAlertInput {
+  leadId: number;
+  leadName: string;
+  age: number;
+  location: string;
+  downline: DownlineRecord;
+}
+
+/**
+ * Durably creates (or records blocked_provider_unavailable for) a DL Telegram
+ * `downline_lead_alert` job strictly within the caller's database transaction client.
+ * Performs ZERO external HTTP calls; throws on DB failure so the caller rolls back.
+ */
+export async function persistDownlineLeadAlertJob(
+  input: PersistedDownlineLeadAlertInput,
+  txRunner: QueryRunner,
+  options: {
+    checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
+    getEnv?: () => Record<string, string | undefined>;
+  } = {}
+): Promise<WhatsAppOutboundJobRow | null> {
+  if (!input.downline?.is_active) {
+    return null;
+  }
+  const dlJobInput = {
+    jobKey: `downline_lead_alert:lead:${input.leadId}`,
+    channel: 'telegram' as const,
+    recipientRole: 'downline' as const,
+    workflow: 'downline_lead_alert' as const,
+    destinationPhone: '',
+    recipientName: input.downline.member_name,
+    leadId: input.leadId,
+    downlineId: input.downline.id,
+    variables: {
+      leadName: input.leadName,
+      age: input.age,
+      location: input.location,
+    },
+    metadata: {
+      downlineId: input.downline.id,
+      requiresLead: true,
+    },
+  };
+
+  const env = (options.getEnv ?? (() => process.env))();
+  const checkDlTelegram =
+    options.checkDownlineTelegramEligible ??
+    ((dl, r) => isDownlineTelegramEligible(dl, r, env));
+  const dlEligibility = await checkDlTelegram(input.downline, txRunner);
+
+  if (!dlEligibility.allowed) {
+    if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+      const blockedJob = await recordBlockedOutboundJob(
+        {
+          ...dlJobInput,
+          reasonCode: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+          reasonMessage:
+            dlEligibility.reasonMessage ||
+            'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+        },
+        txRunner
+      );
+      console.info(
+        `[LeadCapture] Responsible DL id=${input.downline.id} (${input.downline.sponsor_code}) blocked (${dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED'}); no WhatsApp fallback.`
+      );
+      return blockedJob;
+    }
+    return null;
+  }
+
+  return schedulePendingOutboundJob(dlJobInput, txRunner);
+}
+
+/**
+ * Shared live eligibility validator for transactional notification jobs
+ * (`downline_lead_alert`, `crestline_booking_confirmation_lead`,
+ * `crestline_booking_confirmation_dl`), used by BOTH immediate post-commit
+ * dispatch and cron recovery so eligibility, consent, STOP, erasure, and
+ * DL Telegram identity rules cannot diverge.
+ */
+export async function validateTransactionalJobEligibility(
+  candidate: WhatsAppOutboundJobRow,
+  runner: QueryRunner,
+  options: {
+    checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
+    whatsappEnabled?: boolean;
+  } = {}
+): Promise<PreClaimJobDecision> {
+  const checkDlTelegram = options.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
+  const whatsappEnabled = options.whatsappEnabled ?? true;
+
+  if (candidate.workflow === 'downline_lead_alert') {
+    if (!candidate.downline_id) {
+      return { action: 'cancel', reason: 'missing_downline_id', status: 'cancelled' };
+    }
+    const dl = await loadActiveDownlineForNotification(candidate.downline_id, runner);
+    if (!dl) {
+      return { action: 'cancel', reason: 'downline_inactive_or_missing', status: 'cancelled' };
+    }
+    const dlEligibility = await checkDlTelegram(dl, runner);
+    if (!dlEligibility.allowed) {
+      if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+        return {
+          action: 'block_unavailable',
+          reason: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+          message:
+            dlEligibility.reasonMessage ||
+            'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+          provider: 'telegram',
+        };
+      }
+      return {
+        action: 'cancel',
+        reason: dlEligibility.reasonCode || 'downline_telegram_not_eligible',
+        status: 'suppressed',
+      };
+    }
+    const jobKeySuggestsLead = candidate.job_key.startsWith('downline_lead_alert:lead:');
+    if (jobKeySuggestsLead && (candidate.lead_id === null || candidate.lead_id === undefined)) {
+      return { action: 'cancel', reason: 'lead_missing_or_erased', status: 'cancelled' };
+    }
+    return { action: 'dispatch' };
+  }
+
+  if (candidate.workflow === 'crestline_booking_confirmation_dl') {
+    if (!candidate.downline_id) {
+      return { action: 'cancel', reason: 'missing_downline_id', status: 'cancelled' };
+    }
+    const dl = await loadActiveDownlineForNotification(candidate.downline_id, runner);
+    if (!dl) {
+      return { action: 'cancel', reason: 'downline_inactive_or_missing', status: 'cancelled' };
+    }
+    const dlEligibility = await checkDlTelegram(dl, runner);
+    if (!dlEligibility.allowed) {
+      if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+        return {
+          action: 'block_unavailable',
+          reason: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+          message:
+            dlEligibility.reasonMessage ||
+            'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+          provider: 'telegram',
+        };
+      }
+      return {
+        action: 'cancel',
+        reason: dlEligibility.reasonCode || 'downline_telegram_not_eligible',
+        status: 'suppressed',
+      };
+    }
+    if (candidate.webinar_registration_id) {
+      const regRes = await runner.query<{ status: string; cancelled_at: string | Date | null }>(
+        `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at
+         FROM webinar_registrations WHERE id = $1 LIMIT 1`,
+        [candidate.webinar_registration_id]
+      );
+      const reg = regRes.rows[0];
+      if (!reg || reg.status === 'cancelled' || reg.cancelled_at) {
+        return { action: 'cancel', reason: 'webinar_registration_cancelled', status: 'cancelled' };
+      }
+    }
+    const jobKeySuggestsLead = /:lead:\d+/.test(candidate.job_key);
+    if (jobKeySuggestsLead && (candidate.lead_id === null || candidate.lead_id === undefined)) {
+      return { action: 'cancel', reason: 'lead_missing_or_erased', status: 'cancelled' };
+    }
+    if (candidate.lead_id) {
+      const leadRes = await runner.query<{
+        booking_status: string;
+        booking_cancelled_at: string | Date | null;
+      }>(
+        'SELECT booking_status, booking_cancelled_at FROM leads WHERE id = $1 LIMIT 1',
+        [candidate.lead_id]
+      );
+      const lead = leadRes.rows[0];
+      if (!lead || lead.booking_cancelled_at || lead.booking_status === 'lead') {
+        return { action: 'cancel', reason: 'booking_cancelled_or_reverted', status: 'cancelled' };
+      }
+    }
+    return { action: 'dispatch' };
+  }
+
+  if (candidate.workflow === 'crestline_booking_confirmation_lead') {
+    if (candidate.lead_id === null || candidate.lead_id === undefined) {
+      return { action: 'cancel', reason: 'lead_missing_or_erased', status: 'cancelled' };
+    }
+    if (candidate.webinar_registration_id) {
+      const regRes = await runner.query<{ status: string; cancelled_at: string | Date | null }>(
+        `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at
+         FROM webinar_registrations WHERE id = $1 LIMIT 1`,
+        [candidate.webinar_registration_id]
+      );
+      const reg = regRes.rows[0];
+      if (!reg || reg.status === 'cancelled' || reg.cancelled_at) {
+        return { action: 'cancel', reason: 'webinar_registration_cancelled', status: 'cancelled' };
+      }
+    }
+    const leadRes = await runner.query<{
+      booking_status: string;
+      booking_cancelled_at: string | Date | null;
+      whatsapp_opt_in: boolean | null;
+      whatsapp_opt_out: boolean;
+      whatsapp_suppressed: boolean;
+      has_wa_opt_out?: boolean;
+      has_wa_consent_block?: boolean;
+    }>(
+      `SELECT l.booking_status,
+              l.booking_cancelled_at,
+              l.whatsapp_opt_in,
+              COALESCE(l.whatsapp_opt_out, FALSE) AS whatsapp_opt_out,
+              COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed,
+              EXISTS (
+                SELECT 1 FROM whatsapp_opt_outs wo
+                WHERE wo.phone_key = right(regexp_replace(l.phone, '[^0-9]', '', 'g'), 10)
+                  AND wo.is_opted_out = TRUE
+              ) AS has_wa_opt_out,
+              EXISTS (
+                SELECT 1 FROM whatsapp_consents wc
+                WHERE wc.phone_key = right(regexp_replace(l.phone, '[^0-9]', '', 'g'), 10)
+                  AND (wc.suppressed = TRUE OR wc.opt_in_status = FALSE)
+              ) AS has_wa_consent_block
+       FROM leads l
+       WHERE l.id = $1
+       LIMIT 1`,
+      [candidate.lead_id]
+    );
+    const lead = leadRes.rows[0];
+    if (!lead) {
+      return { action: 'cancel', reason: 'lead_missing_or_erased', status: 'cancelled' };
+    }
+    if (lead.booking_cancelled_at || lead.booking_status === 'lead') {
+      return { action: 'cancel', reason: 'booking_cancelled_or_reverted', status: 'cancelled' };
+    }
+    if (
+      lead.whatsapp_opt_out === true ||
+      lead.whatsapp_suppressed === true ||
+      lead.whatsapp_opt_in !== true ||
+      lead.has_wa_opt_out === true ||
+      lead.has_wa_consent_block === true
+    ) {
+      return { action: 'cancel', reason: 'lead_opted_out_or_no_consent', status: 'suppressed' };
+    }
+    if (!whatsappEnabled) {
+      return {
+        action: 'block_unavailable',
+        reason: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+        message: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+        provider: 'wanotifier',
+      };
+    }
+    return { action: 'dispatch' };
+  }
+
+  return { action: 'dispatch' };
+}
+
+export interface PostBookingNotificationInput {
+  bookingType: 'cal_id' | 'webinar_gg';
+  lead: BookingNotificationLead;
+  downlineId: number | null;
+  eventName: string;
+  eventStartUtc: string | null;
+  fallbackDateLabel?: string;
+  fallbackTimeLabel?: string;
+  leadJoinUrl: string;
+  dlJoinUrl?: string;
+  bookingRef: string;
+  bookingKeySuffix: string;
+  webinarRegistrationId?: number | null;
+  webinarId?: string | null;
+  isReschedule?: boolean;
+}
+
+export interface PersistedPostBookingJobs {
   nudgesCancelled: number;
-  leadConfirmed: boolean;
-  dlConfirmed: boolean;
+  leadConfirmJob: WhatsAppOutboundJobRow | null;
+  dlConfirmJob: WhatsAppOutboundJobRow | null;
   remindersScheduled: number;
-}> {
-  const runner = deps.runner ?? getPool();
-  const getEnv = deps.getEnv ?? (() => process.env);
+}
+
+/**
+ * Pure transactional outbox helper for booking notifications.
+ * - Cancels pending nudges, persists `crestline_booking_confirmation_lead`,
+ *   persists `crestline_booking_confirmation_dl`, and schedules booking reminders
+ *   using the caller's existing database transaction client (`txRunner`).
+ * - Performs ZERO external HTTP requests inside the transaction.
+ * - Throws on database insertion failure so the caller's transaction rolls back
+ *   rather than silently committing a booking without its required durable jobs.
+ */
+export async function prepareAndPersistPostBookingJobs(
+  input: PostBookingNotificationInput,
+  txRunner: QueryRunner,
+  options: {
+    checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
+    getNowMs?: () => number;
+    getEnv?: () => Record<string, string | undefined>;
+    lockAlreadyHeld?: boolean;
+  } = {}
+): Promise<PersistedPostBookingJobs> {
+  const getEnv = options.getEnv ?? (() => process.env);
   const whatsappEnabled = isWhatsAppLeadNotificationsEnabled(getEnv());
-  const nowMs = deps.getNowMs ? deps.getNowMs() : Date.now();
+  const nowMs = options.getNowMs ? options.getNowMs() : Date.now();
   const bookedAtIso = new Date(nowMs).toISOString();
 
   const leadPhoneCheck = normalizeWhatsAppRecipient(input.lead.phone);
   const leadPhoneKey = leadPhoneCheck.ok ? leadPhoneCheck.recipient.phoneKey : null;
 
-  // 1. Immediately cancel any pending nudges for this lead (and phone)
+  // 1. Cancel any pending nudges for this lead (and phone) inside the transaction
   const nudgesCancelled = await cancelPendingLeadNudges(
     input.lead.id,
     'booking_confirmed',
-    runner,
-    leadPhoneKey
+    txRunner,
+    leadPhoneKey,
+    { lockAlreadyHeld: options.lockAlreadyHeld ?? true }
   );
 
   const { hasTimestamp, eventDate, eventTime, eventDateTime } = resolveBookingDateTimeLabels({
@@ -811,10 +1385,10 @@ export async function handlePostBookingNotifications(
       ? 'Personal 1-on-1 Call (Cal ID)'
       : 'Live Online Webinar (Webinar.gg)';
 
-  let leadConfirmed = false;
-  let dlConfirmed = false;
+  let leadConfirmJob: WhatsAppOutboundJobRow | null = null;
+  let dlConfirmJob: WhatsAppOutboundJobRow | null = null;
 
-  // 2. Lead booking confirmation (independent Lead consent & phone validation)
+  // 2. Durably persist Lead booking confirmation (independent Lead consent & phone validation)
   if (!leadPhoneCheck.ok) {
     console.warn(
       `[BookingConfirmation] Invalid Lead WhatsApp number for lead=${input.lead.id} (${input.bookingKeySuffix}); skipping confirmation.`
@@ -844,7 +1418,7 @@ export async function handlePostBookingNotifications(
       },
     };
     if (!whatsappEnabled) {
-      await recordBlockedOutboundJob(
+      leadConfirmJob = await recordBlockedOutboundJob(
         {
           ...leadConfirmInput,
           channel: 'whatsapp',
@@ -853,117 +1427,72 @@ export async function handlePostBookingNotifications(
           reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
           reasonMessage: WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
         },
-        runner
-      ).catch((err) => {
-        console.warn(
-          `[BookingConfirmation] Failed to record disabled WhatsApp confirmation job for lead=${input.lead.id}:`,
-          (err as Error).message
-        );
-      });
+        txRunner
+      );
       console.info(
         `[BookingConfirmation] Lead WhatsApp confirmation blocked for lead=${input.lead.id} (${WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE}).`
       );
     } else {
-      const leadConfirmOutcome = await enqueueAndDispatchWhatsAppJob(
-        leadConfirmInput,
-        {
-          runner,
-          sendWhatsAppNotification: deps.sendWhatsAppNotification,
-          getNowMs: deps.getNowMs,
-          getEnv,
-        }
-      );
-      leadConfirmed = leadConfirmOutcome.finalStatus === 'accepted';
+      leadConfirmJob = await schedulePendingOutboundJob(leadConfirmInput, txRunner);
     }
   }
 
-  // 3. Responsible DL booking confirmation (EXCLUSIVE Telegram channel; NEVER WhatsApp/WANotifier)
-  const dl = await loadActiveDownlineForNotification(input.downlineId, runner);
-  const checkDlTelegram = deps.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
+  // 3. Durably persist responsible DL booking confirmation (EXCLUSIVE Telegram channel)
+  const dl = await loadActiveDownlineForNotification(input.downlineId, txRunner);
+  const checkDlTelegram =
+    options.checkDownlineTelegramEligible ??
+    ((d, r) => isDownlineTelegramEligible(d, r, getEnv()));
   if (!dl) {
     console.warn(
       `[BookingConfirmation] No active responsible DL resolved for lead=${input.lead.id} (downlineId=${input.downlineId ?? 'none'}, ${input.bookingKeySuffix}); skipping DL confirmation safely.`
     );
   } else {
-    const dlEligibility = await checkDlTelegram(dl, runner);
+    const dlEligibility = await checkDlTelegram(dl, txRunner);
     const cleanEmail = (input.lead.email || '').trim();
     const participantEmail =
       cleanEmail && !cleanEmail.endsWith('@crestline-lead.local') ? cleanEmail : 'Not provided';
+    const dlJobInput = {
+      jobKey: `crestline_booking_confirmation_dl:dl:${dl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
+      channel: 'telegram' as const,
+      recipientRole: 'downline' as const,
+      workflow: 'crestline_booking_confirmation_dl' as const,
+      destinationPhone: '',
+      recipientName: dl.member_name || dl.sponsor_code || 'Partner',
+      leadId: input.lead.id,
+      webinarRegistrationId: input.webinarRegistrationId ?? null,
+      downlineId: dl.id,
+      variables: {
+        participantName: input.lead.name,
+        participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
+        participantEmail,
+        eventName: input.eventName,
+        eventDateTime,
+        bookingRef: input.bookingRef,
+      },
+      metadata: {
+        bookingType: input.bookingType,
+        bookingRef: input.bookingRef,
+        downlineId: dl.id,
+      },
+    };
     if (!dlEligibility.allowed) {
       if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
-        await recordBlockedOutboundJob(
+        dlConfirmJob = await recordBlockedOutboundJob(
           {
-            jobKey: `crestline_booking_confirmation_dl:dl:${dl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
-            channel: 'telegram',
-            recipientRole: 'downline',
-            workflow: 'crestline_booking_confirmation_dl',
-            destinationPhone: '',
-            recipientName: dl.member_name || dl.sponsor_code || 'Partner',
-            leadId: input.lead.id,
-            webinarRegistrationId: input.webinarRegistrationId ?? null,
-            downlineId: dl.id,
-            variables: {
-              participantName: input.lead.name,
-              participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
-              participantEmail,
-              eventName: input.eventName,
-              eventDateTime,
-              bookingRef: input.bookingRef,
-            },
-            metadata: {
-              bookingType: input.bookingType,
-              bookingRef: input.bookingRef,
-              downlineId: dl.id,
-            },
+            ...dlJobInput,
             reasonCode: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
             reasonMessage:
               dlEligibility.reasonMessage ||
               'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
           },
-          runner
-        ).catch((err) => {
-          console.warn(
-            `[BookingConfirmation] Failed to record blocked Telegram job for DL id=${dl.id}:`,
-            (err as Error).message
-          );
-        });
+          txRunner
+        );
       }
       console.info(
         `[BookingConfirmation] Responsible DL id=${dl.id} (${dl.sponsor_code}) skipped (${dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED'}); no WhatsApp fallback.`
       );
     } else {
-      const dlConfirmOutcome = await enqueueAndDispatchWhatsAppJob(
-        {
-          jobKey: `crestline_booking_confirmation_dl:dl:${dl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
-          channel: 'telegram',
-          recipientRole: 'downline',
-          workflow: 'crestline_booking_confirmation_dl',
-          destinationPhone: '',
-          recipientName: dl.member_name || dl.sponsor_code || 'Partner',
-          leadId: input.lead.id,
-          webinarRegistrationId: input.webinarRegistrationId ?? null,
-          downlineId: dl.id,
-          variables: {
-            participantName: input.lead.name,
-            participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
-            participantEmail,
-            eventName: input.eventName,
-            eventDateTime,
-            bookingRef: input.bookingRef,
-          },
-          metadata: {
-            bookingType: input.bookingType,
-            bookingRef: input.bookingRef,
-            downlineId: dl.id,
-          },
-        },
-        {
-          runner,
-          sendTelegramNotification: deps.sendTelegramNotification,
-          getNowMs: deps.getNowMs,
-        }
-      );
-      dlConfirmed = dlConfirmOutcome.finalStatus === 'accepted';
+      dlConfirmJob = await schedulePendingOutboundJob(dlJobInput, txRunner);
     }
   }
 
@@ -982,9 +1511,9 @@ export async function handlePostBookingNotifications(
         webinarRegistrationId: input.webinarRegistrationId ?? null,
         webinarId: input.webinarId ?? null,
       },
-      runner,
+      txRunner,
       {
-        checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+        checkDownlineTelegramEligible: options.checkDownlineTelegramEligible,
         getEnv,
       }
     );
@@ -992,9 +1521,95 @@ export async function handlePostBookingNotifications(
 
   return {
     nudgesCancelled,
-    leadConfirmed,
-    dlConfirmed,
+    leadConfirmJob,
+    dlConfirmJob,
     remindersScheduled,
+  };
+}
+
+/**
+ * Attempts immediate post-commit dispatch for already-persisted booking
+ * confirmation jobs using their DB job IDs and atomic claiming.
+ * Revalidates live eligibility and kill switches before claiming.
+ * Never creates duplicate jobs.
+ */
+export async function dispatchPersistedPostBookingJobs(
+  persisted: PersistedPostBookingJobs,
+  deps: BookingNotificationDeps & { skipEligibilityRevalidation?: boolean } = {}
+): Promise<{
+  leadConfirmed: boolean;
+  dlConfirmed: boolean;
+}> {
+  const runner = deps.runner ?? getPool();
+  const getEnv = deps.getEnv ?? (() => process.env);
+  const env = getEnv();
+  const whatsappEnabled = isWhatsAppLeadNotificationsEnabled(env);
+  const checkDlTelegram =
+    deps.checkDownlineTelegramEligible ??
+    ((d, r) => isDownlineTelegramEligible(d, r, getEnv()));
+
+  const beforeClaimCheck = deps.skipEligibilityRevalidation
+    ? undefined
+    : (job: WhatsAppOutboundJobRow, r: QueryRunner) =>
+        validateTransactionalJobEligibility(job, r, {
+          checkDownlineTelegramEligible: checkDlTelegram,
+          whatsappEnabled,
+        });
+
+  let leadConfirmed = false;
+  if (persisted.leadConfirmJob && persisted.leadConfirmJob.status === 'pending') {
+    const out = await dispatchPersistedOutboundJobById(persisted.leadConfirmJob.id, {
+      runner,
+      sendWhatsAppNotification: deps.sendWhatsAppNotification,
+      getNowMs: deps.getNowMs,
+      getEnv,
+      beforeClaimCheck,
+    });
+    leadConfirmed = out.finalStatus === 'accepted';
+  }
+
+  let dlConfirmed = false;
+  if (persisted.dlConfirmJob && persisted.dlConfirmJob.status === 'pending') {
+    const out = await dispatchPersistedOutboundJobById(persisted.dlConfirmJob.id, {
+      runner,
+      sendTelegramNotification: deps.sendTelegramNotification,
+      getNowMs: deps.getNowMs,
+      getEnv,
+      beforeClaimCheck,
+    });
+    dlConfirmed = out.finalStatus === 'accepted';
+  }
+
+  return { leadConfirmed, dlConfirmed };
+}
+
+export async function handlePostBookingNotifications(
+  input: PostBookingNotificationInput,
+  deps: BookingNotificationDeps & { skipEligibilityRevalidation?: boolean } = {}
+): Promise<{
+  nudgesCancelled: number;
+  leadConfirmed: boolean;
+  dlConfirmed: boolean;
+  remindersScheduled: number;
+}> {
+  const runner = deps.runner ?? getPool();
+  const persisted = await prepareAndPersistPostBookingJobs(input, runner, {
+    checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+    getNowMs: deps.getNowMs,
+    getEnv: deps.getEnv,
+    lockAlreadyHeld: true,
+  });
+
+  const dispatched = await dispatchPersistedPostBookingJobs(persisted, {
+    ...deps,
+    runner,
+  });
+
+  return {
+    nudgesCancelled: persisted.nudgesCancelled,
+    leadConfirmed: dispatched.leadConfirmed,
+    dlConfirmed: dispatched.dlConfirmed,
+    remindersScheduled: persisted.remindersScheduled,
   };
 }
 
@@ -1392,20 +2007,42 @@ export async function cancelCalIdBookingAndReminders(
   runner: QueryRunner = getPool()
 ): Promise<{ cancelledJobs: number }> {
   const reason = input.reason || 'booking_cancelled';
-  await runner.query(
-    `UPDATE leads
-     SET booking_status = 'lead',
-         booked_at = NULL,
-         appointment_start_at = NULL,
-         booking_cancelled_at = NOW(),
-         nudge_cancelled_at = COALESCE(nudge_cancelled_at, NOW())
-     WHERE id = $1`,
-    [input.leadId]
-  );
+  const execCancel = async (txRunner: QueryRunner, phoneKey: string | null) => {
+    await txRunner.query(
+      `UPDATE leads
+       SET booking_status = 'lead',
+           booked_at = NULL,
+           appointment_start_at = NULL,
+           booking_cancelled_at = NOW(),
+           nudge_cancelled_at = COALESCE(nudge_cancelled_at, NOW())
+       WHERE id = $1`,
+      [input.leadId]
+    );
 
-  const cancelledJobs = await cancelBookingRemindersForLead(input.leadId, reason, { runner });
-  const cancelledNudges = await cancelPendingLeadNudges(input.leadId, reason, runner);
-  return { cancelledJobs: cancelledJobs + cancelledNudges };
+    const cancelledJobs = await cancelBookingRemindersForLead(input.leadId, reason, {
+      runner: txRunner,
+    });
+    const cancelledNudges = await cancelPendingLeadNudges(
+      input.leadId,
+      reason,
+      txRunner,
+      phoneKey,
+      { lockAlreadyHeld: true }
+    );
+    return { cancelledJobs: cancelledJobs + cancelledNudges };
+  };
+
+  if (isPgPoolLike(runner)) {
+    const phoneRes = await runner.query<{ phone: string | null }>(
+      'SELECT phone FROM leads WHERE id = $1 LIMIT 1',
+      [input.leadId]
+    );
+    const phone = phoneRes.rows[0]?.phone ?? null;
+    if (phone) {
+      return withPhoneLifecycleLock(runner, phone, execCancel);
+    }
+  }
+  return execCancel(runner, null);
 }
 
 export async function cancelWebinarRegistrationAndReminders(
@@ -1416,47 +2053,144 @@ export async function cancelWebinarRegistrationAndReminders(
   runner: QueryRunner = getPool()
 ): Promise<{ cancelledJobs: number }> {
   const reason = input.reason || 'webinar_registration_cancelled';
-  const regRes = await runner.query<{
-    id: number;
-    lead_id: number | null;
-    webinar_id: string;
-  }>(
-    `UPDATE webinar_registrations
-     SET status = 'cancelled',
-         cancelled_at = COALESCE(cancelled_at, NOW())
-     WHERE id = $1
-     RETURNING id, lead_id, webinar_id`,
-    [input.registrationId]
-  );
-  const reg = regRes.rows[0];
-  if (!reg) return { cancelledJobs: 0 };
-
-  let downlineId: number | null = null;
-  if (reg.lead_id) {
-    const leadRes = await runner.query<{ assigned_downline_id: number | null }>(
-      'SELECT assigned_downline_id FROM leads WHERE id = $1 LIMIT 1',
-      [reg.lead_id]
+  const execCancel = async (txRunner: QueryRunner) => {
+    const regRes = await txRunner.query<{
+      id: number;
+      lead_id: number | null;
+      webinar_id: string;
+    }>(
+      `UPDATE webinar_registrations
+       SET status = 'cancelled',
+           cancelled_at = COALESCE(cancelled_at, NOW())
+       WHERE id = $1
+       RETURNING id, lead_id, webinar_id`,
+      [input.registrationId]
     );
-    downlineId = leadRes.rows[0]?.assigned_downline_id ?? null;
+    const reg = regRes.rows[0];
+    if (!reg) return { cancelledJobs: 0 };
 
-    await runner.query(
+    let downlineId: number | null = null;
+    if (reg.lead_id) {
+      const leadRes = await txRunner.query<{ assigned_downline_id: number | null }>(
+        'SELECT assigned_downline_id FROM leads WHERE id = $1 LIMIT 1',
+        [reg.lead_id]
+      );
+      downlineId = leadRes.rows[0]?.assigned_downline_id ?? null;
+
+      await txRunner.query(
+        `UPDATE leads
+         SET booking_status = CASE WHEN webinar_id = $2 THEN 'lead' ELSE booking_status END,
+             booking_cancelled_at = CASE WHEN webinar_id = $2 THEN NOW() ELSE booking_cancelled_at END,
+             nudge_cancelled_at = COALESCE(nudge_cancelled_at, NOW())
+         WHERE id = $1`,
+        [reg.lead_id, reg.webinar_id]
+      );
+    }
+
+    const cancelledJobs = await cancelBookingRemindersForLead(reg.lead_id ?? 0, reason, {
+      runner: txRunner,
+      webinarRegistrationId: reg.id,
+      webinarId: reg.webinar_id,
+      downlineId,
+    });
+
+    return { cancelledJobs };
+  };
+
+  if (isPgPoolLike(runner)) {
+    const regPhoneRes = await runner.query<{ reg_phone: string | null; lead_phone: string | null }>(
+      `SELECT wr.phone AS reg_phone, l.phone AS lead_phone
+       FROM webinar_registrations wr
+       LEFT JOIN leads l ON l.id = wr.lead_id
+       WHERE wr.id = $1 LIMIT 1`,
+      [input.registrationId]
+    );
+    const phones = [regPhoneRes.rows[0]?.reg_phone, regPhoneRes.rows[0]?.lead_phone];
+    if (phones.some((p) => Boolean(p))) {
+      return withOrderedPhoneLifecycleLocks(runner, phones, (tx) => execCancel(tx));
+    }
+  }
+  return execCancel(runner);
+}
+
+/**
+ * In-transaction Cal.id reschedule helper (caller MUST hold normalized-phone lock).
+ * Cancels superseded reminders, updates lead booking metadata, cancels nudges,
+ * and persists durable reschedule confirmation + reminder jobs in the same transaction.
+ */
+export async function applyCalIdRescheduleInTx(
+  input: {
+    lead: BookingNotificationLead;
+    downlineId: number | null;
+    calBookingUid: string | null;
+    newStartUtc: string;
+    newJoinUrl: string;
+    eventName?: string;
+    skipLeadRowUpdate?: boolean;
+  },
+  txRunner: QueryRunner,
+  options: {
+    checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
+    getNowMs?: () => number;
+    getEnv?: () => Record<string, string | undefined>;
+  } = {}
+): Promise<{
+  cancelledJobs: number;
+  persisted: PersistedPostBookingJobs;
+}> {
+  const nowMs = options.getNowMs ? options.getNowMs() : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const cancelledJobs = await cancelBookingRemindersForLead(input.lead.id, 'booking_rescheduled', {
+    runner: txRunner,
+  });
+
+  if (!input.skipLeadRowUpdate) {
+    await txRunner.query(
       `UPDATE leads
-       SET booking_status = CASE WHEN webinar_id = $2 THEN 'lead' ELSE booking_status END,
-           booking_cancelled_at = CASE WHEN webinar_id = $2 THEN NOW() ELSE booking_cancelled_at END,
-           nudge_cancelled_at = COALESCE(nudge_cancelled_at, NOW())
-       WHERE id = $1`,
-      [reg.lead_id, reg.webinar_id]
+       SET booking_status = 'booked',
+           cal_booking_uid = COALESCE(NULLIF($1::text, ''), cal_booking_uid),
+           appointment_start_at = $2::timestamptz,
+           appointment_join_url = COALESCE(NULLIF($3::text, ''), appointment_join_url),
+           booking_event_name = COALESCE(NULLIF($4::text, ''), booking_event_name),
+           booking_cancelled_at = NULL,
+           reminder_24h_sent = FALSE,
+           reminder_1h_sent = FALSE
+       WHERE id = $5`,
+      [
+        input.calBookingUid || '',
+        input.newStartUtc,
+        input.newJoinUrl,
+        input.eventName || 'Personal 1-on-1 Call',
+        input.lead.id,
+      ]
     );
   }
 
-  const cancelledJobs = await cancelBookingRemindersForLead(reg.lead_id ?? 0, reason, {
-    runner,
-    webinarRegistrationId: reg.id,
-    webinarId: reg.webinar_id,
-    downlineId,
-  });
+  const epochSec = Math.floor(Date.parse(input.newStartUtc) / 1000);
+  const persisted = await prepareAndPersistPostBookingJobs(
+    {
+      bookingType: 'cal_id',
+      lead: input.lead,
+      downlineId: input.downlineId,
+      eventName: input.eventName || 'Personal 1-on-1 Call',
+      eventStartUtc: input.newStartUtc,
+      leadJoinUrl: input.newJoinUrl,
+      dlJoinUrl: input.newJoinUrl,
+      bookingRef: `CAL-${input.calBookingUid || input.lead.id}`,
+      bookingKeySuffix: `cal:${input.calBookingUid || 'default'}:resched:${epochSec || nowIso}`,
+      isReschedule: true,
+    },
+    txRunner,
+    {
+      checkDownlineTelegramEligible: options.checkDownlineTelegramEligible,
+      getNowMs: options.getNowMs,
+      getEnv: options.getEnv,
+      lockAlreadyHeld: true,
+    }
+  );
 
-  return { cancelledJobs };
+  return { cancelledJobs, persisted };
 }
 
 export async function rescheduleCalIdBookingAndReminders(
@@ -1474,56 +2208,174 @@ export async function rescheduleCalIdBookingAndReminders(
   scheduledJobs: number;
 }> {
   const runner = deps.runner ?? getPool();
-  const getEnv = deps.getEnv ?? (() => process.env);
-  const whatsappEnabled = isWhatsAppLeadNotificationsEnabled(getEnv());
-  const nowMs = deps.getNowMs ? deps.getNowMs() : Date.now();
-  const nowIso = new Date(nowMs).toISOString();
+  const txOut = await withPhoneLifecycleLock(runner, input.lead.phone, (txRunner) =>
+    applyCalIdRescheduleInTx(input, txRunner, {
+      checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+      getNowMs: deps.getNowMs,
+      getEnv: deps.getEnv,
+    })
+  );
 
-  const cancelledJobs = await cancelBookingRemindersForLead(input.lead.id, 'booking_rescheduled', {
+  await dispatchPersistedPostBookingJobs(txOut.persisted, {
+    ...deps,
     runner,
   });
 
-  await runner.query(
-    `UPDATE leads
-     SET booking_status = 'booked',
-         cal_booking_uid = COALESCE(NULLIF($1::text, ''), cal_booking_uid),
-         appointment_start_at = $2::timestamptz,
-         appointment_join_url = COALESCE(NULLIF($3::text, ''), appointment_join_url),
-         booking_event_name = COALESCE(NULLIF($4::text, ''), booking_event_name),
-         booking_cancelled_at = NULL,
+  return {
+    cancelledJobs: txOut.cancelledJobs,
+    scheduledJobs: txOut.persisted.remindersScheduled,
+  };
+}
+
+/**
+ * In-transaction Webinar.gg reschedule helper (caller MUST hold normalized-phone lock).
+ * Cancels superseded reminders, updates webinar registration, cancels stale DL reminder
+ * when zero registrations remain at the old time, and persists durable reschedule
+ * confirmation + reminder jobs in the same transaction.
+ */
+export async function applyWebinarRescheduleInTx(
+  input: {
+    registrationId: number;
+    lead: BookingNotificationLead;
+    downlineId: number | null;
+    webinarId: string;
+    webinarTitle: string;
+    newStartUtc: string;
+    newLeadJoinUrl: string;
+    previousStartIso?: string | null;
+    bookingRef?: string;
+    skipIfUnchanged?: boolean;
+  },
+  txRunner: QueryRunner,
+  options: {
+    checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
+    getNowMs?: () => number;
+    getEnv?: () => Record<string, string | undefined>;
+  } = {}
+): Promise<{
+  skipped: boolean;
+  cancelledJobs: number;
+  persisted: PersistedPostBookingJobs | null;
+}> {
+  const parsedNewStartMs = Date.parse(input.newStartUtc);
+  if (!Number.isFinite(parsedNewStartMs)) {
+    return { skipped: true, cancelledJobs: 0, persisted: null };
+  }
+  const normalizedNewStartUtc = new Date(parsedNewStartMs).toISOString();
+  const newEpochSec = Math.floor(parsedNewStartMs / 1000);
+
+  let previousStartIso: string | null = null;
+  if (input.previousStartIso !== undefined) {
+    const parsedPrevMs = input.previousStartIso ? Date.parse(input.previousStartIso) : NaN;
+    previousStartIso = Number.isFinite(parsedPrevMs) ? new Date(parsedPrevMs).toISOString() : null;
+  } else {
+    const existingRegRes = await txRunner.query<{
+      status: string;
+      cancelled_at: string | Date | null;
+      webinar_start_utc: string | Date | null;
+    }>(
+      `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at, webinar_start_utc
+       FROM webinar_registrations WHERE id = $1 LIMIT 1`,
+      [input.registrationId]
+    );
+    const existingStart = existingRegRes.rows[0]?.webinar_start_utc;
+    const parsedPrevMs = existingStart ? new Date(existingStart).getTime() : NaN;
+    previousStartIso = Number.isFinite(parsedPrevMs) ? new Date(parsedPrevMs).toISOString() : null;
+  }
+
+  if (
+    input.skipIfUnchanged !== false &&
+    previousStartIso &&
+    previousStartIso === normalizedNewStartUtc
+  ) {
+    return { skipped: true, cancelledJobs: 0, persisted: null };
+  }
+
+  const dl = await loadActiveDownlineForNotification(input.downlineId, txRunner);
+
+  let cancelledJobs = await cancelBookingRemindersForLead(
+    input.lead.id,
+    'webinar_rescheduled',
+    {
+      runner: txRunner,
+      webinarRegistrationId: input.registrationId,
+      webinarId: input.webinarId,
+      downlineId: dl?.id ?? null,
+    }
+  );
+
+  await txRunner.query(
+    `UPDATE webinar_registrations
+     SET webinar_title = $2,
+         webinar_start_utc = $3::timestamptz,
+         webinar_url = $4,
+         status = 'confirmed',
+         cancelled_at = NULL,
          reminder_24h_sent = FALSE,
          reminder_1h_sent = FALSE
-     WHERE id = $5`,
-    [
-      input.calBookingUid || '',
-      input.newStartUtc,
-      input.newJoinUrl,
-      input.eventName || 'Personal 1-on-1 Call',
-      input.lead.id,
-    ]
+     WHERE id = $1`,
+    [input.registrationId, input.webinarTitle, normalizedNewStartUtc, input.newLeadJoinUrl]
   );
 
-  const epochSec = Math.floor(Date.parse(input.newStartUtc) / 1000);
-  const outcome = await handlePostBookingNotifications(
+  const prevEpochSec = previousStartIso ? Math.floor(Date.parse(previousStartIso) / 1000) : 0;
+  if (dl && prevEpochSec > 0 && prevEpochSec !== newEpochSec) {
+    const remainingAtOldStartRes = await txRunner.query<{ remaining_at_start: string | number }>(
+      `SELECT COUNT(DISTINCT wr.id)::int AS remaining_at_start
+       FROM webinar_registrations wr
+       INNER JOIN leads l ON l.id = wr.lead_id
+       WHERE wr.webinar_id = $1
+         AND COALESCE(wr.status, 'confirmed') = 'confirmed'
+         AND wr.cancelled_at IS NULL
+         AND wr.webinar_start_utc = $3::timestamptz
+         AND l.assigned_downline_id = $2
+         AND l.booking_cancelled_at IS NULL`,
+      [input.webinarId, dl.id, previousStartIso]
+    );
+    const remainingRow = remainingAtOldStartRes.rows[0];
+    if (remainingRow !== undefined && Number(remainingRow.remaining_at_start) === 0) {
+      const oldDlRes = await txRunner.query<{ id: number }>(
+        `UPDATE whatsapp_outbound_jobs
+         SET status = 'cancelled',
+             cancelled_at = COALESCE(cancelled_at, NOW()),
+             cancel_reason = COALESCE(cancel_reason, 'webinar_rescheduled'),
+             locked_at = NULL,
+             updated_at = NOW()
+         WHERE downline_id = $1
+           AND workflow = 'crestline_reminder_final_dl'
+           AND job_key = $2
+           AND status IN ('pending', 'failed_retryable', 'blocked_provider_unavailable')
+         RETURNING id`,
+        [dl.id, `crestline_reminder_final_dl:dl:${dl.id}:webinar:${input.webinarId}:${prevEpochSec}`]
+      );
+      cancelledJobs += oldDlRes.rowCount ?? oldDlRes.rows.length;
+    }
+  }
+
+  const persisted = await prepareAndPersistPostBookingJobs(
     {
-      bookingType: 'cal_id',
+      bookingType: 'webinar_gg',
       lead: input.lead,
       downlineId: input.downlineId,
-      eventName: input.eventName || 'Personal 1-on-1 Call',
-      eventStartUtc: input.newStartUtc,
-      leadJoinUrl: input.newJoinUrl,
-      dlJoinUrl: input.newJoinUrl,
-      bookingRef: `CAL-${input.calBookingUid || input.lead.id}`,
-      bookingKeySuffix: `cal:${input.calBookingUid || 'default'}:resched:${epochSec || nowIso}`,
+      eventName: input.webinarTitle,
+      eventStartUtc: normalizedNewStartUtc,
+      leadJoinUrl: input.newLeadJoinUrl,
+      dlJoinUrl: sanitizeDlWebinarJoinUrl(input.newLeadJoinUrl),
+      bookingRef: input.bookingRef || `WEB-${input.webinarId}-${input.registrationId}`,
+      bookingKeySuffix: `webinar:${input.webinarId}:resched:${newEpochSec}`,
+      webinarRegistrationId: input.registrationId,
+      webinarId: input.webinarId,
       isReschedule: true,
     },
-    deps
+    txRunner,
+    {
+      checkDownlineTelegramEligible: options.checkDownlineTelegramEligible,
+      getNowMs: options.getNowMs,
+      getEnv: options.getEnv,
+      lockAlreadyHeld: true,
+    }
   );
 
-  return {
-    cancelledJobs,
-    scheduledJobs: outcome.remindersScheduled,
-  };
+  return { skipped: false, cancelledJobs, persisted };
 }
 
 export async function rescheduleWebinarRegistrationAndReminders(
@@ -1547,44 +2399,16 @@ export async function rescheduleWebinarRegistrationAndReminders(
   leadConfirmed: boolean;
   dlConfirmed: boolean;
 }> {
-  const parsedNewStartMs = Date.parse(input.newStartUtc);
-  if (!Number.isFinite(parsedNewStartMs)) {
-    return {
-      skipped: true,
-      cancelledJobs: 0,
-      scheduledJobs: 0,
-      leadConfirmed: false,
-      dlConfirmed: false,
-    };
-  }
-  const normalizedNewStartUtc = new Date(parsedNewStartMs).toISOString();
-  const newEpochSec = Math.floor(parsedNewStartMs / 1000);
-
   const runner = deps.runner ?? getPool();
-  let previousStartIso: string | null = null;
-  if (input.previousStartIso !== undefined) {
-    const parsedPrevMs = input.previousStartIso ? Date.parse(input.previousStartIso) : NaN;
-    previousStartIso = Number.isFinite(parsedPrevMs) ? new Date(parsedPrevMs).toISOString() : null;
-  } else {
-    const existingRegRes = await runner.query<{
-      status: string;
-      cancelled_at: string | Date | null;
-      webinar_start_utc: string | Date | null;
-    }>(
-      `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at, webinar_start_utc
-       FROM webinar_registrations WHERE id = $1 LIMIT 1`,
-      [input.registrationId]
-    );
-    const existingStart = existingRegRes.rows[0]?.webinar_start_utc;
-    const parsedPrevMs = existingStart ? new Date(existingStart).getTime() : NaN;
-    previousStartIso = Number.isFinite(parsedPrevMs) ? new Date(parsedPrevMs).toISOString() : null;
-  }
+  const txOut = await withPhoneLifecycleLock(runner, input.lead.phone, (txRunner) =>
+    applyWebinarRescheduleInTx(input, txRunner, {
+      checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+      getNowMs: deps.getNowMs,
+      getEnv: deps.getEnv,
+    })
+  );
 
-  if (
-    input.skipIfUnchanged !== false &&
-    previousStartIso &&
-    previousStartIso === normalizedNewStartUtc
-  ) {
+  if (txOut.skipped || !txOut.persisted) {
     return {
       skipped: true,
       cancelledJobs: 0,
@@ -1594,92 +2418,17 @@ export async function rescheduleWebinarRegistrationAndReminders(
     };
   }
 
-  const dl = await loadActiveDownlineForNotification(input.downlineId, runner);
-
-  let cancelledJobs = await cancelBookingRemindersForLead(
-    input.lead.id,
-    'webinar_rescheduled',
-    {
-      runner,
-      webinarRegistrationId: input.registrationId,
-      webinarId: input.webinarId,
-      downlineId: dl?.id ?? null,
-    }
-  );
-
-  await runner.query(
-    `UPDATE webinar_registrations
-     SET webinar_title = $2,
-         webinar_start_utc = $3::timestamptz,
-         webinar_url = $4,
-         status = 'confirmed',
-         cancelled_at = NULL,
-         reminder_24h_sent = FALSE,
-         reminder_1h_sent = FALSE
-     WHERE id = $1`,
-    [input.registrationId, input.webinarTitle, normalizedNewStartUtc, input.newLeadJoinUrl]
-  );
-
-  // If the DL had a T-60m reminder for the previous start time and zero confirmed
-  // registrations remain at that old start time, cancel the superseded DL reminder.
-  const prevEpochSec = previousStartIso ? Math.floor(Date.parse(previousStartIso) / 1000) : 0;
-  if (dl && prevEpochSec > 0 && prevEpochSec !== newEpochSec) {
-    const remainingAtOldStartRes = await runner.query<{ remaining_at_start: string | number }>(
-      `SELECT COUNT(DISTINCT wr.id)::int AS remaining_at_start
-       FROM webinar_registrations wr
-       INNER JOIN leads l ON l.id = wr.lead_id
-       WHERE wr.webinar_id = $1
-         AND COALESCE(wr.status, 'confirmed') = 'confirmed'
-         AND wr.cancelled_at IS NULL
-         AND wr.webinar_start_utc = $3::timestamptz
-         AND l.assigned_downline_id = $2
-         AND l.booking_cancelled_at IS NULL`,
-      [input.webinarId, dl.id, previousStartIso]
-    );
-    const remainingRow = remainingAtOldStartRes.rows[0];
-    if (remainingRow !== undefined && Number(remainingRow.remaining_at_start) === 0) {
-      const oldDlRes = await runner.query<{ id: number }>(
-        `UPDATE whatsapp_outbound_jobs
-         SET status = 'cancelled',
-             cancelled_at = COALESCE(cancelled_at, NOW()),
-             cancel_reason = COALESCE(cancel_reason, 'webinar_rescheduled'),
-             locked_at = NULL,
-             updated_at = NOW()
-         WHERE downline_id = $1
-           AND workflow = 'crestline_reminder_final_dl'
-           AND job_key = $2
-           AND status IN ('pending', 'failed_retryable', 'blocked_provider_unavailable')
-         RETURNING id`,
-        [dl.id, `crestline_reminder_final_dl:dl:${dl.id}:webinar:${input.webinarId}:${prevEpochSec}`]
-      );
-      cancelledJobs += oldDlRes.rowCount ?? oldDlRes.rows.length;
-    }
-  }
-
-  const outcome = await handlePostBookingNotifications(
-    {
-      bookingType: 'webinar_gg',
-      lead: input.lead,
-      downlineId: input.downlineId,
-      eventName: input.webinarTitle,
-      eventStartUtc: normalizedNewStartUtc,
-      leadJoinUrl: input.newLeadJoinUrl,
-      dlJoinUrl: sanitizeDlWebinarJoinUrl(input.newLeadJoinUrl),
-      bookingRef: input.bookingRef || `WEB-${input.webinarId}-${input.registrationId}`,
-      bookingKeySuffix: `webinar:${input.webinarId}:resched:${newEpochSec}`,
-      webinarRegistrationId: input.registrationId,
-      webinarId: input.webinarId,
-      isReschedule: true,
-    },
-    deps
-  );
+  const dispatched = await dispatchPersistedPostBookingJobs(txOut.persisted, {
+    ...deps,
+    runner,
+  });
 
   return {
     skipped: false,
-    cancelledJobs,
-    scheduledJobs: outcome.remindersScheduled,
-    leadConfirmed: outcome.leadConfirmed,
-    dlConfirmed: outcome.dlConfirmed,
+    cancelledJobs: txOut.cancelledJobs,
+    scheduledJobs: txOut.persisted.remindersScheduled,
+    leadConfirmed: dispatched.leadConfirmed,
+    dlConfirmed: dispatched.dlConfirmed,
   };
 }
 

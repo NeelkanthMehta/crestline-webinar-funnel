@@ -247,7 +247,7 @@ export async function schedulePendingOutboundJob<W extends NotificationWorkflowI
   const destinationRef = input.destinationRef ? input.destinationRef.trim().slice(0, 128) : null;
   const recipientName = (input.recipientName || '').trim().slice(0, 120);
   const maxAttempts = Math.max(1, Math.min(10, Math.trunc(input.maxAttempts ?? 5)));
-  const scheduledIso = toIsoOrNull(input.scheduledFor) || new Date().toISOString();
+  const scheduledIso = toIsoOrNull(input.scheduledFor);
   const expiresIso = toIsoOrNull(input.expiresAt);
   const payload: WhatsAppOutboundJobPayload = {
     variables: { ...(input.variables as Record<string, unknown>) },
@@ -264,7 +264,7 @@ export async function schedulePendingOutboundJob<W extends NotificationWorkflowI
     ) VALUES (
       $1, $2, $3, $4, $5, $6, $7, $8,
       $9, $10, $11, $12::jsonb, 'pending', 0, $13,
-      $14::timestamptz, $15::timestamptz, $14::timestamptz, NOW()
+      COALESCE($14::timestamptz, NOW()), $15::timestamptz, COALESCE($14::timestamptz, NOW()), NOW()
     )
     ON CONFLICT (job_key) DO NOTHING
     RETURNING *`,
@@ -808,6 +808,134 @@ export async function executeClaimedOutboundJob(
     finalStatus: finalized.finalStatus,
     flagSynced: finalized.flagSynced,
     result,
+  };
+}
+
+export type PreClaimJobDecision =
+  | { action: 'dispatch' }
+  | { action: 'cancel'; reason: string; status: 'cancelled' | 'suppressed' }
+  | {
+      action: 'block_unavailable';
+      reason: string;
+      message: string;
+      provider: 'telegram' | 'wanotifier';
+    }
+  | { action: 'defer' };
+
+/**
+ * Dispatches an ALREADY-PERSISTED durable outbox job by its database ID.
+ * - Never creates a second job row.
+ * - Optionally runs live pre-claim eligibility validation (recipient opt-out/consent,
+ *   erasure, booking cancellation, DL Telegram identity, global kill switches).
+ * - Uses the atomic `claimExistingDueJob()` guard so immediate post-commit dispatch
+ *   racing against cron produces at most one claim and one provider invocation.
+ */
+export async function dispatchPersistedOutboundJobById(
+  jobId: number,
+  deps: WhatsAppJobsDeps & {
+    beforeClaimCheck?: (
+      job: WhatsAppOutboundJobRow,
+      runner: QueryRunner
+    ) => Promise<PreClaimJobDecision>;
+  } = {}
+): Promise<{
+  claimed: boolean;
+  attempts?: number;
+  finalStatus?: OutboundJobStatus;
+  flagSynced?: boolean;
+  result?: WhatsAppSendResult;
+}> {
+  const runner = deps.runner ?? getPool();
+  const env = (deps.getEnv ?? (() => process.env))();
+  const nowMs = deps.getNowMs ? deps.getNowMs() : Date.now();
+
+  const existingRes = await runner.query<WhatsAppOutboundJobRow>(
+    'SELECT * FROM whatsapp_outbound_jobs WHERE id = $1 LIMIT 1',
+    [jobId]
+  );
+  const candidate = existingRes.rows[0];
+  if (!candidate) {
+    return { claimed: false };
+  }
+  if (candidate.status !== 'pending' && candidate.status !== 'failed_retryable') {
+    return { claimed: false, finalStatus: candidate.status };
+  }
+
+  if (candidate.expires_at) {
+    const expiresMs = new Date(candidate.expires_at).getTime();
+    if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+      const cancelled = await cancelOutboundJobById(
+        candidate.id,
+        'expired_before_dispatch',
+        runner,
+        'cancelled'
+      );
+      return {
+        claimed: false,
+        finalStatus: cancelled ? 'cancelled' : candidate.status,
+      };
+    }
+  }
+
+  if (deps.beforeClaimCheck) {
+    const decision = await deps.beforeClaimCheck(candidate, runner);
+    if (decision.action === 'cancel') {
+      const changed = await cancelOutboundJobById(
+        candidate.id,
+        decision.reason,
+        runner,
+        decision.status
+      );
+      return {
+        claimed: false,
+        finalStatus: changed ? decision.status : candidate.status,
+      };
+    }
+    if (decision.action === 'block_unavailable') {
+      const changed = await markOutboundJobBlockedUnavailable(
+        candidate.id,
+        decision.reason,
+        decision.message,
+        runner,
+        decision.provider
+      );
+      return {
+        claimed: false,
+        finalStatus: changed ? 'blocked_provider_unavailable' : candidate.status,
+      };
+    }
+    if (decision.action === 'defer') {
+      return { claimed: false, finalStatus: candidate.status };
+    }
+  }
+
+  const isTelegramJob =
+    candidate.channel === 'telegram' || isDownlineTelegramWorkflowId(candidate.workflow);
+  if (!isTelegramJob && !isWhatsAppLeadNotificationsEnabled(env)) {
+    const changed = await markOutboundJobBlockedUnavailable(
+      candidate.id,
+      WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+      WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE,
+      runner,
+      'wanotifier'
+    );
+    return {
+      claimed: false,
+      finalStatus: changed ? 'blocked_provider_unavailable' : candidate.status,
+    };
+  }
+
+  const claimedJob = await claimExistingDueJob(candidate.id, runner);
+  if (!claimedJob) {
+    return { claimed: false };
+  }
+  const executed = await executeClaimedOutboundJob(claimedJob, deps);
+  return {
+    claimed: true,
+    attempts: claimedJob.attempts,
+    finalStatus: executed.finalStatus,
+    flagSynced: executed.flagSynced,
+    result: executed.result,
   };
 }
 

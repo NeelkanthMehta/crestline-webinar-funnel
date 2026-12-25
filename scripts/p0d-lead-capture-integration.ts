@@ -18,12 +18,16 @@ import {
   WHATSAPP_CONSENT_TEXT,
   WHATSAPP_CONSENT_VERSION,
 } from '../server/db.ts';
-import { createLeadCaptureHandler } from '../server/leadCapture.ts';
+import {
+  createLeadCaptureHandler,
+  type LeadCaptureTxMetrics,
+} from '../server/leadCapture.ts';
 import {
   enqueueAndDispatchWhatsAppJob,
   type TelegramSendRequest,
 } from '../server/notificationJobs.ts';
 import {
+  acquirePhoneLifecycleLock,
   buildActiveCalBookingSql,
   buildActiveWebinarRegistrationSql,
   buildNormalizedPhoneSql,
@@ -34,6 +38,7 @@ import {
   NUDGE_WORKFLOWS,
   scheduleLeadNudgeSequence,
 } from '../server/notificationScheduler.ts';
+import { createRegisterWebinarHandler } from '../server/webinar.ts';
 import {
   assertP0dIntegrationWriteAuthorized,
   createP0dAuthorizedClient,
@@ -45,7 +50,10 @@ import {
   redactP0dSecrets,
   validateP0dDatabaseConfig,
 } from '../server/p0dIntegrationRunner.ts';
-import { EXPECTED_APPLICATION_TABLE_NAMES } from '../server/p0dSchemaExpectations.ts';
+import {
+  assertP0dBaselinePassed,
+  verifyP0dDatabaseBaseline,
+} from '../server/p0dAuditBaseline.ts';
 import type { WhatsAppSendResult } from '../server/whatsapp.ts';
 
 /**
@@ -113,6 +121,7 @@ interface CheckResult {
 interface MockHttpOutcome {
   statusCode: number;
   body: Record<string, unknown> | null;
+  headers: Record<string, string>;
 }
 
 function createMockReqRes(body: Record<string, unknown>): {
@@ -122,11 +131,16 @@ function createMockReqRes(body: Record<string, unknown>): {
 } {
   let statusCode = 200;
   let respBody: Record<string, unknown> | null = null;
+  const headers: Record<string, string> = {};
   const req = {
     body,
     headers: { 'user-agent': 'Mozilla/5.0 P0D3-Integration-Test' },
   } as unknown as Request;
   const res = {
+    setHeader(name: string, value: unknown) {
+      headers[name.toLowerCase()] = String(value);
+      return res;
+    },
     status(code: number) {
       statusCode = code;
       return res;
@@ -136,7 +150,7 @@ function createMockReqRes(body: Record<string, unknown>): {
       return res;
     },
   } as unknown as Response;
-  return { req, res, getOutcome: () => ({ statusCode, body: respBody }) };
+  return { req, res, getOutcome: () => ({ statusCode, body: respBody, headers }) };
 }
 
 function createBarrier(count: number): { wait: () => Promise<void> } {
@@ -314,12 +328,14 @@ function buildLeadHarness(
     recordConsentOverride?: typeof recordLeadConsentAtCapture;
     onDlAlert?: (req: TelegramSendRequest) => void;
     beforeTxCommitBarrier?: () => Promise<void>;
+    beforeNudgeSchedule?: (leadId: number) => Promise<void>;
     whatsappEnabled?: boolean;
     dlTelegramAllowed?: boolean;
   } = {}
 ) {
   const pendingBg: Array<Promise<unknown>> = [];
   const dlAlerts: Array<{ downlineId: number | null; leadId: number | null; jobKey: string | null }> = [];
+  const txMetrics: LeadCaptureTxMetrics[] = [];
   const waEnabled = opts.whatsappEnabled ?? true;
   const dlAllowed = opts.dlTelegramAllowed ?? true;
 
@@ -337,13 +353,19 @@ function buildLeadHarness(
         }
         return runPoolTx(pool, (client) => fn(client));
       }),
-    scheduleNudges: (lead) => {
-      const p = scheduleLeadNudgeSequence(lead, {
-        runner: pool,
+    scheduleNudges: async (lead, schedOpts) => {
+      if (opts.beforeNudgeSchedule) {
+        await opts.beforeNudgeSchedule(lead.id);
+      }
+      return scheduleLeadNudgeSequence(lead, {
+        runner: schedOpts?.runner ?? pool,
+        lockAlreadyHeld: schedOpts?.lockAlreadyHeld,
+        useBatchInsert: schedOpts?.useBatchInsert,
         env: { WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: waEnabled ? 'true' : 'false' },
       });
-      pendingBg.push(p);
-      return p;
+    },
+    onMetrics: (m) => {
+      txMetrics.push(m);
     },
     checkDownlineTelegramEligible: async () =>
       dlAllowed
@@ -409,7 +431,28 @@ function buildLeadHarness(
     await Promise.allSettled(pendingBg);
   };
 
-  return { handler, submit, submitRaw, flushBg, dlAlerts };
+  return { handler, submit, submitRaw, flushBg, dlAlerts, txMetrics };
+}
+
+function summarizeMetrics(metrics: LeadCaptureTxMetrics[]) {
+  if (metrics.length === 0) return {};
+  const avg = (arr: number[]) =>
+    arr.length === 0 ? 0 : Math.round(arr.reduce((a, b) => a + b, 0) / arr.length);
+  const okMetrics = metrics.filter((m) => m.sqlState === null);
+  return {
+    totalRecorded: metrics.length,
+    fastPathCount: metrics.filter((m) => m.usedFastPath).length,
+    lockTimeout55p03Count: metrics.filter((m) => m.sqlState === '55P03').length,
+    avgQueriesInTx: avg(okMetrics.map((m) => m.queriesInTx)),
+    minQueriesInTx: okMetrics.length ? Math.min(...okMetrics.map((m) => m.queriesInTx)) : 0,
+    maxQueriesInTx: okMetrics.length ? Math.max(...okMetrics.map((m) => m.queriesInTx)) : 0,
+    avgLockWaitMs: avg(okMetrics.map((m) => m.lockWaitMs)),
+    maxLockWaitMs: okMetrics.length ? Math.max(...okMetrics.map((m) => m.lockWaitMs)) : 0,
+    avgLockHoldMs: avg(okMetrics.map((m) => m.lockHoldMs)),
+    maxLockHoldMs: okMetrics.length ? Math.max(...okMetrics.map((m) => m.lockHoldMs)) : 0,
+    avgTxDurationMs: avg(okMetrics.map((m) => m.txDurationMs)),
+    maxTxDurationMs: okMetrics.length ? Math.max(...okMetrics.map((m) => m.txDurationMs)) : 0,
+  };
 }
 
 async function queryCountByLeadIds(
@@ -589,40 +632,39 @@ async function main() {
     const start = performance.now();
     try {
       const outcome = await fn();
+      const durationMs = Math.round(performance.now() - start);
+      process.stderr.write(
+        `[P0-D.3] ${outcome.passed ? 'PASS' : 'FAIL'} ${id} (${durationMs}ms)\n`
+      );
       results.push({
         id,
         title,
         passed: outcome.passed,
-        durationMs: Math.round(performance.now() - start),
+        durationMs,
         detail: outcome.detail,
       });
     } catch (err) {
+      const durationMs = Math.round(performance.now() - start);
+      const errMsg = redactP0dSecrets(err instanceof Error ? err.message : String(err), rawUrl);
+      process.stderr.write(`[P0-D.3] ERROR ${id} (${durationMs}ms): ${errMsg}\n`);
       results.push({
         id,
         title,
         passed: false,
-        durationMs: Math.round(performance.now() - start),
+        durationMs,
         detail: {},
-        error: redactP0dSecrets(err instanceof Error ? err.message : String(err), rawUrl),
+        error: errMsg,
       });
     }
   };
 
   try {
-    // Check baseline: confirm all 23 tables start empty before inserting fixtures.
-    const preNonEmpty: Array<{ table: string; rowCount: number }> = [];
-    for (const table of EXPECTED_APPLICATION_TABLE_NAMES) {
-      const cnt = await observerPool.query<{ c: string }>(
-        `SELECT COUNT(*)::text AS c FROM "public"."${table}"`
-      );
-      const n = Number(cnt.rows[0]?.c ?? 0);
-      if (n > 0) preNonEmpty.push({ table, rowCount: n });
-    }
-    if (preNonEmpty.length > 0) {
-      throw new Error(
-        `Pre-flight failed: database is not empty (${JSON.stringify(preNonEmpty)}). Refusing to run.`
-      );
-    }
+    // Check baseline: confirm all 22 non-audit tables are empty and audit rows match Option C manifest.
+    const preBaseline = await verifyP0dDatabaseBaseline(observerPool, {
+      phase: 'preflight',
+      identity,
+    });
+    assertP0dBaselinePassed(preBaseline);
 
     // Track whether app_meta.last_assigned_slot existed before test
     const preMeta = await observerPool.query(
@@ -787,11 +829,28 @@ async function main() {
         await h.flushBg();
 
         const succeeded = outcomes.filter((o) => o.ok).map((o) => o.r!);
-        const lockTimeouts = outcomes.filter((o) => !o.ok && o.code === '55P03').length;
+        const thrownLockTimeouts = outcomes.filter((o) => !o.ok && o.code === '55P03').length;
+        const retryable503Responses = succeeded.filter((r) => r.statusCode === 503);
+        const retryable503Count = retryable503Responses.length;
+        const generic500Count = succeeded.filter((r) => r.statusCode >= 500 && r.statusCode !== 503).length;
         const otherErrors = outcomes.filter((o) => !o.ok && o.code !== '55P03').map((o) => o.code);
-        const leadIds = new Set(succeeded.map((r) => r.body?.lead_id));
         const createdCount = succeeded.filter((r) => r.statusCode === 201 && r.body?.deduplicated === false).length;
         const dedupCount = succeeded.filter((r) => r.statusCode === 200 && r.body?.deduplicated === true).length;
+        const leadIds = new Set(
+          succeeded.filter((r) => r.statusCode === 200 || r.statusCode === 201).map((r) => r.body?.lead_id)
+        );
+
+        // Retry each controlled 503 once to confirm safe recovery without duplicate side effects.
+        let postRetryDedupCount = 0;
+        for (let i = 0; i < retryable503Count; i += 1) {
+          const retryRes = await h.submit(
+            makeLeadBody({ session_id: sid, whatsapp_phone: ph.phone, sponsor_id: dlA.sponsor_code })
+          );
+          if (retryRes.statusCode === 200 && retryRes.body?.deduplicated === true && leadIds.has(retryRes.body?.lead_id)) {
+            postRetryDedupCount += 1;
+          }
+        }
+
         const leadsRes = await observerPool.query<{ id: number }>(
           `SELECT id FROM leads WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = $1`,
           [ph.phoneKey]
@@ -800,11 +859,15 @@ async function main() {
         const nudgeJobs = jobs.filter((j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow));
         const dlAlertJobs = jobs.filter((j) => j.workflow === 'downline_lead_alert');
 
+        // Original L3 objective strictly preserved: all 6 initial submissions succeed (1x201 + 5x200),
+        // zero 503/55P03/500 errors. Do NOT redefine L3 as passing on 503.
         return {
           passed:
             createdCount === 1 &&
             dedupCount === concurrency - 1 &&
-            lockTimeouts === 0 &&
+            retryable503Count === 0 &&
+            thrownLockTimeouts === 0 &&
+            generic500Count === 0 &&
             otherErrors.length === 0 &&
             leadIds.size === 1 &&
             leadsRes.rows.length === 1 &&
@@ -812,9 +875,14 @@ async function main() {
             dlAlertJobs.length === 1,
           detail: {
             concurrency,
-            createdCount,
-            dedupCount,
-            lockTimeout55p03Count: lockTimeouts,
+            created201Count: createdCount,
+            dedup200Count: dedupCount,
+            retryable503Count,
+            retryable503Codes: retryable503Responses.map((r) => r.body?.code),
+            retryAfterHeaders: retryable503Responses.map((r) => r.headers['retry-after']),
+            postRetryDedup200Count: postRetryDedupCount,
+            thrown55p03Count: thrownLockTimeouts,
+            generic500Count,
             otherErrors,
             maxElapsedMs: Math.max(...outcomes.map((o) => o.elapsedMs)),
             minElapsedMs: Math.min(...outcomes.map((o) => o.elapsedMs)),
@@ -822,9 +890,13 @@ async function main() {
             leadRowCount: leadsRes.rows.length,
             nudgeJobCount: nudgeJobs.length,
             dlAlertJobCount: dlAlertJobs.length,
-            integrityPreservedDespiteTimeouts:
+            metricsSummary: summarizeMetrics(h.txMetrics),
+            safeRecoveryAchieved:
               otherErrors.length === 0 &&
+              generic500Count === 0 &&
+              thrownLockTimeouts === 0 &&
               createdCount === 1 &&
+              postRetryDedupCount === retryable503Count &&
               leadIds.size === 1 &&
               leadsRes.rows.length === 1 &&
               nudgeJobs.length === 3 &&
@@ -2238,14 +2310,17 @@ async function main() {
         const r1 = await h.submit(makeLeadBody({ session_id: nextSynthSession('C5'), whatsapp_phone: ph.phone, whatsapp_opt_in: true }));
         const leadId = r1.body?.lead_id as number;
 
-        // Add unresolved 131049 marketing rejection
+        // Add unresolved 131049 marketing rejection and mark lead booked as booking tx would
         await mainPool.query(
           `UPDATE whatsapp_outbound_jobs SET status='dead_letter', last_error_code='131049'
            WHERE lead_id = $1 AND workflow = 'crestline_nudge_01_gentle'`,
           [leadId]
         );
-
         const futureIso = new Date(Date.now() + 2 * 86_400_000).toISOString();
+        await mainPool.query(
+          `UPDATE leads SET booking_status='booked', booked_at=NOW()::text, appointment_start_at=$2::timestamptz, cal_booking_uid=$3 WHERE id = $1`,
+          [leadId, futureIso, `p0d3_c5_${RUN_ID}`]
+        );
         const notif = await handlePostBookingNotifications(
           {
             bookingType: 'cal_id',
@@ -2368,7 +2443,7 @@ async function main() {
 
     await recordCheck(
       'K2_lock_timeout_3000ms_sqlstate_55p03_and_recovery',
-      'Configured 3000ms lock_timeout raises SQLSTATE 55P03, rolls back cleanly & subsequent submission succeeds',
+      'Configured 3000ms lock_timeout maps SQLSTATE 55P03 to retryable HTTP 503 with rollback & recovery',
       async () => {
         const ph = nextSynthPhone('K2');
         trackPhone(tracker, ph.phoneKey);
@@ -2384,15 +2459,13 @@ async function main() {
 
           const h = buildLeadHarness(mainPool, tracker);
           const start = performance.now();
-          let caughtCode: string | null = null;
-          let caughtMsg = '';
-          try {
-            await h.submitRaw(makeLeadBody({ session_id: sid, whatsapp_phone: ph.phone }));
-          } catch (err) {
-            caughtCode = extractSqlState(err);
-            caughtMsg = err instanceof Error ? err.message : String(err);
-          }
+          const contended = await h.submitRaw(makeLeadBody({ session_id: sid, whatsapp_phone: ph.phone }));
           const elapsedMs = Math.round(performance.now() - start);
+          const observedSqlState = h.txMetrics[0]?.sqlState ?? null;
+          const sanitizedBodyText = JSON.stringify(contended.body || {});
+          const leaksInternals = /SELECT |INSERT |UPDATE |postgres|neondb|password|ep-|55P03/i.test(
+            sanitizedBodyText
+          );
 
           // Verify zero partial rows after timeout rollback
           const leadsCnt = Number(
@@ -2415,7 +2488,13 @@ async function main() {
 
           return {
             passed:
-              caughtCode === '55P03' &&
+              observedSqlState === '55P03' &&
+              contended.statusCode === 503 &&
+              contended.headers['retry-after'] === '2' &&
+              contended.body?.ok === false &&
+              contended.body?.code === 'TEMPORARY_LOCK_CONTENTION' &&
+              contended.body?.retryable === true &&
+              !leaksInternals &&
               elapsedMs >= 2500 &&
               elapsedMs <= 6000 &&
               leadsCnt === 0 &&
@@ -2424,9 +2503,15 @@ async function main() {
               consentCnt === 0 &&
               rHealthy.statusCode === 201,
             detail: {
-              sqlState: caughtCode,
+              assertionUpdateNote:
+                'Updated per D-2: raw thrown SQLSTATE 55P03 is now converted after rollback into controlled HTTP 503 with Retry-After: 2 and stable code TEMPORARY_LOCK_CONTENTION.',
+              observedSqlState,
+              httpStatus: contended.statusCode,
+              retryAfter: contended.headers['retry-after'],
+              code: contended.body?.code,
+              retryable: contended.body?.retryable,
+              leaksInternals,
               elapsedMs,
-              messageSample: caughtMsg.slice(0, 120),
               partialLeads: leadsCnt,
               partialSessions: sessCnt,
               partialTelemetry: telCnt,
@@ -2637,6 +2722,608 @@ async function main() {
         };
       }
     );
+
+    // =========================================================================
+    // GROUP 7: P0-D.3.1 Targeted Concurrency Regression Tests (D-1 & D-2)
+    // =========================================================================
+
+    await recordCheck(
+      'D1_A_webinar_booking_commits_before_nudge_scheduling',
+      'D-1 (A): Webinar booking committed before nudge scheduling prevents any pending/failed_retryable nudges',
+      async () => {
+        const ph = nextSynthPhone('D1A');
+        trackPhone(tracker, ph.phoneKey);
+        const sid = nextSynthSession('D1A');
+        const h = buildLeadHarness(mainPool, tracker);
+        const r1 = await h.submit(makeLeadBody({ session_id: sid, whatsapp_phone: ph.phone, sponsor_id: dlA.sponsor_code, whatsapp_opt_in: true }));
+        const leadId = r1.body?.lead_id as number;
+        const wid = `p0d31_d1a_${RUN_ID}`;
+        const futureIso = new Date(Date.now() + 2 * 86_400_000).toISOString();
+
+        // Commit webinar booking + atomic nudge cancel on bookingPool FIRST
+        await runPoolTx(bookingPool, async (client) => {
+          const phoneKey = await acquirePhoneLifecycleLock(client, ph.phone);
+          await client.query(
+            `UPDATE leads SET booking_status='booked', booked_at=NOW()::text, webinar_id=$2 WHERE id=$1`,
+            [leadId, wid]
+          );
+          const wr = await client.query<{ id: number }>(
+            `INSERT INTO webinar_registrations (lead_id, session_id, webinar_id, webinar_title, webinar_start_utc, webinar_url, email, phone, full_name, status)
+             VALUES ($1,$2,$3,'Synth D1A',$4::timestamptz,'https://example.invalid','d1a@synth.test',$5,'Synth','confirmed') RETURNING id`,
+            [leadId, sid, wid, futureIso, ph.phone]
+          );
+          trackWebinarReg(tracker, wr.rows[0].id);
+          await cancelPendingLeadNudges(leadId, 'booking_confirmed', client, phoneKey, { lockAlreadyHeld: true });
+        });
+
+        // Now run standalone nudge scheduling for a sibling open lead on the same phone
+        const sibRes = await mainPool.query<{ id: number }>(
+          `INSERT INTO leads (session_id, name, age, age_bracket, sex, location, city_tier, phone,
+             ref_id, utm_source, utm_campaign, utm_content, booking_status, created_at,
+             whatsapp_opt_in, whatsapp_opt_out, whatsapp_suppressed, nudge_anchor_at)
+           VALUES ($1,'Synth D1A Sib',30,'25-34','Male','Mumbai','Tier 1',$2,
+             'DIRECT','p0d31','t','t','lead',NOW()::text,TRUE,FALSE,FALSE,NOW())
+           RETURNING id`,
+          [nextSynthSession('D1A_sib'), ph.phone]
+        );
+        const sibId = sibRes.rows[0].id;
+        trackLead(tracker, sibId);
+
+        const insertedCount = await scheduleLeadNudgeSequence(
+          { id: sibId, name: 'Synth D1A Sib', phone: ph.phone, anchorAt: new Date(), whatsappOptIn: true },
+          { runner: mainPool, env: { WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' } }
+        );
+
+        const jobs = await getJobsForPhone(observerPool, ph.phoneKey);
+        const activeNudges = jobs.filter(
+          (j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) &&
+                 (j.status === 'pending' || j.status === 'failed_retryable')
+        );
+
+        return {
+          passed: insertedCount === 0 && activeNudges.length === 0,
+          detail: {
+            insertedAfterBooking: insertedCount,
+            activePendingOrRetryableNudges: activeNudges.length,
+          },
+        };
+      }
+    );
+
+    await recordCheck(
+      'D1_B_nudge_scheduling_commits_before_webinar_booking',
+      'D-1 (B): Nudge scheduling committed before webinar booking leaves 0 pending/failed_retryable nudges',
+      async () => {
+        const ph = nextSynthPhone('D1B');
+        trackPhone(tracker, ph.phoneKey);
+        const sid1 = nextSynthSession('D1B_1');
+        const h = buildLeadHarness(mainPool, tracker);
+        const r1 = await h.submit(makeLeadBody({ session_id: sid1, whatsapp_phone: ph.phone, sponsor_id: dlA.sponsor_code }));
+        const leadId = r1.body?.lead_id as number;
+        const wid = `p0d31_d1b_${RUN_ID}`;
+        const futureIso = new Date(Date.now() + 2 * 86_400_000).toISOString();
+
+        // Confirm 3 pending nudges committed first
+        const preJobs = (await getJobsForPhone(observerPool, ph.phoneKey)).filter(
+          (j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) && j.status === 'pending'
+        );
+
+        // Now webinar booking commits under the phone lock and cancels atomically
+        await runPoolTx(bookingPool, async (client) => {
+          const phoneKey = await acquirePhoneLifecycleLock(client, ph.phone);
+          await client.query(
+            `UPDATE leads SET booking_status='booked', booked_at=NOW()::text, webinar_id=$2 WHERE id=$1`,
+            [leadId, wid]
+          );
+          const wr = await client.query<{ id: number }>(
+            `INSERT INTO webinar_registrations (lead_id, session_id, webinar_id, webinar_title, webinar_start_utc, webinar_url, email, phone, full_name, status)
+             VALUES ($1,$2,$3,'Synth D1B',$4::timestamptz,'https://example.invalid','d1b@synth.test',$5,'Synth','confirmed') RETURNING id`,
+            [leadId, sid1, wid, futureIso, ph.phone]
+          );
+          trackWebinarReg(tracker, wr.rows[0].id);
+          await cancelPendingLeadNudges(leadId, 'booking_confirmed', client, phoneKey, { lockAlreadyHeld: true });
+        });
+
+        const postJobs = await getJobsForPhone(observerPool, ph.phoneKey);
+        const activeNudges = postJobs.filter(
+          (j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) &&
+                 (j.status === 'pending' || j.status === 'failed_retryable')
+        );
+        const cancelledNudges = postJobs.filter(
+          (j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) && j.status === 'cancelled'
+        );
+
+        return {
+          passed: preJobs.length === 3 && activeNudges.length === 0 && cancelledNudges.length === 3,
+          detail: {
+            preCommittedPending: preJobs.length,
+            postActivePendingOrRetryable: activeNudges.length,
+            postCancelledCount: cancelledNudges.length,
+          },
+        };
+      }
+    );
+
+    await recordCheck(
+      'D1_C_booking_commits_between_eligibility_check_and_nudge_insert',
+      'D-1 (C): Webinar booking committed between lead capture SELECT and atomic nudge INSERT blocks stale pending jobs',
+      async () => {
+        // Commit a confirmed webinar_registrations row on bookingPool (deliberately bypassing
+        // the phone advisory lock to simulate an external writer) right AFTER lead capture's
+        // eligibility SELECT + lead INSERT and BEFORE the atomic SQL INSERT ... SELECT ... WHERE.
+        const ph = nextSynthPhone('D1C');
+        trackPhone(tracker, ph.phoneKey);
+        const sid = nextSynthSession('D1C_1');
+        const wid = `p0d31_d1c_${RUN_ID}`;
+        const futureIso = new Date(Date.now() + 2 * 86_400_000).toISOString();
+
+        let injectedPhoneBooking = false;
+        const interleavedHarness = buildLeadHarness(mainPool, tracker, {
+          beforeNudgeSchedule: async () => {
+            if (injectedPhoneBooking) return;
+            injectedPhoneBooking = true;
+            const wr = await bookingPool.query<{ id: number }>(
+              `INSERT INTO webinar_registrations (lead_id, session_id, webinar_id, webinar_title, webinar_start_utc, webinar_url, email, phone, full_name, status)
+               VALUES (NULL,$1,$2,'Synth D1C Phone',$3::timestamptz,'https://example.invalid','d1c@synth.test',$4,'Synth','confirmed') RETURNING id`,
+              [sid, wid, futureIso, ph.phone]
+            );
+            trackWebinarReg(tracker, wr.rows[0].id);
+          },
+        });
+
+        const r1 = await interleavedHarness.submit(
+          makeLeadBody({ session_id: sid, whatsapp_phone: ph.phone, whatsapp_opt_in: true })
+        );
+        const jobs = await getJobsForPhone(observerPool, ph.phoneKey);
+        const activeNudges = jobs.filter(
+          (j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) &&
+                 (j.status === 'pending' || j.status === 'failed_retryable')
+        );
+
+        return {
+          passed: injectedPhoneBooking && r1.statusCode === 201 && activeNudges.length === 0,
+          detail: {
+            bookingInjectedBetweenCheckAndInsert: injectedPhoneBooking,
+            leadStatus: r1.statusCode,
+            stalePendingOrRetryableNudges: activeNudges.length,
+          },
+        };
+      }
+    );
+
+    await recordCheck(
+      'D1_D_cal_id_orderings_and_interleaved_guard',
+      'D-1 (D): Cal.id booking satisfies orderings A (before), B (after), and C (between check and INSERT)',
+      async () => {
+        const futureIso = new Date(Date.now() + 2 * 86_400_000).toISOString();
+
+        // Ordering A: Cal.id committed before standalone nudge scheduling
+        const phA = nextSynthPhone('D1DA');
+        trackPhone(tracker, phA.phoneKey);
+        const h = buildLeadHarness(mainPool, tracker);
+        const rA = await h.submit(makeLeadBody({ session_id: nextSynthSession('D1DA'), whatsapp_phone: phA.phone, whatsapp_opt_in: false }));
+        const leadA = rA.body?.lead_id as number;
+        await runPoolTx(bookingPool, async (client) => {
+          const pk = await acquirePhoneLifecycleLock(client, phA.phone);
+          await client.query(
+            `UPDATE leads SET booking_status='booked', booked_at=NOW()::text, cal_booking_uid=$2, appointment_start_at=$3::timestamptz, webinar_id=NULL WHERE id=$1`,
+            [leadA, `p0d31_cal_a_${RUN_ID}`, futureIso]
+          );
+          await cancelPendingLeadNudges(leadA, 'booking_confirmed', client, pk, { lockAlreadyHeld: true });
+        });
+        const sibA = (await mainPool.query<{ id: number }>(
+          `INSERT INTO leads (session_id, name, age, age_bracket, sex, location, city_tier, phone,
+             ref_id, utm_source, utm_campaign, utm_content, booking_status, created_at,
+             whatsapp_opt_in, whatsapp_opt_out, whatsapp_suppressed, nudge_anchor_at)
+           VALUES ($1,'Synth D1DA',30,'25-34','Male','Mumbai','Tier 1',$2,
+             'DIRECT','p0d31','t','t','lead',NOW()::text,TRUE,FALSE,FALSE,NOW()) RETURNING id`,
+          [nextSynthSession('D1DA_sib'), phA.phone]
+        )).rows[0].id;
+        trackLead(tracker, sibA);
+        const insertedA = await scheduleLeadNudgeSequence(
+          { id: sibA, name: 'Synth D1DA', phone: phA.phone, anchorAt: new Date(), whatsappOptIn: true },
+          { runner: mainPool, env: { WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' } }
+        );
+
+        // Ordering B: Nudges committed before Cal.id booking
+        const phB = nextSynthPhone('D1DB');
+        trackPhone(tracker, phB.phoneKey);
+        const rB = await h.submit(makeLeadBody({ session_id: nextSynthSession('D1DB'), whatsapp_phone: phB.phone, whatsapp_opt_in: true }));
+        const leadB = rB.body?.lead_id as number;
+        await runPoolTx(bookingPool, async (client) => {
+          const pk = await acquirePhoneLifecycleLock(client, phB.phone);
+          await client.query(
+            `UPDATE leads SET booking_status='booked', booked_at=NOW()::text, cal_booking_uid=$2, appointment_start_at=$3::timestamptz, webinar_id=NULL WHERE id=$1`,
+            [leadB, `p0d31_cal_b_${RUN_ID}`, futureIso]
+          );
+          await cancelPendingLeadNudges(leadB, 'booking_confirmed', client, pk, { lockAlreadyHeld: true });
+        });
+        const pendingB = (await getJobsForPhone(observerPool, phB.phoneKey)).filter(
+          (j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) &&
+                 (j.status === 'pending' || j.status === 'failed_retryable')
+        );
+
+        // Ordering C: Cal.id booking commits (separate committed row on bookingPool bypassing
+        // phone lock) between lead capture SELECT and atomic nudge INSERT.
+        const phC = nextSynthPhone('D1DC');
+        trackPhone(tracker, phC.phoneKey);
+        let injectedC = false;
+        const hC = buildLeadHarness(mainPool, tracker, {
+          beforeNudgeSchedule: async () => {
+            if (injectedC) return;
+            injectedC = true;
+            const extSid = nextSynthSession('D1DC_ext_cal');
+            trackSession(tracker, extSid);
+            const ext = await bookingPool.query<{ id: number }>(
+              `INSERT INTO leads (session_id, name, age, age_bracket, sex, location, city_tier, phone,
+                 ref_id, utm_source, utm_campaign, utm_content, booking_status, booked_at,
+                 cal_booking_uid, appointment_start_at, webinar_id, created_at,
+                 whatsapp_opt_in, whatsapp_opt_out, whatsapp_suppressed)
+               VALUES ($1,'Synth D1DC Cal',30,'25-34','Male','Mumbai','Tier 1',$2,
+                 'DIRECT','p0d31','t','t','booked',NOW()::text,
+                 $3,$4::timestamptz,NULL,NOW()::text,TRUE,FALSE,FALSE)
+               RETURNING id`,
+              [extSid, phC.phone, `p0d31_cal_c_${RUN_ID}`, futureIso]
+            );
+            trackLead(tracker, ext.rows[0].id);
+          },
+        });
+        await hC.submit(makeLeadBody({ session_id: nextSynthSession('D1DC_1'), whatsapp_phone: phC.phone, whatsapp_opt_in: true }));
+        const pendingC = (await getJobsForPhone(observerPool, phC.phoneKey)).filter(
+          (j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) &&
+                 (j.status === 'pending' || j.status === 'failed_retryable')
+        );
+
+        return {
+          passed: insertedA === 0 && pendingB.length === 0 && injectedC && pendingC.length === 0,
+          detail: {
+            orderingAInserted: insertedA,
+            orderingBRemainingActive: pendingB.length,
+            orderingCBookingInjected: injectedC,
+            orderingCRemainingActive: pendingC.length,
+          },
+        };
+      }
+    );
+
+    await recordCheck(
+      'D1_E_option_a_endpoint_concurrent_lead_capture',
+      'D-1 (E/F/G/H): Real Option A Webinar.gg endpoint concurrent with different-session lead capture preserves invariants',
+      async () => {
+        const ph = nextSynthPhone('D1E');
+        trackPhone(tracker, ph.phoneKey);
+        const sid1 = nextSynthSession('D1E_1');
+        const h = buildLeadHarness(mainPool, tracker);
+        const r1 = await h.submit(makeLeadBody({ session_id: sid1, whatsapp_phone: ph.phone, sponsor_id: dlA.sponsor_code, email: `d1e_${RUN_ID}@synth.test` }));
+        const lead1Id = r1.body?.lead_id as number;
+        const wid = `p0d31_opta_${RUN_ID}`;
+        const futureIso = new Date(Date.now() + 2 * 86_400_000).toISOString();
+
+        // Seed preserved history rows on lead 1 (accepted, processing, uncertain_timeout)
+        const preservedStatuses = ['accepted', 'processing', 'uncertain_timeout'] as const;
+        const preservedIds: Record<string, number> = {};
+        for (const s of preservedStatuses) {
+          const jr = await mainPool.query<{ id: number }>(
+            `INSERT INTO whatsapp_outbound_jobs (
+              job_key, channel, recipient_role, workflow, lead_id, phone_key, destination_phone,
+              recipient_name, payload, status, attempts, max_attempts, next_attempt_at
+            ) VALUES ($1,'whatsapp','lead','video_dropoff_nudge',$2,$3,$4,'Synth','{"variables":{}}'::jsonb,$5,1,5,NOW())
+            RETURNING id`,
+            [`p0d31_d1e_hist:${RUN_ID}:${s}`, lead1Id, ph.phoneKey, ph.phone, s]
+          );
+          preservedIds[s] = jr.rows[0].id;
+          trackJob(tracker, jr.rows[0].id);
+        }
+
+        let confirmBgPromise: Promise<unknown> = Promise.resolve();
+        const optionAHandler = createRegisterWebinarHandler({
+          getToken: () => 'mock-token-p0d31',
+          getSavedSettingsFn: async () => ({}),
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ joinUrl: 'https://webinar.gg/room/p0d31-opta' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })) as typeof fetch,
+          queryFn: (text, values) => bookingPool.query(text, values),
+          withTransactionFn: (fn) => runPoolTx(bookingPool, (client) => fn(client)),
+          postBookingNotifyFn: (input) => {
+            confirmBgPromise = handlePostBookingNotifications(input, {
+              runner: bookingPool,
+              getEnv: () => ({ WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
+              sendWhatsAppNotification: async (req) => makeAcceptedWhatsAppResult(req.workflow, `d1e_conf_${req.leadId}`),
+              checkDownlineTelegramEligible: async () => ({
+                allowed: false,
+                reasonCode: 'TELEGRAM_NOT_CONFIGURED',
+                reasonMessage: 'Mock',
+              }),
+            });
+            return confirmBgPromise as Promise<Awaited<ReturnType<typeof handlePostBookingNotifications>>>;
+          },
+        });
+
+        const { req: wReq, res: wRes, getOutcome: getWOut } = createMockReqRes({
+          leadId: lead1Id,
+          sessionId: sid1,
+          webinarId: wid,
+          webinarTitle: 'Synth Option A D1E',
+          webinarStartUtc: futureIso,
+          email: `d1e_${RUN_ID}@synth.test`,
+        });
+
+        // Fire concurrent different-session capture AND real Option A endpoint!
+        const [r2] = await Promise.all([
+          h.submitRaw(makeLeadBody({ session_id: nextSynthSession('D1E_2'), whatsapp_phone: ph.phone, sponsor_id: dlA.sponsor_code })),
+          optionAHandler(wReq, wRes),
+        ]);
+        await h.flushBg();
+        await confirmBgPromise;
+        // Let background postBookingNotifyFn complete if fired as void
+        await sleep(200);
+        await confirmBgPromise;
+
+        const wOut = getWOut();
+        if (typeof wOut.body?.registrationId === 'number') {
+          trackWebinarReg(tracker, wOut.body.registrationId);
+        }
+
+        const jobs = await getJobsForPhone(observerPool, ph.phoneKey);
+        const activeNudges = jobs.filter(
+          (j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) &&
+                 (j.status === 'pending' || j.status === 'failed_retryable')
+        );
+        const leadConfirmJobs = jobs.filter((j) => j.workflow === 'crestline_booking_confirmation_lead');
+        const dlAlertJobs = jobs.filter((j) => j.workflow === 'downline_lead_alert');
+        const histAfterRes = await observerPool.query<{ id: number; status: string }>(
+          `SELECT id, status FROM whatsapp_outbound_jobs WHERE id = ANY($1::int[])`,
+          [Object.values(preservedIds)]
+        );
+        const histMap = new Map(histAfterRes.rows.map((r) => [r.id, r.status]));
+
+        return {
+          passed:
+            wOut.statusCode === 200 &&
+            wOut.body?.success === true &&
+            r2.statusCode === 201 &&
+            activeNudges.length === 0 &&
+            leadConfirmJobs.length === 1 &&
+            dlAlertJobs.length <= 2 && // at most 1 per distinct session lead
+            new Set(dlAlertJobs.map((j) => j.lead_id)).size === dlAlertJobs.length &&
+            histMap.get(preservedIds.accepted) === 'accepted' &&
+            histMap.get(preservedIds.processing) === 'processing' &&
+            histMap.get(preservedIds.uncertain_timeout) === 'uncertain_timeout',
+          detail: {
+            optionAStatus: wOut.statusCode,
+            secondCaptureStatus: r2.statusCode,
+            activePendingOrRetryableNudges: activeNudges.length,
+            leadConfirmationJobCount: leadConfirmJobs.length,
+            dlAlertJobCount: dlAlertJobs.length,
+            acceptedPreserved: histMap.get(preservedIds.accepted) === 'accepted',
+            processingPreserved: histMap.get(preservedIds.processing) === 'processing',
+            uncertainPreserved: histMap.get(preservedIds.uncertain_timeout) === 'uncertain_timeout',
+          },
+        };
+      }
+    );
+
+    await recordCheck(
+      'D1_F_cancellation_vs_scheduling_and_post_cancel_new_journey',
+      'D-1 (F): Concurrent booking cancellation coordinates with scheduling and post-cancel new journey succeeds',
+      async () => {
+        const ph = nextSynthPhone('D1F');
+        trackPhone(tracker, ph.phoneKey);
+        const sid1 = nextSynthSession('D1F_1');
+        const h = buildLeadHarness(mainPool, tracker);
+        const r1 = await h.submit(makeLeadBody({ session_id: sid1, whatsapp_phone: ph.phone }));
+        const lead1Id = r1.body?.lead_id as number;
+        const futureIso = new Date(Date.now() + 2 * 86_400_000).toISOString();
+
+        // Mark as confirmed Cal.id booking
+        await mainPool.query(
+          `UPDATE leads SET booking_status='booked', booked_at=NOW()::text, cal_booking_uid=$2, appointment_start_at=$3::timestamptz, webinar_id=NULL WHERE id=$1`,
+          [lead1Id, `p0d31_d1f_${RUN_ID}`, futureIso]
+        );
+        // Cancel via real helper concurrently with a standalone nudge scheduling attempt
+        await Promise.all([
+          cancelCalIdBookingAndReminders({ leadId: lead1Id, reason: 'cal_cancelled_test' }, bookingPool),
+          scheduleLeadNudgeSequence(
+            { id: lead1Id, name: 'Synth D1F', phone: ph.phone, anchorAt: new Date(), whatsappOptIn: true },
+            { runner: mainPool, env: { WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' } }
+          ),
+        ]);
+
+        // After cancellation, a legitimate NEW journey must succeed cleanly and be nudge-eligible!
+        const rNew = await h.submit(makeLeadBody({ session_id: nextSynthSession('D1F_new'), whatsapp_phone: ph.phone, whatsapp_opt_in: true }));
+        const newLeadId = rNew.body?.lead_id as number;
+        const newLeadNudges = (await getJobsForPhone(observerPool, ph.phoneKey)).filter(
+          (j) => j.lead_id === newLeadId && (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow) && j.status === 'pending'
+        );
+
+        return {
+          passed:
+            rNew.statusCode === 201 &&
+            newLeadId !== lead1Id &&
+            !rNew.body?.active_booking_exists &&
+            newLeadNudges.length === 3,
+          detail: {
+            postCancelNewLeadStatus: rNew.statusCode,
+            activeBookingFlag: Boolean(rNew.body?.active_booking_exists),
+            newJourneyPendingNudges: newLeadNudges.length,
+          },
+        };
+      }
+    );
+
+    await recordCheck(
+      'D2_L_three_independent_six_burst_runs',
+      'D-2 (K/L): Three independent 6-submission same-session bursts with timing, retry & integrity breakdown',
+      async () => {
+        const runs: Array<Record<string, unknown>> = [];
+        let allBurstsIntegritySafe = true;
+        let allBurstsZero503 = true;
+
+        for (let runIdx = 1; runIdx <= 3; runIdx += 1) {
+          const ph = nextSynthPhone(`D2L_${runIdx}`);
+          trackPhone(tracker, ph.phoneKey);
+          const sid = nextSynthSession(`D2L_${runIdx}`);
+          const barrier = createBarrier(6);
+          const h = buildLeadHarness(mainPool, tracker, {
+            beforeTxCommitBarrier: () => barrier.wait(),
+          });
+
+          const burstStart = performance.now();
+          const outcomes = await Promise.all(
+            Array.from({ length: 6 }, () => {
+              const t0 = performance.now();
+              return h
+                .submitRaw(makeLeadBody({ session_id: sid, whatsapp_phone: ph.phone, sponsor_id: dlA.sponsor_code }))
+                .then((r) => ({ r, elapsedMs: Math.round(performance.now() - t0), threw: null as string | null }))
+                .catch((err) => ({ r: null, elapsedMs: Math.round(performance.now() - t0), threw: extractSqlState(err) || 'ERR' }));
+            })
+          );
+          const burstTotalMs = Math.round(performance.now() - burstStart);
+          await h.flushBg();
+
+          const responses = outcomes.filter((o) => o.r !== null).map((o) => o.r!);
+          const created201 = responses.filter((r) => r.statusCode === 201 && r.body?.deduplicated === false).length;
+          const dedup200 = responses.filter((r) => r.statusCode === 200 && r.body?.deduplicated === true).length;
+          const retryable503 = responses.filter((r) => r.statusCode === 503).length;
+          const generic500 = responses.filter((r) => r.statusCode >= 500 && r.statusCode !== 503).length;
+          const thrownErrs = outcomes.filter((o) => o.threw !== null).map((o) => o.threw);
+          const okLeadIds = new Set(
+            responses.filter((r) => r.statusCode === 200 || r.statusCode === 201).map((r) => r.body?.lead_id)
+          );
+
+          // Retry every controlled 503 once
+          let retry200Count = 0;
+          for (let i = 0; i < retryable503; i += 1) {
+            const rr = await h.submit(makeLeadBody({ session_id: sid, whatsapp_phone: ph.phone, sponsor_id: dlA.sponsor_code }));
+            if (rr.statusCode === 200 && rr.body?.deduplicated === true && okLeadIds.has(rr.body?.lead_id)) {
+              retry200Count += 1;
+            }
+          }
+
+          const leadCnt = Number((await observerPool.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM leads WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = $1`, [ph.phoneKey])).rows[0].c);
+          const jobs = await getJobsForPhone(observerPool, ph.phoneKey);
+          const nudgeCnt = jobs.filter((j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow)).length;
+          const dlCnt = jobs.filter((j) => j.workflow === 'downline_lead_alert').length;
+
+          const integrityOk =
+            generic500 === 0 &&
+            thrownErrs.length === 0 &&
+            created201 === 1 &&
+            retry200Count === retryable503 &&
+            okLeadIds.size === 1 &&
+            leadCnt === 1 &&
+            nudgeCnt === 3 &&
+            dlCnt === 1;
+          if (!integrityOk) allBurstsIntegritySafe = false;
+          if (retryable503 > 0) allBurstsZero503 = false;
+
+          runs.push({
+            run: runIdx,
+            burstTotalMs,
+            created201,
+            dedup200,
+            retryable503,
+            retry200Count,
+            generic500,
+            thrownErrs,
+            leadRowCount: leadCnt,
+            nudgeJobCount: nudgeCnt,
+            dlAlertJobCount: dlCnt,
+            minReqMs: Math.min(...outcomes.map((o) => o.elapsedMs)),
+            maxReqMs: Math.max(...outcomes.map((o) => o.elapsedMs)),
+            metrics: summarizeMetrics(h.txMetrics),
+            integrityOk,
+          });
+        }
+
+        return {
+          passed: allBurstsIntegritySafe,
+          detail: {
+            allBurstsZero503,
+            allBurstsIntegritySafe,
+            note: 'Reports exact 201/200/503/retry200 counts separately; integrityOk requires 0 generic 500s, 1 lead, 3 nudges, 1 DL alert, and 100% retry recovery.',
+            runs,
+          },
+        };
+      }
+    );
+
+    await recordCheck(
+      'D2_N_six_phone_formats_burst',
+      'D-2 (N/P/Q): Six concurrent submissions across distinct Indian phone formats normalize to 1 lead, 3 nudges, 1 DL alert',
+      async () => {
+        const ph = nextSynthPhone('D2N');
+        trackPhone(tracker, ph.phoneKey);
+        const sid = nextSynthSession('D2N');
+        const formats = [
+          ph.phoneKey,
+          `+91 ${ph.phoneKey.slice(0, 5)} ${ph.phoneKey.slice(5)}`,
+          `091-${ph.phoneKey.slice(0, 5)}-${ph.phoneKey.slice(5)}`,
+          `0091 ${ph.phoneKey}`,
+          `0${ph.phoneKey}`,
+          `91${ph.phoneKey}`,
+        ];
+        const barrier = createBarrier(formats.length);
+        const h = buildLeadHarness(mainPool, tracker, {
+          beforeTxCommitBarrier: () => barrier.wait(),
+        });
+
+        const outcomes = await Promise.all(
+          formats.map((raw) =>
+            h.submitRaw(makeLeadBody({ session_id: sid, whatsapp_phone: raw, sponsor_id: dlA.sponsor_code }))
+          )
+        );
+        await h.flushBg();
+
+        const created201 = outcomes.filter((r) => r.statusCode === 201 && r.body?.deduplicated === false).length;
+        const dedup200 = outcomes.filter((r) => r.statusCode === 200 && r.body?.deduplicated === true).length;
+        const retryable503 = outcomes.filter((r) => r.statusCode === 503).length;
+        const generic500 = outcomes.filter((r) => r.statusCode >= 500 && r.statusCode !== 503).length;
+        const okLeadIds = new Set(outcomes.filter((r) => r.statusCode === 200 || r.statusCode === 201).map((r) => r.body?.lead_id));
+
+        let retry200Count = 0;
+        for (let i = 0; i < retryable503; i += 1) {
+          const rr = await h.submit(makeLeadBody({ session_id: sid, whatsapp_phone: ph.phone, sponsor_id: dlA.sponsor_code }));
+          if (rr.statusCode === 200 && rr.body?.deduplicated === true && okLeadIds.has(rr.body?.lead_id)) {
+            retry200Count += 1;
+          }
+        }
+
+        const leadsRes = await observerPool.query<{ id: number; phone: string }>(
+          `SELECT id, phone FROM leads WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = $1`,
+          [ph.phoneKey]
+        );
+        const jobs = await getJobsForPhone(observerPool, ph.phoneKey);
+        const nudgeCnt = jobs.filter((j) => (NUDGE_WORKFLOWS as readonly string[]).includes(j.workflow)).length;
+        const dlCnt = jobs.filter((j) => j.workflow === 'downline_lead_alert').length;
+
+        return {
+          passed:
+            created201 === 1 &&
+            generic500 === 0 &&
+            retry200Count === retryable503 &&
+            okLeadIds.size === 1 &&
+            leadsRes.rows.length === 1 &&
+            leadsRes.rows[0].phone === `91${ph.phoneKey}` &&
+            nudgeCnt === 3 &&
+            dlCnt === 1,
+          detail: {
+            created201,
+            dedup200,
+            retryable503,
+            retry200Count,
+            generic500,
+            leadRowCount: leadsRes.rows.length,
+            storedPhoneCanonical: leadsRes.rows[0]?.phone === `91${ph.phoneKey}`,
+            nudgeJobCount: nudgeCnt,
+            dlAlertJobCount: dlCnt,
+            metrics: summarizeMetrics(h.txMetrics),
+          },
+        };
+      }
+    );
   } finally {
     // =========================================================================
     // Exact synthetic fixture cleanup in foreign-key-safe order
@@ -2736,14 +3423,10 @@ async function main() {
       await mainPool.end().catch(() => {});
       await bookingPool.end().catch(() => {});
 
-      const nonEmptyTables: Array<{ table: string; rowCount: number }> = [];
-      for (const table of EXPECTED_APPLICATION_TABLE_NAMES) {
-        const cnt = await observerPool.query<{ c: string }>(
-          `SELECT COUNT(*)::text AS c FROM "public"."${table}"`
-        );
-        const n = Number(cnt.rows[0]?.c ?? 0);
-        if (n > 0) nonEmptyTables.push({ table, rowCount: n });
-      }
+      const postBaseline = await verifyP0dDatabaseBaseline(observerPool, {
+        phase: 'postcleanup',
+        identity,
+      });
 
       const locksRes = await observerPool.query<{ count: string }>(
         `SELECT COUNT(*)::text AS count FROM pg_locks WHERE locktype = 'advisory'`
@@ -2754,7 +3437,18 @@ async function main() {
            AND state IN ('idle in transaction', 'idle in transaction (aborted)')`
       );
 
-      cleanupDetails.nonEmptyTablesAfterCleanup = nonEmptyTables;
+      cleanupDetails.nonEmptyTablesAfterCleanup = postBaseline.nonAuditNonEmptyTables;
+      cleanupDetails.auditBaseline = {
+        passed: postBaseline.passed,
+        expectedAuditRowCount: postBaseline.expectedAuditRowCount,
+        actualAuditRowCount: postBaseline.actualAuditRowCount,
+        verifiedAuditRowCount: postBaseline.verifiedAuditRowCount,
+        unexpectedAuditRows: postBaseline.unexpectedAuditRows,
+        missingAuditIds: postBaseline.missingAuditIds,
+        alteredAuditIds: postBaseline.alteredAuditIds,
+        fkMismatches: postBaseline.fkMismatches,
+        errors: postBaseline.errors,
+      };
       cleanupDetails.remainingAdvisoryLocks = Number(locksRes.rows[0]?.count ?? 0);
       cleanupDetails.remainingOpenTransactions = Number(openTxRes.rows[0]?.count ?? 0);
     } catch (cleanupErr) {

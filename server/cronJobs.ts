@@ -61,6 +61,8 @@ import {
   NUDGE_WORKFLOWS,
   sanitizeDlWebinarJoinUrl,
   scheduleBookingReminders,
+  validateTransactionalJobEligibility,
+  withPhoneLifecycleLock,
 } from './notificationScheduler.ts';
 
 export interface CronCycleSummary {
@@ -196,36 +198,18 @@ async function checkCandidateBeforeDispatch(
   const payload = parseJobPayload(candidate.payload);
   const metadata = payload.metadata || {};
 
-  // Guard ALL DL Telegram workflows (lead alert, booking confirmation, T-60m reminder) before claiming.
+  // Guard transactional notification workflows (`downline_lead_alert`,
+  // `crestline_booking_confirmation_lead`, `crestline_booking_confirmation_dl`)
+  // using the exact same validator as immediate post-commit dispatch.
   if (
-    (candidate.channel === 'telegram' || isDownlineTelegramWorkflowId(candidate.workflow)) &&
-    candidate.workflow !== 'crestline_reminder_final_dl'
+    candidate.workflow === 'downline_lead_alert' ||
+    candidate.workflow === 'crestline_booking_confirmation_dl' ||
+    candidate.workflow === 'crestline_booking_confirmation_lead'
   ) {
-    if (!candidate.downline_id) {
-      return { action: 'cancel', reason: 'missing_downline_id', status: 'cancelled' };
-    }
-    const dl = await loadActiveDownlineForNotification(candidate.downline_id, runner);
-    if (!dl) {
-      return { action: 'cancel', reason: 'downline_inactive_or_missing', status: 'cancelled' };
-    }
-    const dlEligibility = await checkDlTelegram(dl, runner);
-    if (!dlEligibility.allowed) {
-      if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
-        return {
-          action: 'block_unavailable',
-          reason: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
-          message:
-            dlEligibility.reasonMessage ||
-            'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
-          provider: 'telegram',
-        };
-      }
-      return {
-        action: 'cancel',
-        reason: dlEligibility.reasonCode || 'downline_telegram_not_eligible',
-        status: 'suppressed',
-      };
-    }
+    return validateTransactionalJobEligibility(candidate, runner, {
+      checkDownlineTelegramEligible: checkDlTelegram,
+      whatsappEnabled,
+    });
   }
 
   if (isNudgeWorkflow(candidate.workflow)) {
@@ -681,11 +665,12 @@ async function checkCandidateBeforeDispatch(
         booking_status: string;
         booking_cancelled_at: string | Date | null;
         appointment_start_at: string | Date | null;
+        webinar_id?: string | null;
         whatsapp_opt_in: boolean | null;
         whatsapp_opt_out: boolean;
         whatsapp_suppressed: boolean;
       }>(
-        `SELECT booking_status, booking_cancelled_at, appointment_start_at,
+        `SELECT booking_status, booking_cancelled_at, appointment_start_at, webinar_id,
                 whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
          FROM leads WHERE id = $1 LIMIT 1`,
         [candidate.lead_id]
@@ -693,6 +678,9 @@ async function checkCandidateBeforeDispatch(
       const lead = leadRes.rows[0];
       if (!lead || lead.booking_status === 'lead' || lead.booking_cancelled_at) {
         return { action: 'cancel', reason: 'booking_cancelled_or_reverted', status: 'cancelled' };
+      }
+      if (metadata.bookingType === 'cal_id' && lead.webinar_id) {
+        return { action: 'cancel', reason: 'cal_reminder_conflicts_with_webinar_booking', status: 'cancelled' };
       }
       if (
         lead.appointment_start_at &&
@@ -931,65 +919,87 @@ export async function reconcilePendingWebinarSchedules(
     const updatedTitle = meta.title || reg.webinar_title || 'Live Training Webinar';
     const updatedUrl = reg.webinar_url || meta.url || '';
 
-    const updateRes = await runner.query<{ id: number }>(
-      `UPDATE webinar_registrations
-       SET webinar_start_utc = $2::timestamptz,
-           webinar_title = $3,
-           webinar_url = CASE WHEN $4 <> '' THEN $4 ELSE webinar_url END,
-           status = 'confirmed'
-       WHERE id = $1
-         AND webinar_start_utc IS NULL
-         AND cancelled_at IS NULL
-         AND status = 'pending_schedule'
-       RETURNING id`,
-      [reg.id, meta.startUtc, updatedTitle, updatedUrl]
-    );
-    if ((updateRes.rowCount ?? updateRes.rows.length) === 0) {
-      continue;
-    }
-
-    resolvedCount += 1;
-    // Never schedule reminders for an already-started or expired webinar.
-    if (startMs <= nowMs) {
-      continue;
-    }
-
-    if (reg.lead_id && (!budget || budget.canStartDbOp(sectionDeadlineMs))) {
-      await runner.query(
-        `UPDATE leads
-         SET booking_event_name = COALESCE(NULLIF($2::text, ''), booking_event_name)
-         WHERE id = $1`,
-        [reg.lead_id, updatedTitle]
-      );
-
-      const dl = await loadActiveDownlineForNotification(reg.assigned_downline_id, runner);
-      const bookedAtUtc = reg.created_at ? new Date(reg.created_at) : new Date(nowMs);
-      await scheduleBookingReminders(
-        {
-          bookingType: 'webinar_gg',
-          lead: {
-            id: reg.lead_id,
-            name: reg.full_name,
-            phone: reg.phone,
-            email: reg.email,
-            whatsapp_opt_in: reg.whatsapp_opt_in,
-            whatsapp_opt_out: Boolean(reg.whatsapp_opt_out),
-            whatsapp_suppressed: Boolean(reg.whatsapp_suppressed),
-          },
-          downline: dl,
-          eventStartUtc: meta.startUtc,
-          bookedAtUtc,
-          leadJoinUrl: updatedUrl,
-          dlJoinUrl: sanitizeDlWebinarJoinUrl(updatedUrl),
-          webinarRegistrationId: reg.id,
-          webinarId: reg.webinar_id,
-        },
-        runner,
-        {
-          checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
-          getEnv: deps.getEnv,
+    const metaStartUtc = meta.startUtc;
+    // Acquire normalized-phone advisory lock AFTER external fetchMeta finishes so no
+    // database lock is ever held across HTTP requests. Re-read authoritative registration
+    // and lead state under lock before confirming schedule or scheduling reminders.
+    const reconciledInTx = await withPhoneLifecycleLock(
+      runner,
+      reg.phone,
+      async (txRunner) => {
+        const updateRes = await txRunner.query<{ id: number }>(
+          `UPDATE webinar_registrations
+           SET webinar_start_utc = $2::timestamptz,
+               webinar_title = $3,
+               webinar_url = CASE WHEN $4 <> '' THEN $4 ELSE webinar_url END,
+               status = 'confirmed'
+           WHERE id = $1
+             AND webinar_start_utc IS NULL
+             AND cancelled_at IS NULL
+             AND status = 'pending_schedule'
+             AND (
+               lead_id IS NULL
+               OR EXISTS (
+                 SELECT 1 FROM leads l
+                 WHERE l.id = webinar_registrations.lead_id
+                   AND l.booking_cancelled_at IS NULL
+                   AND NOT (l.booking_status = 'lead' AND (l.webinar_id IS NULL OR l.webinar_id = webinar_registrations.webinar_id))
+               )
+             )
+           RETURNING id`,
+          [reg.id, metaStartUtc, updatedTitle, updatedUrl]
+        );
+        if ((updateRes.rowCount ?? updateRes.rows.length) === 0) {
+          return false;
         }
-      );
+
+        // Never schedule reminders for an already-started or expired webinar.
+        if (startMs <= nowMs) {
+          return true;
+        }
+
+        if (reg.lead_id) {
+          await txRunner.query(
+            `UPDATE leads
+             SET booking_event_name = COALESCE(NULLIF($2::text, ''), booking_event_name)
+             WHERE id = $1`,
+            [reg.lead_id, updatedTitle]
+          );
+
+          const dl = await loadActiveDownlineForNotification(reg.assigned_downline_id, txRunner);
+          const bookedAtUtc = reg.created_at ? new Date(reg.created_at) : new Date(nowMs);
+          await scheduleBookingReminders(
+            {
+              bookingType: 'webinar_gg',
+              lead: {
+                id: reg.lead_id,
+                name: reg.full_name,
+                phone: reg.phone,
+                email: reg.email,
+                whatsapp_opt_in: reg.whatsapp_opt_in,
+                whatsapp_opt_out: Boolean(reg.whatsapp_opt_out),
+                whatsapp_suppressed: Boolean(reg.whatsapp_suppressed),
+              },
+              downline: dl,
+              eventStartUtc: metaStartUtc,
+              bookedAtUtc,
+              leadJoinUrl: updatedUrl,
+              dlJoinUrl: sanitizeDlWebinarJoinUrl(updatedUrl),
+              webinarRegistrationId: reg.id,
+              webinarId: reg.webinar_id,
+            },
+            txRunner,
+            {
+              checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+              getEnv: deps.getEnv,
+            }
+          );
+        }
+        return true;
+      }
+    );
+    if (reconciledInTx) {
+      resolvedCount += 1;
     }
   }
 
@@ -1647,6 +1657,7 @@ export async function runWhatsAppCronCycle(
        FROM leads
        WHERE booking_status = 'booked'
          AND booking_cancelled_at IS NULL
+         AND webinar_id IS NULL
          AND appointment_start_at > NOW()
        ORDER BY appointment_start_at ASC
        LIMIT 200`

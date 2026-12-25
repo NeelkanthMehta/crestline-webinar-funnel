@@ -335,6 +335,66 @@ function createBookingMockDb(initialNowIso: string) {
         return { rows: [{ ...job }] as unknown as T[], rowCount: 1 };
       }
 
+      // Load job by id (dispatchPersistedOutboundJobById)
+      if (/SELECT \* FROM whatsapp_outbound_jobs WHERE id = \$1 LIMIT 1/i.test(text)) {
+        const job = jobs.find((j) => j.id === Number(params[0]));
+        return { rows: job ? ([{ ...job }] as unknown as T[]) : [], rowCount: job ? 1 : 0 };
+      }
+
+      // Claim existing due job (claimExistingDueJob)
+      if (/UPDATE whatsapp_outbound_jobs\s+SET status = 'processing'[\s\S]*WHERE id = \$1/i.test(text)) {
+        const job = jobs.find(
+          (j) =>
+            j.id === Number(params[0]) &&
+            ['pending', 'failed_retryable'].includes(j.status) &&
+            j.attempts < j.max_attempts
+        );
+        if (!job) return { rows: [], rowCount: 0 };
+        job.status = 'processing';
+        job.attempts += 1;
+        job.locked_at = new Date(nowMs).toISOString();
+        return { rows: [{ ...job }] as unknown as T[], rowCount: 1 };
+      }
+
+      // Pre-claim live lead check for transactional booking confirmations
+      if (/FROM leads l\s+WHERE l\.id = \$1\s+LIMIT 1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        if (!lead) return { rows: [], rowCount: 0 };
+        return {
+          rows: [
+            {
+              booking_status: lead.booking_cancelled_at ? 'lead' : 'booked',
+              booking_cancelled_at: lead.booking_cancelled_at,
+              whatsapp_opt_in: lead.whatsapp_opt_in,
+              whatsapp_opt_out: lead.whatsapp_opt_out,
+              whatsapp_suppressed: lead.whatsapp_suppressed,
+              has_wa_opt_out: false,
+              has_wa_consent_block: false,
+            },
+          ] as unknown as T[],
+          rowCount: 1,
+        };
+      }
+
+      if (/SELECT booking_status, booking_cancelled_at FROM leads WHERE id = \$1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        if (!lead) return { rows: [], rowCount: 0 };
+        return {
+          rows: [
+            {
+              booking_status: lead.booking_cancelled_at ? 'lead' : 'booked',
+              booking_cancelled_at: lead.booking_cancelled_at,
+            },
+          ] as unknown as T[],
+          rowCount: 1,
+        };
+      }
+
+      if (/SELECT COALESCE\(status, 'confirmed'\) AS status, cancelled_at\s+FROM webinar_registrations WHERE id = \$1/i.test(text)) {
+        const reg = regs.find((r) => r.id === Number(params[0]));
+        return { rows: reg ? ([{ ...reg }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
+      }
+
       // Finalize accepted job
       if (/UPDATE whatsapp_outbound_jobs\s+SET status = 'accepted'/i.test(text)) {
         const job = jobs.find((j) => j.id === Number(params[0]));
