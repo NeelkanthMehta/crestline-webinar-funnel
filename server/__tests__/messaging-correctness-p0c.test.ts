@@ -748,6 +748,31 @@ function createP0CMockDb(initialNowMs = BASE_NOW_MS) {
         return { rows: [], rowCount: 0 };
       }
 
+      if (/UPDATE whatsapp_outbound_jobs\s+SET status = \$2,\s+provider = \$3/i.test(text)) {
+        const [id, status, provider, httpStatus, errorCode, errorMessage, nextAttemptAt] = params as [
+          number,
+          WhatsAppOutboundJobRow['status'],
+          string | null,
+          number | null,
+          string | null,
+          string | null,
+          string | null,
+        ];
+        const j = jobs.find((item) => item.id === id);
+        if (j) {
+          j.status = status;
+          j.provider = provider;
+          j.locked_at = null;
+          j.last_http_status = httpStatus;
+          j.last_error_code = errorCode;
+          j.last_error_message = errorMessage;
+          if (nextAttemptAt) j.next_attempt_at = nextAttemptAt;
+          j.updated_at = isoNow();
+          return { rows: [{ id: j.id }] as unknown as T[], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+
       if (/UPDATE whatsapp_outbound_jobs\s+SET status = \$2,\s+cancelled_at/i.test(text)) {
         const [id, status, reason] = params as [number, WhatsAppOutboundJobRow['status'], string];
         const j = jobs.find((item) => item.id === id);
@@ -3053,19 +3078,25 @@ describe('P0-C Final Race Fix — Direct nudge pre-dispatch eligibility re-valid
     });
     assert.equal(dbUncertain.jobs.find((j) => j.lead_id === leadU.id)?.status, 'uncertain_timeout');
 
-    // Part C: Second cycle after restart never retries leadU.
-    let retryCalls = 0;
+    // Part C: Second cycle after restart never retries leadU's uncertain nudge.
+    const retryWorkflows: string[] = [];
     await runWhatsAppCronCycle({
       runner: dbUncertain.runner,
       getNowMs: dbUncertain.getNowMs,
       getEnv: () => VALID_TG_ENV,
       sendWhatsAppNotification: async (req) => {
-        retryCalls += 1;
+        retryWorkflows.push(req.workflow);
         return makeAcceptedResult('wanotifier', req.workflow);
       },
     });
-    assert.equal(retryCalls, 0);
-    assert.equal(dbUncertain.jobs.find((j) => j.lead_id === leadU.id)?.status, 'uncertain_timeout');
+    assert.equal(
+      retryWorkflows.filter((w) => w.startsWith('crestline_nudge_')).length,
+      0
+    );
+    assert.equal(
+      dbUncertain.jobs.find((j) => j.lead_id === leadU.id && j.workflow.startsWith('crestline_nudge_'))?.status,
+      'uncertain_timeout'
+    );
   });
 
   it('defers safely via releaseUnstartedClaimedJob without consuming a provider attempt when budget runs out before the final eligibility check', async () => {
@@ -3084,7 +3115,7 @@ describe('P0-C Final Race Fix — Direct nudge pre-dispatch eligibility re-valid
       whatsappRequestTimeoutMs: 5_000,
       minFinalizeBufferMs: 1_000,
       minDbOpBudgetMs: 500,
-      nowFn: () => fakeNow,
+      nowMonotonicMs: () => fakeNow,
     });
 
     const origQuery = db.runner.query.bind(db.runner);

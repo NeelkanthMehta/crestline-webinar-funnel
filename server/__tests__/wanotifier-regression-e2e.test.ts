@@ -530,7 +530,7 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         const lead = leads.find((l) => l.id === Number(params[0]));
         return { rows: lead ? ([{ ...lead }] as unknown as T[]) : [], rowCount: lead ? 1 : 0 };
       }
-      if (/SELECT id FROM webinar_registrations\s+WHERE lead_id = \$1/i.test(text)) {
+      if (/SELECT (?:wr\.)?id\s+FROM webinar_registrations(?:\s+wr[\s\S]*WHERE wr\.lead_id = \$1|\s+WHERE lead_id = \$1)/i.test(text)) {
         const reg = webinarRegs.find((r) => r.lead_id === Number(params[0]) && r.status === 'confirmed');
         return { rows: reg ? ([{ id: reg.id }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
       }
@@ -543,6 +543,18 @@ function createRegressionDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         return { rows: lead ? ([{ ...lead }] as unknown as T[]) : [], rowCount: lead ? 1 : 0 };
       }
       if (/SELECT id(?:, status, last_error_code)? FROM whatsapp_outbound_jobs\s+WHERE[\s\S]*lead_id = \$1/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^SELECT j\.id FROM whatsapp_outbound_jobs j[\s\S]*j\.last_error_code = '131049'/i.test(text.trim())) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^SELECT wml\.id FROM whatsapp_message_logs wml[\s\S]*wml\.error_code = '131049'/i.test(text.trim())) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^SELECT j\.id,\s+j\.lead_id,\s+j\.status,\s+j\.last_error_code/i.test(text.trim())) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^SELECT wml\.id\s+FROM whatsapp_message_logs wml\s+LEFT JOIN leads l_u/i.test(text.trim())) {
         return { rows: [], rowCount: 0 };
       }
       if (/UNION ALL\s+SELECT l_b\.id/i.test(text)) {
