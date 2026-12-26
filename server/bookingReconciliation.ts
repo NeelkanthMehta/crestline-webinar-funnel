@@ -14,6 +14,7 @@ import {
   type BookingNotificationDeps,
   cancelCalIdBookingAndReminders,
   cancelPendingLeadNudges,
+  deriveCalIdMeetingPlatform,
   dispatchPersistedPostBookingJobs,
   formatIstEventDateTime,
   isPgLockTimeoutError,
@@ -1474,6 +1475,9 @@ export async function processPersistedCalIdEvent(
       );
 
       let persistedJobs: PersistedPostBookingJobs;
+      const meetingPlatform = deriveCalIdMeetingPlatform(
+        eventPayload.joinUrl || authLead.appointment_join_url
+      );
       if (isScheduleChanged && appointmentStart) {
         const reschedOut = await applyCalIdRescheduleInTxFn(
           {
@@ -1482,6 +1486,7 @@ export async function processPersistedCalIdEvent(
             calBookingUid: eventPayload.bookingUid || authLead.cal_booking_uid || null,
             newStartUtc: appointmentStart,
             newJoinUrl: bookingFallbackUrl,
+            meetingPlatform,
             eventName: eventPayload.eventTitle,
             skipLeadRowUpdate: true,
           },
@@ -1514,6 +1519,7 @@ export async function processPersistedCalIdEvent(
             fallbackTimeLabel: bookingTimeLabel,
             leadJoinUrl: bookingFallbackUrl,
             dlJoinUrl: bookingFallbackUrl,
+            meetingPlatform,
             bookingRef: `CAL-${eventPayload.bookingUid || authLead.id}`,
             bookingKeySuffix: `cal:${eventPayload.bookingUid || 'default'}`,
           },

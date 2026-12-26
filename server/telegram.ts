@@ -672,6 +672,25 @@ export function formatDownlineTelegramMessage<W extends DownlineTelegramWorkflow
 
   if (workflow === 'crestline_booking_confirmation_dl') {
     const v = variables as DownlineTelegramWorkflowVariablesMap['crestline_booking_confirmation_dl'];
+    if (v.bookingType === 'cal_id') {
+      const sponsorLabel = String(v.sponsorName || '').trim() || 'Unassigned';
+      const dateLabel = String(v.eventDate || '').trim() || 'Date to be confirmed';
+      const timeLabel = String(v.eventTime || '').trim() || 'Time to be confirmed';
+      const platformLabel = String(v.meetingPlatform || '').trim() || 'To be confirmed';
+      const text = [
+        '📅 <b>New One-to-One Meeting Scheduled</b>',
+        '',
+        `👤 <b>Prospect:</b> ${escapeTelegramHtml(String(v.participantName).trim())}`,
+        `📱 <b>Contact:</b> ${escapeTelegramHtml(String(v.participantMobile).trim())}`,
+        `🤝 <b>Sponsor:</b> ${escapeTelegramHtml(sponsorLabel)}`,
+        `📆 <b>Date:</b> ${escapeTelegramHtml(dateLabel)}`,
+        `🕒 <b>Time:</b> ${escapeTelegramHtml(timeLabel)}`,
+        `📍 <b>Platform:</b> ${escapeTelegramHtml(platformLabel)}`,
+        '',
+        'The prospect has successfully scheduled a one-to-one business discussion.',
+      ].join('\n');
+      return { text: enforceTelegramMessageLimit(text), parseMode: 'HTML' };
+    }
     const text = [
       '<b>Session Booking Confirmed</b>',
       '',

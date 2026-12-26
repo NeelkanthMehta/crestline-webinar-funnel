@@ -30,6 +30,12 @@ export interface DownlineTelegramWorkflowVariablesMap {
     eventName: string;
     eventDateTime: string;
     bookingRef: string;
+    /** Optional Cal.id one-to-one metadata (not required for webinar/legacy callers). */
+    bookingType?: 'cal_id' | 'webinar_gg';
+    sponsorName?: string;
+    eventDate?: string;
+    eventTime?: string;
+    meetingPlatform?: string;
   };
   crestline_reminder_final_dl: {
     eventDate: string;

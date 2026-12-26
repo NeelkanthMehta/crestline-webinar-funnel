@@ -11,6 +11,36 @@
 export const DEFAULT_TELEGRAM_VERIFICATION_TTL_MINUTES = 1440; // 24 hours
 export const MIN_TELEGRAM_VERIFICATION_TTL_MINUTES = 5;
 export const MAX_TELEGRAM_VERIFICATION_TTL_MINUTES = 10_080; // 7 days
+export const PROPRIETOR_DOWNLINE_ID_ENV_VAR = 'PROPRIETOR_DOWNLINE_ID' as const;
+
+export function parseProprietorDownlineId(
+  env: Record<string, string | undefined> = process.env
+): {
+  downlineId: number | null;
+  configured: boolean;
+  error: string | null;
+} {
+  const raw = (env[PROPRIETOR_DOWNLINE_ID_ENV_VAR] || '').trim();
+  if (!raw) {
+    return { downlineId: null, configured: false, error: null };
+  }
+  if (!/^[1-9]\d*$/.test(raw)) {
+    return {
+      downlineId: null,
+      configured: true,
+      error: `${PROPRIETOR_DOWNLINE_ID_ENV_VAR} must be a positive integer matching an active downlines.id record.`,
+    };
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return {
+      downlineId: null,
+      configured: true,
+      error: `${PROPRIETOR_DOWNLINE_ID_ENV_VAR} must be a positive integer matching an active downlines.id record.`,
+    };
+  }
+  return { downlineId: parsed, configured: true, error: null };
+}
 
 const BOT_TOKEN_PATTERN = /^\d{5,16}:[A-Za-z0-9_-]{30,80}$/;
 const BOT_TOKEN_REDACT_PATTERN = /\b\d{5,16}:[A-Za-z0-9_-]{20,80}\b/g;
@@ -114,6 +144,11 @@ export function validateTelegramConfig(
 
   if (ttl.error) {
     errors.push(ttl.error);
+  }
+
+  const proprietor = parseProprietorDownlineId(env);
+  if (proprietor.error) {
+    warnings.push(proprietor.error);
   }
 
   const configured = missingKeys.length === 0;
