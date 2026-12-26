@@ -80,33 +80,38 @@ describe('P0-D.3.1 targeted D-1 & D-2 unit checks', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })) as typeof fetch,
-      queryFn: (async () => ({
-        rows: [
-          {
-            id: 42,
-            session_id: 'sess_opt_a',
-            name: 'Synth Prospect',
-            age: 30,
-            sex: 'Male',
-            phone: '919876543210',
-            email: 'opt-a@example.com',
-            location: 'Mumbai',
-            sponsor_id: null,
-            referral_phone: null,
-            assigned_downline_id: null,
-            assignment_source: null,
-            downline_counted: 0,
-            utm_source: 'direct',
-            utm_campaign: 'test',
-            utm_content: 'default',
-            ref_id: 'DIRECT',
-            whatsapp_opt_in: true,
-            whatsapp_opt_out: false,
-            whatsapp_suppressed: false,
-          },
-        ],
-        rowCount: 1,
-      })) as unknown as typeof import('../db.ts').query,
+      queryFn: (async (text: string) => {
+        if (/FROM webinar_registrations/i.test(text)) {
+          return { rows: [], rowCount: 0 };
+        }
+        return {
+          rows: [
+            {
+              id: 42,
+              session_id: 'sess_opt_a',
+              name: 'Synth Prospect',
+              age: 30,
+              sex: 'Male',
+              phone: '919876543210',
+              email: 'opt-a@example.com',
+              location: 'Mumbai',
+              sponsor_id: null,
+              referral_phone: null,
+              assigned_downline_id: null,
+              assignment_source: null,
+              downline_counted: 0,
+              utm_source: 'direct',
+              utm_campaign: 'test',
+              utm_content: 'default',
+              ref_id: 'DIRECT',
+              whatsapp_opt_in: true,
+              whatsapp_opt_out: false,
+              whatsapp_suppressed: false,
+            },
+          ],
+          rowCount: 1,
+        };
+      }) as unknown as typeof import('../db.ts').query,
       withTransactionFn: async (fn) => {
         const mockClient = {
           query: async (text: string) => {

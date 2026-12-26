@@ -33,6 +33,7 @@ import {
   DEFAULT_FUNNEL_CONFIG,
   formatInr,
   formatPct,
+  isValidAnalyticsResponse,
   isValidTwelveDigitId,
   type PublicFunnelConfig,
   sanitizeDigitsOnly,
@@ -42,6 +43,7 @@ import DownlineTelegramDialog, {
   type DerivedTelegramAccountState,
   getTelegramStateMeta,
 } from '../components/DownlineTelegramDialog';
+import BookingReconciliationPanel from '../components/BookingReconciliationPanel';
 
 interface AdminDashboardProps {
   token: string | null;
@@ -58,6 +60,7 @@ export type AdminTab =
   | 'retention'
   | 'audience'
   | 'downlines'
+  | 'reconciliation'
   | 'spend'
   | 'settings'
   | 'partner';
@@ -347,12 +350,22 @@ export default function AdminDashboard({
         onSetToken(null);
         return;
       }
-      if (!analyticsRes.ok) {
-        throw new Error('Failed to load campaign analytics.');
+      if (analyticsRes.ok) {
+        const analyticsJson: unknown = await analyticsRes.json();
+        if (isValidAnalyticsResponse(analyticsJson)) {
+          setAnalytics(analyticsJson);
+        } else {
+          setAnalytics(null);
+          setDataError(
+            'Campaign analytics data is currently unavailable or incomplete. Other tabs such as Booking Reconciliation remain accessible.'
+          );
+        }
+      } else {
+        setAnalytics(null);
+        setDataError(
+          'Failed to load campaign analytics. Other tabs such as Booking Reconciliation remain accessible.'
+        );
       }
-
-      const analyticsJson = (await analyticsRes.json()) as AnalyticsResponse;
-      setAnalytics(analyticsJson);
 
       if (spendRes.ok) {
         const sJson = (await spendRes.json()) as { logs: SpendLogRow[] };
@@ -897,6 +910,7 @@ export default function AdminDashboard({
     { id: 'retention', label: 'Retention & Integrity', icon: <Activity className="w-4 h-4 shrink-0" /> },
     { id: 'audience', label: 'ASL & Browsers', icon: <Users className="w-4 h-4 shrink-0" /> },
     { id: 'downlines', label: 'Downlines & Leads', icon: <ShieldAlert className="w-4 h-4 shrink-0" /> },
+    { id: 'reconciliation', label: 'Booking Reconciliation', icon: <ShieldAlert className="w-4 h-4 shrink-0" /> },
     { id: 'spend', label: 'Ad Spend Ledger (INR)', icon: <IndianRupee className="w-4 h-4 shrink-0" /> },
     { id: 'settings', label: 'Funnel & Schedulers', icon: <Calendar className="w-4 h-4 shrink-0" /> },
     { id: 'partner', label: 'Partner Links', icon: <Link2 className="w-4 h-4 shrink-0" /> },
@@ -1128,6 +1142,44 @@ export default function AdminDashboard({
               ))}
             </div>
           )}
+
+          {/* Explicit Unavailable-Data State for Analytics Tabs (never fakes zeros or blocks other tabs) */}
+          {!loadingData &&
+            !analytics &&
+            (activeTab === 'overview' ||
+              activeTab === 'retention' ||
+              activeTab === 'audience' ||
+              activeTab === 'downlines') && (
+              <section
+                role="status"
+                className="bg-[var(--color-bg-surface)] border border-[var(--color-border-hairline)] rounded-none shadow-none p-6 space-y-3"
+              >
+                <h2 className="text-lg font-bold text-[var(--color-text-primary)]">
+                  Analytics Data Unavailable
+                </h2>
+                <p className="text-sm text-[var(--color-text-secondary)]">
+                  Campaign analytics could not be displayed because the response was missing or
+                  incomplete. No placeholder zero values are shown. You can retry with Refresh or
+                  continue using other sections such as Booking Reconciliation.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadAllData()}
+                    className="min-h-[38px] px-4 py-1.5 rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-surface)] hover:bg-[var(--color-brand-black)] text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-text-primary)] hover:text-[var(--color-text-inverse)] transition-colors cursor-pointer"
+                  >
+                    Retry Analytics
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('reconciliation')}
+                    className="min-h-[38px] px-4 py-1.5 rounded-none bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-black-hover)] text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-text-inverse)] transition-colors cursor-pointer"
+                  >
+                    Open Booking Reconciliation
+                  </button>
+                </div>
+              </section>
+            )}
 
           {/* ==============================================================
               TAB 1: OVERVIEW & ACQUISITION EFFICIENCY (INR)
@@ -2561,6 +2613,14 @@ export default function AdminDashboard({
                 </div>
               </section>
             </div>
+          )}
+
+          {/* TAB: BOOKING RECONCILIATION */}
+          {activeTab === 'reconciliation' && token && (
+            <BookingReconciliationPanel
+              token={token}
+              onUnauthorized={() => onSetToken(null)}
+            />
           )}
 
           {/* TAB 6: FUNNEL & SCHEDULER SETTINGS */}

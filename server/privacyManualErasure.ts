@@ -193,7 +193,9 @@ export async function executeControlledManualLeadErasure(
   }
   const phoneKey = phoneValidation.phoneKey;
 
-  // 3. Acquire subject advisory lock (defense-in-depth; external quiescence still required).
+  // 3. Acquire subject advisory lock AND normalized-phone booking lifecycle lock
+  //    (defense-in-depth serialization against concurrent booking recovery,
+  //    finalization, Cal.id processing, and administrative reconciliation).
   const lockRes = await client.query<{ locked: boolean }>(
     `SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked`,
     [`privacy_subj:${phoneKey}`]
@@ -203,6 +205,18 @@ export async function executeControlledManualLeadErasure(
       req.leadId,
       'ADVISORY_LOCK_BUSY',
       'Subject advisory lock is held by another transaction.',
+      phoneKey
+    );
+  }
+  const phoneLifecycleLockRes = await client.query<{ locked: boolean }>(
+    `SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS locked`,
+    ['phone_lifecycle', phoneKey]
+  );
+  if (phoneLifecycleLockRes.rows[0]?.locked !== true) {
+    return blocked(
+      req.leadId,
+      'ADVISORY_LOCK_BUSY',
+      'Phone booking lifecycle lock is held by another transaction.',
       phoneKey
     );
   }
@@ -316,21 +330,46 @@ export async function executeControlledManualLeadErasure(
     );
   }
 
+  // Block erasure ONLY while external dispatch or webhook processing is actively in flight
+  // (or WANotifier requires uncertain_manual_review reconciliation).
+  // Non-in-flight booking operations (`prepared`, `accepted_external`, `local_finalization_pending`,
+  // `uncertain_external`, `manual_review`) and non-in-flight Cal.id events (`pending`, `unmatched`,
+  // `ambiguous`, `conflict`, `failed_retryable`, `manual_review`) are deterministically erased
+  // below so unresolved booking records never block legitimate erasure requests indefinitely.
   const whCheckRes = await client.query<{ cnt: number }>(
     `SELECT COUNT(*)::int AS cnt
      FROM webhook_events
-     WHERE phone_key = $1
+     WHERE (
+       phone_key = $1
+       OR (provider = 'webinar_gg_op' AND recovery_payload->>'leadId' = $2::text)
+       OR (provider = 'cal_id' AND recovery_payload->>'matchedLeadId' = $2::text)
+     )
        AND (
-         status IN ('received', 'processing')
-         OR recovery_payload->>'dispatchState' IN ('dispatch_started', 'uncertain_manual_review')
+         (
+           provider = 'wanotifier'
+           AND (
+             status IN ('received', 'processing')
+             OR recovery_payload->>'dispatchState' IN ('dispatch_started', 'uncertain_manual_review')
+           )
+         )
+         OR (
+           provider = 'webinar_gg_op'
+           AND status = 'processing'
+           AND recovery_payload->>'opState' = 'dispatching'
+         )
+         OR (
+           provider = 'cal_id'
+           AND status = 'processing'
+           AND recovery_payload->>'eventState' = 'processing'
+         )
        )`,
-    [phoneKey]
+    [phoneKey, String(req.leadId)]
   );
   if (Number(whCheckRes.rows[0]?.cnt ?? 0) > 0) {
     return blocked(
       req.leadId,
       'ACTIVE_DISPATCH_FENCE',
-      `Blocked because ${whCheckRes.rows[0].cnt} webhook event(s) are unresolved or in dispatch_started/uncertain_manual_review state.`,
+      `Blocked because ${whCheckRes.rows[0].cnt} webhook/booking event(s) are actively in flight or in WANotifier dispatch_started/uncertain_manual_review state.`,
       phoneKey
     );
   }
@@ -456,6 +495,61 @@ export async function executeControlledManualLeadErasure(
     counts.scrubbedFunnelSessions = scrubSessRes.rowCount ?? 0;
   }
 
+  // 10b. Lead-owned booking operations (`webinar_gg_op`) and Cal.id events (`cal_id`)
+  //      must ALWAYS be scrubbed to non-PII erased tombstones even if a sibling lead
+  //      shares the phone number, and even if the booking operation is pending,
+  //      accepted_external, local_finalization_pending, uncertain_external, or manual_review.
+  //      This prevents recovery or admin reconciliation from restoring erased PII or
+  //      dispatching new external invitations after erasure.
+  const erasedAtIso = new Date(req.assessedAtMs).toISOString();
+  const scrubLeadWebinarOpsRes = await client.query(
+    `UPDATE webhook_events
+     SET phone_key = NULL,
+         ref_id = NULL,
+         error_details = NULL,
+         delivery_id = ('erased:wbop:' || id::text),
+         status = 'ignored',
+         processed_at = COALESCE(processed_at, NOW()),
+         recovery_payload = jsonb_build_object(
+           'kind', 'webinar_gg_op',
+           'opState', 'erased',
+           'redacted', true,
+           'manualReconciliation', false,
+           'erasedAtIso', $2::text,
+           'updatedAtIso', $2::text
+         )
+     WHERE provider = 'webinar_gg_op'
+       AND recovery_payload->>'leadId' = $1::text
+       AND COALESCE(recovery_payload->>'opState', '') <> 'dispatching'
+       AND COALESCE(recovery_payload->>'opState', '') <> 'erased'`,
+    [String(req.leadId), erasedAtIso]
+  );
+  counts.scrubbedWebhooks += scrubLeadWebinarOpsRes.rowCount ?? 0;
+
+  const scrubLeadCalEventsRes = await client.query(
+    `UPDATE webhook_events
+     SET phone_key = NULL,
+         ref_id = NULL,
+         error_details = NULL,
+         delivery_id = ('erased:cal:' || id::text),
+         status = 'ignored',
+         processed_at = COALESCE(processed_at, NOW()),
+         recovery_payload = jsonb_build_object(
+           'kind', 'cal_id_event',
+           'eventState', 'erased',
+           'redacted', true,
+           'manualReconciliation', false,
+           'erasedAtIso', $2::text,
+           'updatedAtIso', $2::text
+         )
+     WHERE provider = 'cal_id'
+       AND recovery_payload->>'matchedLeadId' = $1::text
+       AND COALESCE(recovery_payload->>'eventState', '') <> 'processing'
+       AND COALESCE(recovery_payload->>'eventState', '') <> 'erased'`,
+    [String(req.leadId), erasedAtIso]
+  );
+  counts.scrubbedWebhooks += scrubLeadCalEventsRes.rowCount ?? 0;
+
   // 11. Shared phone-keyed tables: NEVER delete/scrub when an active Indian sibling lead exists!
   let activeStopSuppressionPreserved = false;
   let consentEvidencePreserved = false;
@@ -467,17 +561,47 @@ export async function executeControlledManualLeadErasure(
     );
     counts.deletedReferrals = delRefRes.rowCount ?? 0;
 
-    // Scrub resolved webhook payloads; preserve message.received.dedup anchors with PII removed.
+    // Scrub remaining phone-keyed non-in-flight booking records (e.g. unmatched Cal.id or
+    // Webinar.gg ops whose leadId was null).
+    const scrubUnlinkedBookingRes = await client.query(
+      `UPDATE webhook_events
+       SET phone_key = NULL,
+           ref_id = NULL,
+           error_details = NULL,
+           delivery_id = (
+             CASE WHEN provider = 'webinar_gg_op' THEN 'erased:wbop:' ELSE 'erased:cal:' END || id::text
+           ),
+           status = 'ignored',
+           processed_at = COALESCE(processed_at, NOW()),
+           recovery_payload = jsonb_build_object(
+             'kind', CASE WHEN provider = 'webinar_gg_op' THEN 'webinar_gg_op' ELSE 'cal_id_event' END,
+             'opState', CASE WHEN provider = 'webinar_gg_op' THEN 'erased' ELSE NULL END,
+             'eventState', CASE WHEN provider = 'cal_id' THEN 'erased' ELSE NULL END,
+             'redacted', true,
+             'manualReconciliation', false,
+             'erasedAtIso', $2::text,
+             'updatedAtIso', $2::text
+           )
+       WHERE phone_key = $1
+         AND provider IN ('webinar_gg_op', 'cal_id')
+         AND NOT (provider = 'webinar_gg_op' AND status = 'processing' AND recovery_payload->>'opState' = 'dispatching')
+         AND NOT (provider = 'cal_id' AND status = 'processing' AND recovery_payload->>'eventState' = 'processing')`,
+      [phoneKey, erasedAtIso]
+    );
+    counts.scrubbedWebhooks += scrubUnlinkedBookingRes.rowCount ?? 0;
+
+    // Scrub resolved WANotifier webhook payloads; preserve message.received.dedup anchors with PII removed.
     const scrubWhRes = await client.query(
       `UPDATE webhook_events
        SET phone_key = NULL,
            recovery_payload = '{"redacted":true}'::jsonb
        WHERE phone_key = $1
+         AND provider NOT IN ('webinar_gg_op', 'cal_id')
          AND status IN ('processed', 'ignored')
          AND event_type <> 'message.received.dedup'`,
       [phoneKey]
     );
-    counts.scrubbedWebhooks = scrubWhRes.rowCount ?? 0;
+    counts.scrubbedWebhooks += scrubWhRes.rowCount ?? 0;
 
     const scrubDedupRes = await client.query(
       `UPDATE webhook_events
@@ -569,7 +693,9 @@ export async function executeControlledManualLeadErasure(
 export interface ResidualPiiScanTarget {
   name: string;
   email: string;
+  emailHash?: string;
   joinToken?: string;
+  evidenceRef?: string;
   sessionId: string;
   phoneKey: string;
   auditEventId: number;
@@ -641,8 +767,8 @@ export async function scanResidualPiiForLead(
     checks.push(
       {
         source: 'webhook_events',
-        sql: 'SELECT COUNT(*)::int AS cnt FROM webhook_events WHERE phone_key = $1 OR recovery_payload::text ILIKE $2',
-        params: [target.phoneKey, `%${target.name}%`],
+        sql: 'SELECT COUNT(*)::int AS cnt FROM webhook_events WHERE phone_key = $1 OR recovery_payload::text ILIKE $2 OR recovery_payload::text ILIKE $3',
+        params: [target.phoneKey, `%${target.name}%`, `%${target.email}%`],
       },
       {
         source: 'whatsapp_referrals',
@@ -655,6 +781,27 @@ export async function scanResidualPiiForLead(
         params: [`%${target.name}%`],
       }
     );
+    if (target.joinToken) {
+      checks.push({
+        source: 'webhook_events_join_token',
+        sql: 'SELECT COUNT(*)::int AS cnt FROM webhook_events WHERE recovery_payload::text ILIKE $1',
+        params: [`%${target.joinToken}%`],
+      });
+    }
+    if (target.emailHash) {
+      checks.push({
+        source: 'webhook_events_email_hash',
+        sql: 'SELECT COUNT(*)::int AS cnt FROM webhook_events WHERE recovery_payload::text ILIKE $1 OR delivery_id ILIKE $1',
+        params: [`%${target.emailHash}%`],
+      });
+    }
+    if (target.evidenceRef) {
+      checks.push({
+        source: 'webhook_events_evidence_ref',
+        sql: 'SELECT COUNT(*)::int AS cnt FROM webhook_events WHERE recovery_payload::text ILIKE $1',
+        params: [`%${target.evidenceRef}%`],
+      });
+    }
   }
 
   for (const check of checks) {

@@ -31,6 +31,7 @@ import {
   createTelegramBotClient,
   createTelegramNotificationService,
 } from './telegram.ts';
+import { recoverPendingBookingOperations } from './bookingReconciliation.ts';
 import { recoverPendingWaNotifierWebhooks } from './wanotifierWebhook.ts';
 import { createWhatsAppService } from './whatsapp.ts';
 
@@ -456,16 +457,134 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
                   throw createSessionBrokenError(failure);
                 }
                 try {
-                  const resRecovery = await recoverWebhooks({
-                    runner: r,
-                    sendWhatsAppNotification: guardedSendWhatsApp,
-                    getNowMs,
-                    getEnv,
-                    budget: b,
-                    sectionDeadlineMs,
-                  });
-                  webhookRecovery = resRecovery;
-                  return resRecovery;
+                  // Fair rotation across the 3 isolated recovery categories so sustained
+                  // WANotifier webhook backlogs can never indefinitely starve Webinar.gg
+                  // or Cal.id recovery, while preserving unused-budget redistribution.
+                  const recoveryOrderBase = ['wanotifier', 'webinar_gg_op', 'cal_id'] as const;
+                  const shift = Math.abs(rotationIndex) % recoveryOrderBase.length;
+                  const rotatedCategories = [
+                    ...recoveryOrderBase.slice(shift),
+                    ...recoveryOrderBase.slice(0, shift),
+                  ] as Array<'wanotifier' | 'webinar_gg_op' | 'cal_id'>;
+
+                  const effectiveSectionDeadline =
+                    sectionDeadlineMs !== undefined
+                      ? Math.min(b.processingDeadlineMs, sectionDeadlineMs)
+                      : b.processingDeadlineMs;
+
+                  let resRecovery: CronWebhookRecoverySummary = {
+                    attempted: 0,
+                    recovered: 0,
+                    expired: 0,
+                    markedUncertain: 0,
+                    deferred: 0,
+                    budgetExhausted: false,
+                    partial: false,
+                  };
+                  let bookingRecovery = {
+                    webinarOpsMarkedUncertain: 0,
+                    webinarOpsAttempted: 0,
+                    webinarOpsFinalized: 0,
+                    webinarOpsDeferred: 0,
+                    webinarOpsOldestAgeMs: null as number | null,
+                    calEventsAttempted: 0,
+                    calEventsRecovered: 0,
+                    calEventsDeferred: 0,
+                    calEventsOldestAgeMs: null as number | null,
+                    deferred: 0,
+                    budgetExhausted: false,
+                  };
+
+                  for (let catIdx = 0; catIdx < rotatedCategories.length; catIdx += 1) {
+                    if (getSessionFailure()) {
+                      throw createSessionBrokenError(getSessionFailure()!);
+                    }
+                    if (!b.canStartDbOp(effectiveSectionDeadline)) {
+                      break;
+                    }
+                    const cat = rotatedCategories[catIdx];
+                    const remainingCats = rotatedCategories.length - catIdx;
+                    const remMs = Math.max(0, effectiveSectionDeadline - b.nowMs());
+                    const catSliceMs =
+                      remainingCats <= 1
+                        ? remMs
+                        : Math.max(b.config.minDbOpBudgetMs, Math.floor(remMs / remainingCats));
+                    const catDeadlineMs = Math.min(effectiveSectionDeadline, b.nowMs() + catSliceMs);
+
+                    if (cat === 'wanotifier') {
+                      resRecovery = await recoverWebhooks({
+                        runner: r,
+                        sendWhatsAppNotification: guardedSendWhatsApp,
+                        getNowMs,
+                        getEnv,
+                        budget: b,
+                        sectionDeadlineMs: catDeadlineMs,
+                      });
+                    } else if (cat === 'webinar_gg_op') {
+                      const wbOut = await recoverPendingBookingOperations({
+                        runner: r,
+                        budget: b,
+                        sectionDeadlineMs: catDeadlineMs,
+                        calIdFallbackUrl: funnelConfig.CAL_ID_URL,
+                        getNowMs,
+                        getEnv,
+                        categoryOrder: ['webinar_gg_op'],
+                        subDeadlines: { webinar_gg_op: catDeadlineMs },
+                      });
+                      bookingRecovery.webinarOpsMarkedUncertain += wbOut.webinarOpsMarkedUncertain;
+                      bookingRecovery.webinarOpsAttempted += wbOut.webinarOpsAttempted;
+                      bookingRecovery.webinarOpsFinalized += wbOut.webinarOpsFinalized;
+                      bookingRecovery.webinarOpsDeferred += wbOut.webinarOpsDeferred;
+                      bookingRecovery.webinarOpsOldestAgeMs = wbOut.webinarOpsOldestAgeMs;
+                      bookingRecovery.deferred += wbOut.deferred;
+                      bookingRecovery.budgetExhausted =
+                        bookingRecovery.budgetExhausted || wbOut.budgetExhausted;
+                    } else {
+                      const calOut = await recoverPendingBookingOperations({
+                        runner: r,
+                        budget: b,
+                        sectionDeadlineMs: catDeadlineMs,
+                        calIdFallbackUrl: funnelConfig.CAL_ID_URL,
+                        getNowMs,
+                        getEnv,
+                        categoryOrder: ['cal_id'],
+                        subDeadlines: { cal_id: catDeadlineMs },
+                      });
+                      bookingRecovery.calEventsAttempted += calOut.calEventsAttempted;
+                      bookingRecovery.calEventsRecovered += calOut.calEventsRecovered;
+                      bookingRecovery.calEventsDeferred += calOut.calEventsDeferred;
+                      bookingRecovery.calEventsOldestAgeMs = calOut.calEventsOldestAgeMs;
+                      bookingRecovery.deferred += calOut.deferred;
+                      bookingRecovery.budgetExhausted =
+                        bookingRecovery.budgetExhausted || calOut.budgetExhausted;
+                    }
+                  }
+
+                  const anyDeferred = (resRecovery.deferred ?? 0) + bookingRecovery.deferred;
+                  const globalBudgetExhausted = !b.canStartDbOp(effectiveSectionDeadline);
+                  const combinedRecovery: CronWebhookRecoverySummary = {
+                    attempted:
+                      resRecovery.attempted +
+                      bookingRecovery.webinarOpsAttempted +
+                      bookingRecovery.calEventsAttempted,
+                    recovered:
+                      resRecovery.recovered +
+                      bookingRecovery.webinarOpsFinalized +
+                      bookingRecovery.calEventsRecovered,
+                    expired: resRecovery.expired,
+                    markedUncertain:
+                      resRecovery.markedUncertain + bookingRecovery.webinarOpsMarkedUncertain,
+                    deferred: anyDeferred,
+                    budgetExhausted:
+                      globalBudgetExhausted ||
+                      (Boolean(resRecovery.budgetExhausted) && anyDeferred > 0),
+                    partial:
+                      Boolean(resRecovery.partial) ||
+                      anyDeferred > 0 ||
+                      bookingRecovery.budgetExhausted,
+                  };
+                  webhookRecovery = combinedRecovery;
+                  return combinedRecovery;
                 } catch (err) {
                   if (getSessionFailure() || isUncertainSessionError(err)) {
                     throw err;

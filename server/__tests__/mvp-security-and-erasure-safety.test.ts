@@ -365,7 +365,17 @@ describe('Shared controlled manual erasure procedure & safety guards', () => {
     assert.equal(sqlLog.some((s) => /DELETE FROM whatsapp_referrals/i.test(s)), false);
     assert.equal(sqlLog.some((s) => /DELETE FROM whatsapp_consents/i.test(s)), false);
     assert.equal(sqlLog.some((s) => /UPDATE funnel_sessions/i.test(s)), false);
-    assert.equal(sqlLog.some((s) => /UPDATE webhook_events/i.test(s)), false);
+    // Shared non-booking (WANotifier) webhook events remain preserved for the sibling lead;
+    // only lead-owned booking operations/events (`leadId` / `matchedLeadId`) are scrubbed.
+    assert.equal(
+      sqlLog.some(
+        (s) =>
+          /UPDATE webhook_events/i.test(s) &&
+          !/provider = 'webinar_gg_op'/i.test(s) &&
+          !/provider = 'cal_id'/i.test(s)
+      ),
+      false
+    );
   });
 
   it('blocks holds (including consent_evidence / webhook_event), in-flight jobs, and dispatch fences', async () => {

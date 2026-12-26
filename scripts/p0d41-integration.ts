@@ -637,6 +637,7 @@ async function main() {
           },
         });
         let calErr: string | null = null;
+        const calMockRes = makeMockRes();
         try {
           await failCalHandler(
             {
@@ -651,11 +652,12 @@ async function main() {
                 },
               },
             } as unknown as Request,
-            makeMockRes().res
+            calMockRes.res
           );
         } catch (err) {
           calErr = (err as Error).message;
         }
+        const calOutcome = calMockRes.get();
         const calLeadAfter = (await observerPool.query<{ booking_status: string; cal_booking_uid: string | null }>('SELECT booking_status, cal_booking_uid FROM leads WHERE id = $1', [calLead.id])).rows[0];
 
         // G3: Webinar registration injected outbox failure after external invite succeeded (reports reconciliation contract)
@@ -711,7 +713,12 @@ async function main() {
             leadErr === 'INJECTED_DL_JOB_FAILURE' &&
             Number(leadCount.rows[0].c) === 0 &&
             Number(jobCount.rows[0].c) === 0 &&
-            calErr === 'INJECTED_CAL_OUTBOX_FAILURE' &&
+            // P0-D.5.1: Cal.id event is durably persisted as failed_retryable (pending_recovery)
+            // while the booking transaction still rolls back completely (zero partial mutation).
+            calErr === null &&
+            calOutcome.statusCode === 200 &&
+            calOutcome.body?.status === 'pending_recovery' &&
+            calOutcome.body?.retryable === true &&
             calLeadAfter.booking_status === 'lead' &&
             calLeadAfter.cal_booking_uid === null &&
             webErr === 'INJECTED_WEB_OUTBOX_FAILURE' &&
@@ -721,10 +728,11 @@ async function main() {
           detail: {
             leadRolledBack: Number(leadCount.rows[0].c) === 0 && Number(jobCount.rows[0].c) === 0,
             calRolledBack: calLeadAfter.booking_status === 'lead',
+            calPersistedForRecovery: calOutcome.body?.status === 'pending_recovery',
             webRolledBack: Number(wrAfter.rows[0].c) === 0 && webLeadAfter.booking_status === 'lead',
             externalInviteSucceededBeforeLocalFailure: externalInviteCalls === 1,
             externalReconciliationNote:
-              'External Webinar.gg invite is not automatically reversed on local DB rollback; retry of registration re-uses ON CONFLICT(webinar_id, email) + UNIQUE(job_key) idempotently.',
+              'P0-D.5.1 durable op records local_finalization_pending; Cal.id records failed_retryable (pending_recovery) while rolling back booking writes.',
           },
         };
       }
@@ -1558,6 +1566,7 @@ async function main() {
       if (tracker.leadIds.length > 0) cleanupDetails.deletedLeads = (await observerPool.query('DELETE FROM leads WHERE id = ANY($1::int[])', [tracker.leadIds])).rowCount ?? 0;
       if (tracker.sessionIds.length > 0) cleanupDetails.deletedSessions = (await observerPool.query('DELETE FROM funnel_sessions WHERE session_id = ANY($1::text[])', [tracker.sessionIds])).rowCount ?? 0;
       if (tracker.phoneKeys.length > 0) {
+        cleanupDetails.deletedWebhookEvents = (await observerPool.query(`DELETE FROM webhook_events WHERE provider = ANY($1::text[]) AND (phone_key = ANY($2::text[]) OR delivery_id LIKE $3 OR ref_id LIKE $3)`, [['cal_id', 'webinar_gg_op'], tracker.phoneKeys, `%${RUN_ID}%`])).rowCount ?? 0;
         cleanupDetails.deletedConsents = (await observerPool.query('DELETE FROM whatsapp_consents WHERE phone_key = ANY($1::text[])', [tracker.phoneKeys])).rowCount ?? 0;
         cleanupDetails.deletedOptOuts = (await observerPool.query('DELETE FROM whatsapp_opt_outs WHERE phone_key = ANY($1::text[])', [tracker.phoneKeys])).rowCount ?? 0;
       }

@@ -1024,109 +1024,147 @@ async function main() {
     // ------------------------------------------------------------------
     // C. Cron Execution Budget Validation (real handler + real runWhatsAppCronCycle)
     // ------------------------------------------------------------------
-    await record('C1-small-synthetic-workload', 'Small synthetic workload processed end-to-end with mocked provider', async () => {
-      const leadRes = await observerPool.query<{ id: number }>(
-        `INSERT INTO leads (
-           session_id, name, age, age_bracket, sex, location, city_tier, phone,
-           whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
-           nudge_anchor_at, created_at
-         ) VALUES ($1, $2, 30, '25-34', 'Male', 'Mumbai', 'Tier 1', '9999900001',
-           TRUE, $3, 'p0d2_synthetic', 'v1', NOW() - INTERVAL '4 hours', $3)
-         RETURNING id`,
-        [`p0d2-sess-${RUN_ID}-1`, `P0D2 Synthetic ${RUN_ID}`, new Date(Date.now() - 4 * 3600_000).toISOString()]
-      );
-      const leadId = leadRes.rows[0].id;
-      trackedLeadIds.push(leadId);
+    await record('C1-small-synthetic-workload', 'Small synthetic workload processed end-to-end with mocked provider (canonical key, both rotation orderings)', async () => {
+      const orderingResults: Array<Record<string, unknown>> = [];
+      let allOrderingsPassed = true;
 
-      const jobKey = `p0d2-job-1-${RUN_ID}`;
-      const jobRes = await observerPool.query<{ id: number }>(
-        `INSERT INTO whatsapp_outbound_jobs (
-           job_key, channel, recipient_role, workflow, lead_id,
-           phone_key, destination_phone, recipient_name, payload,
-           status, attempts, max_attempts, next_attempt_at
-         ) VALUES (
-           $1, 'whatsapp', 'lead', 'crestline_nudge_01_gentle', $2,
-           '9999900001', '919999900001', 'P0D2 Synthetic',
-           $3::jsonb, 'pending', 0, 5, NOW() - INTERVAL '1 minute'
-         )
-         RETURNING id`,
-        [jobKey, leadId, JSON.stringify({ variables: { firstName: 'Synth' }, metadata: { stage: 1 } })]
-      );
-      const jobId = jobRes.rows[0].id;
-      trackedJobIds.push(jobId);
+      for (const cfg of [
+        { label: 'outbox_before_nudges', rotationIndex: 0, phone: '9999900001', suffix: '1a' },
+        { label: 'nudges_before_outbox', rotationIndex: 1, phone: '9999900009', suffix: '1b' },
+      ]) {
+        const leadRes = await observerPool.query<{ id: number }>(
+          `INSERT INTO leads (
+             session_id, name, age, age_bracket, sex, location, city_tier, phone,
+             whatsapp_opt_in, whatsapp_opt_in_at, whatsapp_consent_source, whatsapp_consent_version,
+             nudge_anchor_at, created_at
+           ) VALUES ($1, $2, 30, '25-34', 'Male', 'Mumbai', 'Tier 1', $3,
+             TRUE, $4, 'p0d2_synthetic', 'v1', NOW() - INTERVAL '4 hours', $4)
+           RETURNING id`,
+          [
+            `p0d2-sess-${RUN_ID}-${cfg.suffix}`,
+            `P0D2 Synthetic ${RUN_ID} ${cfg.suffix}`,
+            cfg.phone,
+            new Date(Date.now() - 4 * 3600_000).toISOString(),
+          ]
+        );
+        const leadId = leadRes.rows[0].id;
+        trackedLeadIds.push(leadId);
 
-      let providerCalls = 0;
-      const log = createSilentLogger();
-      const handler = createCronRunHandler({
-        getCronSecret: () => SYNTHETIC_CRON_SECRET,
-        connectCronClient: () => cronPoolA.connect(),
-        getEnv: () => ({ CRON_SECRET: SYNTHETIC_CRON_SECRET, WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
-        logger: log.logger,
-        runCronCycle: (opts) =>
-          runWhatsAppCronCycle({
-            ...opts,
-            sendWhatsAppNotification: async (): Promise<WhatsAppSendResult> => {
-              providerCalls += 1;
-              return {
-                ok: true,
-                accepted: true,
-                deliveryConfirmed: false,
-                reconciliationRequired: false,
-                state: 'accepted',
-                retryable: false,
-                provider: 'wanotifier',
-                workflow: 'crestline_nudge_01_gentle',
-                recipientPhone: '919999900001',
-                httpStatus: 200,
-                providerMessageId: `p0d2-mock-msg-${RUN_ID}`,
-                providerResponse: { mocked: true },
-                errorCategory: null,
-                errorCode: null,
-                errorMessage: null,
-                attempts: 1,
-              };
-            },
-            sendTelegramNotification: async () => {
-              throw new Error('Unexpected Telegram call');
-            },
-          }),
-      });
-      const call = createMockReqRes();
-      await handler(call.req, call.res);
-      const st = call.getState();
+        // Canonical production job key matching server/cronJobs.ts:
+        const jobKey = `crestline_nudge_01_gentle:lead:${leadId}`;
+        const jobRes = await observerPool.query<{ id: number }>(
+          `INSERT INTO whatsapp_outbound_jobs (
+             job_key, channel, recipient_role, workflow, lead_id,
+             phone_key, destination_phone, recipient_name, payload,
+             status, attempts, max_attempts, next_attempt_at
+           ) VALUES (
+             $1, 'whatsapp', 'lead', 'crestline_nudge_01_gentle', $2,
+             $3, $4, 'P0D2 Synthetic',
+             $5::jsonb, 'pending', 0, 5, NOW() - INTERVAL '1 minute'
+           )
+           RETURNING id`,
+          [
+            jobKey,
+            leadId,
+            cfg.phone,
+            `91${cfg.phone}`,
+            JSON.stringify({ variables: { firstName: 'Synth' }, metadata: { stage: 1 } }),
+          ]
+        );
+        const jobId = jobRes.rows[0].id;
+        trackedJobIds.push(jobId);
 
-      const afterJob = await observerPool.query<{ status: string; attempts: number }>(
-        `SELECT status, attempts FROM whatsapp_outbound_jobs WHERE id = $1`,
-        [jobId]
-      );
-      const logs = await observerPool.query<{ id: number }>(
-        `SELECT id FROM whatsapp_message_logs WHERE job_id = $1`,
-        [jobId]
-      );
-      for (const r of logs.rows) trackedLogIds.push(r.id);
+        let providerCalls = 0;
+        const log = createSilentLogger();
+        const handler = createCronRunHandler({
+          getCronSecret: () => SYNTHETIC_CRON_SECRET,
+          connectCronClient: () => cronPoolA.connect(),
+          getEnv: () => ({ CRON_SECRET: SYNTHETIC_CRON_SECRET, WHATSAPP_LEAD_NOTIFICATIONS_ENABLED: 'true' }),
+          logger: log.logger,
+          runCronCycle: (opts) =>
+            runWhatsAppCronCycle({
+              ...opts,
+              rotationIndex: cfg.rotationIndex,
+              sendWhatsAppNotification: async (): Promise<WhatsAppSendResult> => {
+                providerCalls += 1;
+                return {
+                  ok: true,
+                  accepted: true,
+                  deliveryConfirmed: false,
+                  reconciliationRequired: false,
+                  state: 'accepted',
+                  retryable: false,
+                  provider: 'wanotifier',
+                  workflow: 'crestline_nudge_01_gentle',
+                  recipientPhone: `91${cfg.phone}`,
+                  httpStatus: 200,
+                  providerMessageId: `p0d2-mock-msg-${RUN_ID}-${cfg.suffix}`,
+                  providerResponse: { mocked: true },
+                  errorCategory: null,
+                  errorCode: null,
+                  errorMessage: null,
+                  attempts: 1,
+                };
+              },
+              sendTelegramNotification: async () => {
+                throw new Error('Unexpected Telegram call');
+              },
+            }),
+        });
+        const call = createMockReqRes();
+        await handler(call.req, call.res);
+        const st = call.getState();
 
-      // Clean up C1 fixture immediately so C2/C3 run against isolated fixtures
-      if (logs.rows.length > 0) {
-        await observerPool.query('DELETE FROM whatsapp_message_logs WHERE job_id = $1', [jobId]);
-      }
-      await observerPool.query('DELETE FROM whatsapp_outbound_jobs WHERE id = $1', [jobId]);
-      await observerPool.query('DELETE FROM leads WHERE id = $1', [leadId]);
-      trackedJobIds.pop();
-      trackedLeadIds.pop();
+        const allJobsForLead = await observerPool.query<{ id: number; job_key: string; status: string; attempts: number }>(
+          `SELECT id, job_key, status, attempts FROM whatsapp_outbound_jobs WHERE lead_id = $1 ORDER BY id ASC`,
+          [leadId]
+        );
+        const logs = await observerPool.query<{ id: number }>(
+          `SELECT id FROM whatsapp_message_logs WHERE lead_id = $1 OR job_id = $2`,
+          [leadId, jobId]
+        );
+        for (const r of logs.rows) trackedLogIds.push(r.id);
 
-      return {
-        passed:
+        const jobRow = allJobsForLead.rows[0];
+        const orderingOk =
           st.statusCode === 200 &&
           providerCalls === 1 &&
-          afterJob.rows[0]?.status === 'accepted' &&
-          afterJob.rows[0]?.attempts === 1,
-        detail: {
+          allJobsForLead.rows.length === 1 &&
+          jobRow?.id === jobId &&
+          jobRow?.job_key === jobKey &&
+          jobRow?.status === 'accepted' &&
+          jobRow?.attempts === 1;
+        if (!orderingOk) allOrderingsPassed = false;
+
+        orderingResults.push({
+          label: cfg.label,
+          rotationIndex: cfg.rotationIndex,
           httpStatus: st.statusCode,
           durationMs: st.body?.durationMs,
           providerCalls,
-          jobStatus: afterJob.rows[0]?.status,
-          jobAttempts: afterJob.rows[0]?.attempts,
+          totalJobsForLead: allJobsForLead.rows.length,
+          canonicalKeyMatch: jobRow?.job_key === jobKey,
+          jobStatus: jobRow?.status,
+          jobAttempts: jobRow?.attempts,
           messageLogsCreated: logs.rows.length,
+          passed: orderingOk,
+        });
+
+        // Clean up immediately so subsequent ordering / C2 / C3 run cleanly
+        if (logs.rows.length > 0) {
+          await observerPool.query('DELETE FROM whatsapp_message_logs WHERE lead_id = $1 OR job_id = $2', [leadId, jobId]);
+        }
+        await observerPool.query('DELETE FROM whatsapp_outbound_jobs WHERE lead_id = $1 OR id = $2', [leadId, jobId]);
+        await observerPool.query('DELETE FROM leads WHERE id = $1', [leadId]);
+        trackedJobIds.pop();
+        trackedLeadIds.pop();
+        for (let k = 0; k < logs.rows.length; k += 1) trackedLogIds.pop();
+      }
+
+      return {
+        passed: allOrderingsPassed,
+        detail: {
+          orderings: orderingResults,
         },
       };
     });
