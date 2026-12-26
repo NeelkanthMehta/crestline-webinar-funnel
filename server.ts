@@ -11,6 +11,10 @@ import {
   reconcileOutboundWhatsAppJob,
 } from './server/notificationJobs.ts';
 import {
+  createBookingReconciliationListHandler,
+  createBookingReconciliationResolveHandler,
+} from './server/bookingAdmin.ts';
+import {
   createCalIdWebhookHandler,
   createLegacyWebinarRegisterHandler,
   formatBookingReminderTime as formatReminderTime,
@@ -1132,6 +1136,23 @@ async function startServer() {
       }
       res.json({ ok: true, id: jobId, status: result.status, flagSynced: result.flagSynced });
     })
+  );
+
+  // Admin Booking Reconciliation (privacy-safe listing, summary counts, and guarded resolution)
+  app.get(
+    '/api/admin/booking-reconciliation',
+    requireAdminAuth,
+    asyncHandler(createBookingReconciliationListHandler())
+  );
+
+  app.post(
+    '/api/admin/booking-reconciliation/:id/resolve',
+    requireAdminAuth,
+    asyncHandler(
+      createBookingReconciliationResolveHandler({
+        getCalIdFallbackUrl: async () => (await getPublicFunnelConfig()).CAL_ID_URL,
+      })
+    )
   );
 
   // Leads & Outcome Updates

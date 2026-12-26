@@ -617,3 +617,60 @@ export interface AnalyticsResponse {
     utm_campaigns: string[];
   };
 }
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+/**
+ * Runtime contract guard for GET /api/admin/analytics responses so missing or
+ * incomplete analytics payloads never crash the Admin Dashboard (or hide
+ * unrelated tabs such as Booking Reconciliation) and are never silently coerced
+ * into fake zero values.
+ */
+export function isValidAnalyticsResponse(raw: unknown): raw is AnalyticsResponse {
+  if (!isPlainRecord(raw)) return false;
+  const summary = raw.summary;
+  if (!isPlainRecord(summary)) return false;
+  if (
+    !isPlainRecord(summary.counts) ||
+    !isPlainRecord(summary.efficiency_inr) ||
+    !isPlainRecord(summary.conversion_rates) ||
+    !isPlainRecord(summary.watch_integrity) ||
+    !Array.isArray(summary.retention_curve)
+  ) {
+    return false;
+  }
+  const asl = raw.asl_breakdown;
+  if (
+    !isPlainRecord(asl) ||
+    !Array.isArray(asl.age_brackets) ||
+    !Array.isArray(asl.city_tiers) ||
+    !Array.isArray(asl.genders) ||
+    !Array.isArray(asl.top_cities)
+  ) {
+    return false;
+  }
+  const browsers = raw.browser_split;
+  if (
+    !isPlainRecord(browsers) ||
+    !Array.isArray(browsers.groups) ||
+    !Array.isArray(browsers.environments)
+  ) {
+    return false;
+  }
+  const filterOptions = raw.filter_options;
+  if (
+    !isPlainRecord(filterOptions) ||
+    !Array.isArray(filterOptions.utm_sources) ||
+    !Array.isArray(filterOptions.utm_campaigns)
+  ) {
+    return false;
+  }
+  return (
+    Array.isArray(raw.campaigns) &&
+    Array.isArray(raw.daily_spend) &&
+    Array.isArray(raw.daily_spend_trend) &&
+    Array.isArray(raw.downline_outcomes)
+  );
+}

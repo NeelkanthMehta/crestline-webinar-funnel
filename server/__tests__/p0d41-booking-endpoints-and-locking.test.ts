@@ -78,7 +78,58 @@ describe('P0-D.4.1 booking endpoint DI seams & HTTP middleware wiring', () => {
       createCalIdWebhookHandler({
         getWebhookSecret: () => secret,
         isProduction: () => true,
-        queryFn: (async () => ({ rows: [lead], rowCount: 1 })) as unknown as typeof import('../db.ts').query,
+        queryFn: (async (sql: string) => {
+      if (/FROM webinar_registrations/i.test(sql)) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (/INSERT INTO webhook_events/i.test(sql)) {
+            return {
+              rows: [{
+                id: 701,
+                provider: 'cal_id',
+                delivery_id: 'cal:test',
+                event_type: 'BOOKING_CREATED',
+                phone_key: '9876543210',
+                ref_id: 'cal_uid_1',
+                recovery_payload: {
+                  kind: 'cal_id_event',
+                  eventState: 'processing',
+                  normalizedEvent: 'BOOKING_CREATED',
+                  bookingUid: 'cal_uid_1',
+                  rescheduleUid: null,
+                  eventTitle: 'Personal 1-on-1 Call',
+                  appointmentStart: new Date(Date.now() + 86_400_000).toISOString(),
+                  startRaw: null,
+                  joinUrl: 'https://cal.id/room/1',
+                  phoneKey: '9876543210',
+                  attendeeNameHint: 'Synth Lead',
+                  attendeeEmailHash: null,
+                  providerCreatedAt: null,
+                  matchedLeadId: null,
+                  manualReconciliation: false,
+                  reasonCode: null,
+                  updatedAtIso: new Date().toISOString(),
+                },
+                status: 'processing',
+                error_details: null,
+                attempts: 1,
+                received_at: new Date().toISOString(),
+                processed_at: null,
+              }],
+              rowCount: 1,
+            };
+          }
+          if (/SELECT id FROM webhook_events/i.test(sql)) {
+            return { rows: [], rowCount: 0 };
+          }
+          if (/UPDATE webhook_events/i.test(sql)) {
+            return { rows: [{ id: 701 }], rowCount: 1 };
+          }
+          if (/WHERE cal_booking_uid = \$1/i.test(sql)) {
+            return { rows: [], rowCount: 0 };
+          }
+          return { rows: [lead], rowCount: 1 };
+        }) as unknown as typeof import('../db.ts').query,
         withTransactionFn: async (fn) => {
           const mockClient = {
             query: async (sql: string) => {
@@ -86,6 +137,7 @@ describe('P0-D.4.1 booking endpoint DI seams & HTTP middleware wiring', () => {
               else if (/pg_advisory_xact_lock/i.test(sql)) calls.push('advisory_lock');
               else if (/SELECT id, session_id/i.test(sql)) return { rows: [lead], rowCount: 1 };
               else if (/UPDATE leads/i.test(sql) && /booking_status/i.test(sql)) calls.push('update_lead_booked');
+              else if (/UPDATE webhook_events/i.test(sql)) return { rows: [{ id: 701 }], rowCount: 1 };
               return { rows: [], rowCount: 0 };
             },
           } as unknown as PoolClient;
@@ -214,12 +266,41 @@ describe('P0-D.4.1 booking endpoint DI seams & HTTP middleware wiring', () => {
         timezone: 'Asia/Kolkata',
         url: 'https://webinar.gg/room/slotocc123',
       }),
-      queryFn: (async () => ({ rows: [lead], rowCount: 1 })) as unknown as typeof import('../db.ts').query,
+      queryFn: (async (sql: string, params?: unknown[]) => {
+    if (/FROM webinar_registrations/i.test(sql)) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (/INSERT INTO webhook_events/i.test(sql)) {
+          const parsedPayload = typeof params?.[5] === 'string' ? JSON.parse(params[5]) : {};
+          return {
+            rows: [{
+              id: 801,
+              provider: 'webinar_gg_op',
+              delivery_id: String(params?.[1] ?? 'wbop_test'),
+              event_type: 'booking.webinar_gg.op',
+              phone_key: '9876543210',
+              ref_id: 'slotocc123',
+              recovery_payload: parsedPayload,
+              status: 'received',
+              error_details: null,
+              attempts: 0,
+              received_at: new Date().toISOString(),
+              processed_at: null,
+            }],
+            rowCount: 1,
+          };
+        }
+        if (/UPDATE webhook_events/i.test(sql)) {
+          return { rows: [{ id: 801 }], rowCount: 1 };
+        }
+        return { rows: [lead], rowCount: 1 };
+      }) as unknown as typeof import('../db.ts').query,
       withTransactionFn: async (fn) => {
         const mockClient = {
           query: async (sql: string) => {
             if (/SELECT id, session_id/i.test(sql)) return { rows: [lead], rowCount: 1 };
             if (/INSERT INTO webinar_registrations/i.test(sql)) return { rows: [{ id: 88 }], rowCount: 1 };
+            if (/UPDATE webhook_events/i.test(sql)) return { rows: [{ id: 801 }], rowCount: 1 };
             return { rows: [], rowCount: 0 };
           },
         } as unknown as PoolClient;

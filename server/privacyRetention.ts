@@ -619,16 +619,22 @@ export interface WebhookEventRetentionInput {
 
 function readWebhookDispatchState(payload: unknown): {
   dispatchState: string | null;
+  opState: string | null;
+  eventState: string | null;
   recoverable: boolean | null;
 } {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return { dispatchState: null, recoverable: null };
+    return { dispatchState: null, opState: null, eventState: null, recoverable: null };
   }
   const rec = payload as Record<string, unknown>;
   const dispatchState =
     typeof rec.dispatchState === 'string' ? rec.dispatchState.trim().toLowerCase() : null;
+  const opState =
+    typeof rec.opState === 'string' ? rec.opState.trim().toLowerCase() : null;
+  const eventState =
+    typeof rec.eventState === 'string' ? rec.eventState.trim().toLowerCase() : null;
   const recoverable = typeof rec.recoverable === 'boolean' ? rec.recoverable : null;
-  return { dispatchState, recoverable };
+  return { dispatchState, opState, eventState, recoverable };
 }
 
 export function evaluateWebhookEventRetention(
@@ -645,17 +651,38 @@ export function evaluateWebhookEventRetention(
   }
 
   const normalizedStatus = String(record.status || '').trim().toLowerCase();
-  if (!RESOLVED_WEBHOOK_STATUSES.has(normalizedStatus)) {
-    protectionReasons.push('UNRESOLVED_WEBHOOK_PROCESSING');
-  }
+  const { dispatchState, opState, eventState, recoverable } = readWebhookDispatchState(
+    record.recoveryPayload
+  );
 
-  const { dispatchState, recoverable } = readWebhookDispatchState(record.recoveryPayload);
-  if (dispatchState === 'dispatch_started') {
-    protectionReasons.push('UNRESOLVED_DISPATCH_FENCE');
-  } else if (dispatchState === 'uncertain_manual_review') {
-    protectionReasons.push('UNCERTAIN_DISPATCH_RECONCILIATION');
-  } else if (recoverable === true && normalizedStatus !== 'processed') {
-    protectionReasons.push('UNRESOLVED_WEBHOOK_PROCESSING');
+  // Erased tombstones have already had PII removed and do not block retention review.
+  const isErasedTombstone = opState === 'erased' || eventState === 'erased';
+  if (!isErasedTombstone) {
+    if (!RESOLVED_WEBHOOK_STATUSES.has(normalizedStatus)) {
+      protectionReasons.push('UNRESOLVED_WEBHOOK_PROCESSING');
+    }
+    if (dispatchState === 'dispatch_started' || opState === 'dispatching') {
+      protectionReasons.push('UNRESOLVED_DISPATCH_FENCE');
+    } else if (
+      dispatchState === 'uncertain_manual_review' ||
+      opState === 'uncertain_external' ||
+      opState === 'manual_review' ||
+      eventState === 'manual_review' ||
+      eventState === 'ambiguous' ||
+      eventState === 'conflict'
+    ) {
+      protectionReasons.push('UNCERTAIN_DISPATCH_RECONCILIATION');
+    } else if (
+      opState === 'prepared' ||
+      opState === 'accepted_external' ||
+      opState === 'local_finalization_pending' ||
+      eventState === 'pending' ||
+      eventState === 'failed_retryable' ||
+      eventState === 'unmatched' ||
+      (recoverable === true && normalizedStatus !== 'processed')
+    ) {
+      protectionReasons.push('UNRESOLVED_WEBHOOK_PROCESSING');
+    }
   }
 
   const holdMatches = collectMatchingHolds(
@@ -805,10 +832,18 @@ export async function listRetentionEligibilityForLeads(
               ) AS has_uncertain_reconciliation,
               EXISTS (
                 SELECT 1 FROM webhook_events we
-                WHERE we.phone_key = right(regexp_replace(l.phone, '[^0-9]', '', 'g'), 10)
+                WHERE (
+                  we.phone_key = right(regexp_replace(l.phone, '[^0-9]', '', 'g'), 10)
+                  OR (we.provider = 'webinar_gg_op' AND we.recovery_payload->>'leadId' = l.id::text)
+                  OR (we.provider = 'cal_id' AND we.recovery_payload->>'matchedLeadId' = l.id::text)
+                )
+                  AND COALESCE(we.recovery_payload->>'opState', '') <> 'erased'
+                  AND COALESCE(we.recovery_payload->>'eventState', '') <> 'erased'
                   AND (
                     we.status NOT IN ('processed', 'ignored')
                     OR we.recovery_payload->>'dispatchState' IN ('dispatch_started', 'uncertain_manual_review')
+                    OR we.recovery_payload->>'opState' IN ('prepared', 'dispatching', 'accepted_external', 'local_finalization_pending', 'uncertain_external', 'manual_review')
+                    OR we.recovery_payload->>'eventState' IN ('pending', 'processing', 'failed_retryable', 'unmatched', 'ambiguous', 'conflict', 'manual_review')
                   )
               ) AS has_unresolved_webhook
        FROM leads l

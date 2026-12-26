@@ -222,6 +222,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const step3Ref = useRef<HTMLElement | null>(null);
 
   const sessionIdRef = useRef<string>(getOrCreateSessionId());
+  const submitInFlightRef = useRef(false);
   const lpvSentRef = useRef(false);
   const videoStartSentRef = useRef(false);
   const videoStartEpochMsRef = useRef<number | null>(null);
@@ -378,7 +379,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || submitInFlightRef.current) return;
     setFormError('');
 
     const cleanName = name.trim();
@@ -419,6 +420,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     }
 
     persistLeadContact({ name: cleanName, email: cleanEmail });
+    submitInFlightRef.current = true;
     setSubmitting(true);
     let createdLeadId: number | undefined;
     let resolvedRef = urlContext.ref;
@@ -480,8 +482,23 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         setFormError(serverError);
         return;
       } else {
-        const data = (await res.json()) as { lead_id?: number; ref?: string };
-        createdLeadId = data.lead_id;
+        let data: { lead_id?: unknown; ref?: unknown };
+        try {
+          data = (await res.json()) as { lead_id?: unknown; ref?: unknown };
+        } catch {
+          setFormError(
+            'Received an unexpected response while saving your registration. Your details are still here—please try again.'
+          );
+          return;
+        }
+        const rawLeadId = data?.lead_id;
+        if (typeof rawLeadId !== 'number' || !Number.isInteger(rawLeadId) || rawLeadId <= 0) {
+          setFormError(
+            'Could not verify your registration confirmation. Your details are still here—please try again.'
+          );
+          return;
+        }
+        createdLeadId = rawLeadId;
         if (typeof data.ref === 'string' && data.ref.trim()) {
           resolvedRef = data.ref.trim();
         }
@@ -492,6 +509,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       );
       return;
     } finally {
+      submitInFlightRef.current = false;
       setSubmitting(false);
     }
 

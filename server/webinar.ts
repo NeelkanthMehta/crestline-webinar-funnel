@@ -1,6 +1,24 @@
 import crypto from 'crypto';
 import type { Request, Response } from 'express';
 import {
+  buildWebinarOperationKey,
+  claimWebinarBookingOpForDispatch,
+  claimWebinarOpForLocalFinalization,
+  evaluateWebinarOpOwnership,
+  findExistingWebinarRegistration,
+  findLegacySyntheticWebinarRegistration,
+  isPermanentWebinarHttpStatus,
+  markWebinarBookingOpAccepted,
+  markWebinarBookingOpLocalFinalizationPending,
+  markWebinarBookingOpPermanentFailure,
+  markWebinarBookingOpUncertain,
+  prepareOrLoadWebinarBookingOp,
+  sha256Hex,
+  type WebinarOpPayload,
+} from './bookingOperations.ts';
+import { finalizeWebinarBookingLocally } from './bookingReconciliation.ts';
+import {
+  normalizePhoneKey,
   getSavedFunnelSettings,
   type MatchedLeadBookingRow,
   parseBrowserEnv,
@@ -419,6 +437,11 @@ export interface RegisterWebinarDeps {
   getEnv?: () => Record<string, string | undefined>;
   disablePostCommitDispatch?: boolean;
   onBeforeTxCommit?: () => Promise<void>;
+  /** Set false only in isolated unit tests that do not mock `webhook_events`. */
+  useDurableOps?: boolean;
+  onBeforeExternalCall?: (opId: number) => Promise<void>;
+  onAfterExternalAcceptBeforePersist?: (opId: number) => Promise<void>;
+  onBeforeLocalFinalize?: (opId: number) => Promise<void>;
 }
 
 export function createRegisterWebinarHandler(deps: RegisterWebinarDeps = {}) {
@@ -514,69 +537,6 @@ export function createRegisterWebinarHandler(deps: RegisterWebinarDeps = {}) {
     const firstName = nameParts[0] || 'Prospect';
     const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
 
-    const invitePayloadBody = {
-      invitees: [
-        {
-          email: normalizedEmail,
-          firstName,
-          lastName,
-          customResponses: [
-            { fieldId: 'phone', value: matchedLead.phone },
-            { fieldId: 'city', value: matchedLead.location },
-            { fieldId: 'age', value: String(matchedLead.age ?? '') },
-            { fieldId: 'gender', value: matchedLead.sex || '' },
-            {
-              fieldId: 'sponsor_id',
-              value: matchedLead.assigned_downline_id
-                ? String(matchedLead.assigned_downline_id)
-                : '',
-            },
-          ],
-        },
-      ],
-    };
-
-    let inviteResponsePayload: unknown = null;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
-    try {
-      const inviteRes = await fetchImpl(
-        `${WEBINAR_API_BASE}/webinar/${encodeURIComponent(cleanWebinarId)}/invite`,
-        {
-          method: 'POST',
-          headers: buildHeaders(token),
-          body: JSON.stringify(invitePayloadBody),
-          signal: controller.signal,
-        }
-      );
-
-      const rawText = await inviteRes.text();
-      try {
-        inviteResponsePayload = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        inviteResponsePayload = null;
-      }
-
-      if (!inviteRes.ok) {
-        console.warn(
-          `[Webinar.gg Option A Invite] HTTP ${inviteRes.status} for ${cleanWebinarId}:`,
-          rawText.slice(0, 300)
-        );
-        res.status(502).json({
-          error: 'Could not complete Webinar.gg registration. Please try again shortly.',
-        });
-        return;
-      }
-    } catch (err) {
-      console.warn('[Webinar.gg Option A Invite] Request failed:', (err as Error).message);
-      res.status(502).json({
-        error: 'Could not reach Webinar.gg to reserve your seat. Please try again.',
-      });
-      return;
-    } finally {
-      clearTimeout(timer);
-    }
-
     const bodyTitle =
       typeof body.webinarTitle === 'string' && body.webinarTitle.trim()
         ? body.webinarTitle.trim().slice(0, 200)
@@ -590,33 +550,577 @@ export function createRegisterWebinarHandler(deps: RegisterWebinarDeps = {}) {
         ? body.webinarUrl.trim()
         : '';
 
-    const fallbackMeta =
-      !bodyTitle || !bodyStartRaw || !bodyUrl
-        ? await fetchWebinarMetadataById(cleanWebinarId, token)
-        : null;
+    const nowMs = (deps.getNowMs ?? Date.now)();
+    const now = new Date(nowMs).toISOString();
+    const effectiveSessionId = sessionIdInput || matchedLead.session_id || '';
+    const uaHeader = String(req.headers['user-agent'] || '');
+    const phoneKey = normalizePhoneKey(matchedLead.phone);
+    const useDurableOps = deps.useDurableOps !== false;
+    const opRunner = { query: queryFn };
+    const operationKey = buildWebinarOperationKey({
+      routeMode: 'option_a',
+      leadId: matchedLead.id,
+      sessionId: effectiveSessionId || null,
+      phoneKey,
+      webinarId: cleanWebinarId,
+      normalizedEmail,
+    });
 
-    const config = await getSavedSettingsFn();
-    const webinarTitle = bodyTitle || fallbackMeta?.title || 'Live Training Webinar';
-    const inviteStartUtc = extractWebinarStartUtc(inviteResponsePayload);
-    const webinarStartUtc = bodyStartRaw || inviteStartUtc || fallbackMeta?.startUtc || null;
-    const inviteJoinUrl = extractJoinUrlFromInviteResponse(inviteResponsePayload);
-    const finalWebinarUrl =
-      inviteJoinUrl ||
+    let opId: number | null = null;
+    let opPayload: WebinarOpPayload | null = null;
+    let skipExternalInvite = false;
+    let existingCompletedRegId: number | null = null;
+
+    if (useDurableOps) {
+      const sponsorAttr = matchedLead.sponsor_id || (matchedLead.assigned_downline_id ? `dl:${matchedLead.assigned_downline_id}` : null);
+
+      const legacySynReg = await findLegacySyntheticWebinarRegistration(
+        cleanWebinarId,
+        phoneKey,
+        matchedLead.id,
+        opRunner
+      );
+      if (legacySynReg) {
+        res.status(409).json({
+          error:
+            'A legacy webinar registration without a verified email already exists for this session and requires review before sending another invitation.',
+          code: 'LEGACY_SYNTHETIC_EMAIL_REVIEW',
+          registrationId: legacySynReg.id,
+        });
+        return;
+      }
+
+      // Compatibility guard: respect previously confirmed local `webinar_registrations`
+      // created before durable booking operations were introduced.
+      const existingReg = await findExistingWebinarRegistration(cleanWebinarId, normalizedEmail, opRunner);
+      if (existingReg) {
+        if (existingReg.status === 'cancelled' || existingReg.cancelled_at) {
+          res.status(409).json({
+            error: 'A previous registration for this webinar session was cancelled. Please contact support before re-registering.',
+            code: 'BOOKING_PREVIOUSLY_CANCELLED',
+            registrationId: existingReg.id,
+          });
+          return;
+        }
+        const existingPhoneKey = normalizePhoneKey(existingReg.phone);
+        if (existingPhoneKey && phoneKey && existingPhoneKey !== phoneKey) {
+          res.status(409).json({
+            error: 'This email is already registered for this webinar with conflicting prospect details and requires review.',
+            code: 'BOOKING_IDENTITY_CONFLICT',
+          });
+          return;
+        }
+        if (existingReg.lead_id === null || existingReg.lead_id !== matchedLead.id) {
+          res.status(409).json({
+            error: 'A registration for this email and webinar session already exists and cannot be claimed automatically.',
+            code: 'BOOKING_ALREADY_OWNED',
+            deduplicated: true,
+            alreadyRegistered: true,
+            webinarId: cleanWebinarId,
+            webinarUrl: null,
+            joinUrl: null,
+          });
+          return;
+        }
+        res.json({
+          success: true,
+          deduplicated: true,
+          alreadyRegistered: true,
+          registrationId: existingReg.id,
+          webinarId: cleanWebinarId,
+          webinarTitle: existingReg.webinar_title || bodyTitle || 'Live Training Webinar',
+          webinarStartUtc: existingReg.webinar_start_utc ? new Date(existingReg.webinar_start_utc).toISOString() : null,
+          webinarStartIst: existingReg.webinar_start_utc
+            ? formatIstDateTime(existingReg.webinar_start_utc)
+            : null,
+          webinarUrl: null,
+          joinUrl: null,
+          email: normalizedEmail,
+        });
+        return;
+      }
+
+      const initialOpPayload: WebinarOpPayload = {
+        kind: 'webinar_gg_op',
+        routeMode: 'option_a',
+        opState: 'prepared',
+        operationKey,
+        leadId: matchedLead.id,
+        sessionId: effectiveSessionId || null,
+        sponsorAttribution: sponsorAttr,
+        webinarId: cleanWebinarId,
+        webinarSlot: 'series',
+        webinarTitle: bodyTitle || 'Live Training Webinar',
+        webinarStartUtc: bodyStartRaw || null,
+        webinarUrl: bodyUrl || `https://webinar.gg/register/${cleanWebinarId}`,
+        email: normalizedEmail,
+        emailHash: sha256Hex(normalizedEmail, 16),
+        phoneKey,
+        fullName: matchedLead.name,
+        uaHeader: uaHeader.slice(0, 400),
+        inviteAccepted: null,
+        dispatchOwner: null,
+        dispatchStartedAtIso: null,
+        externalAcceptedAtIso: null,
+        externalHttpStatus: null,
+        pendingJoinUrl: null,
+        pendingJoinToken: null,
+        hasJoinToken: false,
+        manualReconciliation: false,
+        reasonCode: null,
+        updatedAtIso: now,
+      };
+
+      const opEntry = await prepareOrLoadWebinarBookingOp(
+        {
+          operationKey,
+          phoneKey,
+          webinarId: cleanWebinarId,
+          payload: initialOpPayload,
+        },
+        opRunner
+      );
+      opId = opEntry.row.id;
+      opPayload = opEntry.payload;
+
+      const ownership = evaluateWebinarOpOwnership({
+        existing: opPayload,
+        incomingLeadId: matchedLead.id,
+        incomingPhoneKey: phoneKey,
+        incomingSponsorAttribution: sponsorAttr,
+      });
+      if (ownership.kind === 'erased') {
+        res.status(409).json({
+          error: 'This booking request cannot be replayed because the prior record was erased.',
+          code: 'OPERATION_ERASED',
+          operationId: opId,
+        });
+        return;
+      }
+      if (ownership.kind === 'conflict_identity') {
+        res.status(409).json({
+          error: 'This email already has a booking operation for this webinar with conflicting prospect details and requires review.',
+          code: 'BOOKING_IDENTITY_CONFLICT',
+          operationId: opId,
+        });
+        return;
+      }
+      if (ownership.kind === 'duplicate_other_lead') {
+        const isUnlinked = ownership.reason === 'UNLINKED_LEGACY_OPERATION';
+        const isOk = !isUnlinked && opPayload.opState === 'completed';
+        res.status(isOk ? 200 : 409).json({
+          success: isOk,
+          deduplicated: true,
+          alreadyRegistered: opPayload.opState === 'completed',
+          code: 'BOOKING_ALREADY_OWNED',
+          operationId: opId,
+          webinarId: cleanWebinarId,
+          joinUrl: null,
+          webinarUrl: null,
+          error: isOk
+            ? undefined
+            : isUnlinked
+              ? 'An unlinked legacy booking operation exists for this email and occurrence and requires manual review.'
+              : 'A webinar booking for this email and occurrence is already being handled.',
+        });
+        return;
+      }
+
+      if (opEntry.row.status === 'processed' || opPayload.opState === 'completed') {
+        existingCompletedRegId = opPayload.registrationId ?? null;
+        res.json({
+          success: true,
+          deduplicated: true,
+          operationId: opId,
+          registrationId: existingCompletedRegId,
+          webinarId: cleanWebinarId,
+          webinarTitle: opPayload.webinarTitle || bodyTitle || 'Live Training Webinar',
+          webinarStartUtc: opPayload.webinarStartUtc || bodyStartRaw || null,
+          webinarStartIst: opPayload.webinarStartUtc
+            ? formatIstDateTime(opPayload.webinarStartUtc)
+            : null,
+          webinarUrl: null,
+          joinUrl: null,
+          email: normalizedEmail,
+        });
+        return;
+      }
+
+      if (
+        opPayload.opState === 'accepted_external' ||
+        opPayload.opState === 'local_finalization_pending'
+      ) {
+        // External acceptance is ALREADY durably established — NEVER repeat the external POST!
+        skipExternalInvite = true;
+      } else if (opPayload.opState === 'uncertain_external' || opPayload.opState === 'manual_review') {
+        res.status(409).json({
+          error:
+            'Your previous booking attempt has an uncertain external status and is under review to avoid duplicate invitations.',
+          code: 'BOOKING_OUTCOME_UNCERTAIN',
+          operationId: opId,
+          manualReconciliation: true,
+        });
+        return;
+      } else if (opPayload.opState === 'dispatching') {
+        res.status(409).json({
+          error: 'Your webinar reservation is currently being processed. Please wait a moment.',
+          code: 'BOOKING_IN_PROGRESS',
+          operationId: opId,
+        });
+        return;
+      } else if (opPayload.opState === 'failed_permanent') {
+        res.status(409).json({
+          error: 'The previous booking request was rejected by the webinar provider. Please contact support or try another session.',
+          code: 'BOOKING_FAILED_PERMANENT',
+          operationId: opId,
+        });
+        return;
+      }
+    }
+
+    let webinarTitle = opPayload?.webinarTitle || bodyTitle || 'Live Training Webinar';
+    let webinarStartUtc: string | null = opPayload?.webinarStartUtc || bodyStartRaw || null;
+    let finalWebinarUrl =
+      opPayload?.pendingJoinUrl ||
+      opPayload?.webinarUrl ||
       bodyUrl ||
-      fallbackMeta?.url ||
-      config.webinar_gg_url ||
       `https://webinar.gg/register/${cleanWebinarId}`;
-    const webinarStartIst = webinarStartUtc ? formatIstDateTime(webinarStartUtc) : null;
+    let inviteAccepted = opPayload?.inviteAccepted ?? true;
 
+    if (!skipExternalInvite) {
+      let dispatchOwner: string | null = null;
+      if (useDurableOps && opId !== null) {
+        dispatchOwner = crypto.randomUUID();
+        const claimed = await claimWebinarBookingOpForDispatch(opId, dispatchOwner, now, opRunner);
+        if (!claimed) {
+          res.status(409).json({
+            error: 'Your webinar reservation is already being processed. Please wait a moment.',
+            code: 'BOOKING_IN_PROGRESS',
+            operationId: opId,
+          });
+          return;
+        }
+        if (deps.onBeforeExternalCall) {
+          await deps.onBeforeExternalCall(opId);
+        }
+      }
+
+      const invitePayloadBody = {
+        invitees: [
+          {
+            email: normalizedEmail,
+            firstName,
+            lastName,
+            customResponses: [
+              { fieldId: 'phone', value: matchedLead.phone },
+              { fieldId: 'city', value: matchedLead.location },
+              { fieldId: 'age', value: String(matchedLead.age ?? '') },
+              { fieldId: 'gender', value: matchedLead.sex || '' },
+              {
+                fieldId: 'sponsor_id',
+                value: matchedLead.assigned_downline_id
+                  ? String(matchedLead.assigned_downline_id)
+                  : '',
+              },
+            ],
+          },
+        ],
+      };
+
+      let inviteResponsePayload: unknown = null;
+      let inviteHttpStatus = 200;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      try {
+        const inviteRes = await fetchImpl(
+          `${WEBINAR_API_BASE}/webinar/${encodeURIComponent(cleanWebinarId)}/invite`,
+          {
+            method: 'POST',
+            headers: buildHeaders(token),
+            body: JSON.stringify(invitePayloadBody),
+            signal: controller.signal,
+          }
+        );
+        inviteHttpStatus = inviteRes.status;
+
+        const rawText = await inviteRes.text();
+        try {
+          inviteResponsePayload = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          inviteResponsePayload = null;
+        }
+
+        if (!inviteRes.ok) {
+          console.warn(
+            `[Webinar.gg Option A Invite] HTTP ${inviteRes.status} for ${cleanWebinarId}:`,
+            rawText.slice(0, 300)
+          );
+          if (useDurableOps && opId !== null && dispatchOwner) {
+            if (isPermanentWebinarHttpStatus(inviteRes.status)) {
+              await markWebinarBookingOpPermanentFailure(
+                opId,
+                dispatchOwner,
+                `HTTP_${inviteRes.status}`,
+                rawText.slice(0, 200) || `Provider rejected invite with HTTP ${inviteRes.status}`,
+                inviteRes.status,
+                new Date((deps.getNowMs ?? Date.now)()).toISOString(),
+                opRunner
+              ).catch(() => {});
+            } else {
+              // 5xx or ambiguous upstream response: DO NOT auto-retry POST!
+              await markWebinarBookingOpUncertain(
+                opId,
+                dispatchOwner,
+                `HTTP_${inviteRes.status}_UNCERTAIN`,
+                'Upstream returned ambiguous non-2xx status; manual reconciliation required before retry.',
+                new Date((deps.getNowMs ?? Date.now)()).toISOString(),
+                opRunner
+              ).catch(() => {});
+            }
+          }
+          res.status(502).json({
+            error: 'Could not complete Webinar.gg registration. Please try again shortly.',
+            ...(opId !== null ? { operationId: opId } : {}),
+            ...(useDurableOps && !isPermanentWebinarHttpStatus(inviteRes.status)
+              ? { code: 'BOOKING_OUTCOME_UNCERTAIN', manualReconciliation: true }
+              : {}),
+          });
+          return;
+        }
+      } catch (err) {
+        console.warn('[Webinar.gg Option A Invite] Request failed:', (err as Error).message);
+        if (useDurableOps && opId !== null && dispatchOwner) {
+          await markWebinarBookingOpUncertain(
+            opId,
+            dispatchOwner,
+            'EXTERNAL_TIMEOUT_OR_NETWORK_ERROR',
+            (err as Error).message || 'External invitation outcome unknown after request dispatch.',
+            new Date((deps.getNowMs ?? Date.now)()).toISOString(),
+            opRunner
+          ).catch(() => {});
+        }
+        res.status(502).json({
+          error:
+            'We could not confirm your webinar reservation with the provider. Please do not retry immediately—our team will reconcile it.',
+          code: 'BOOKING_OUTCOME_UNCERTAIN',
+          ...(opId !== null ? { operationId: opId, manualReconciliation: true } : {}),
+        });
+        return;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const fallbackMeta =
+        !bodyTitle || !bodyStartRaw || !bodyUrl
+          ? await fetchWebinarMetadataById(cleanWebinarId, token)
+          : null;
+
+      const config = await getSavedSettingsFn();
+      webinarTitle = bodyTitle || fallbackMeta?.title || 'Live Training Webinar';
+      const inviteStartUtc = extractWebinarStartUtc(inviteResponsePayload);
+      webinarStartUtc = bodyStartRaw || inviteStartUtc || fallbackMeta?.startUtc || null;
+      const inviteJoinUrl = extractJoinUrlFromInviteResponse(inviteResponsePayload);
+      finalWebinarUrl =
+        inviteJoinUrl ||
+        bodyUrl ||
+        fallbackMeta?.url ||
+        config.webinar_gg_url ||
+        `https://webinar.gg/register/${cleanWebinarId}`;
+      inviteAccepted = true;
+
+      if (useDurableOps && opId !== null && dispatchOwner) {
+        if (deps.onAfterExternalAcceptBeforePersist) {
+          await deps.onAfterExternalAcceptBeforePersist(opId);
+        }
+        const acceptedIso = new Date((deps.getNowMs ?? Date.now)()).toISOString();
+        const persistedAccept = await markWebinarBookingOpAccepted(
+          opId,
+          dispatchOwner,
+          {
+            nowIso: acceptedIso,
+            httpStatus: inviteHttpStatus,
+            inviteAccepted: true,
+            webinarTitle,
+            webinarStartUtc,
+            webinarUrl: finalWebinarUrl,
+            pendingJoinUrl: finalWebinarUrl,
+            pendingJoinToken: null,
+          },
+          opRunner
+        );
+        if (!persistedAccept) {
+          res.status(503).json({
+            error:
+              'Your webinar invitation was sent, but saving confirmation status was interrupted. Please contact support before retrying.',
+            code: 'BOOKING_OUTCOME_PERSISTENCE_FAILED',
+            operationId: opId,
+          });
+          return;
+        }
+        opPayload = {
+          ...(opPayload as WebinarOpPayload),
+          opState: 'accepted_external',
+          webinarTitle,
+          webinarStartUtc,
+          webinarUrl: finalWebinarUrl,
+          pendingJoinUrl: finalWebinarUrl,
+          inviteAccepted: true,
+          dispatchOwner: null,
+          updatedAtIso: acceptedIso,
+        };
+      }
+    } else if (useDurableOps && opId !== null) {
+      const claimOwner = crypto.randomUUID();
+      const claimIso = new Date((deps.getNowMs ?? Date.now)()).toISOString();
+      // For retries of local_finalization_pending / accepted_external, claim cleanly;
+      // if currently locked by another worker, return 503 retryable (no duplicate invite!).
+      const claimedLocal = await claimWebinarOpForLocalFinalization(
+        opId,
+        claimOwner,
+        claimIso,
+        opRunner
+      );
+      if (!claimedLocal && opPayload?.opState === 'local_finalization_pending') {
+        res.setHeader('Retry-After', '2');
+        res.status(503).json({
+          error: 'Your confirmed seat is being finalized. Please try again shortly.',
+          code: 'BOOKING_FINALIZATION_PENDING',
+          operationId: opId,
+        });
+        return;
+      }
+    }
+
+    const webinarStartIst = webinarStartUtc ? formatIstDateTime(webinarStartUtc) : null;
     if (!webinarStartUtc) {
       console.warn(
         `[Webinar.gg Option A Register] No authoritative start time available for webinarId=${cleanWebinarId}; persisting pending_schedule registration and skipping reminder scheduling.`
       );
     }
 
-    const now = new Date().toISOString();
-    const effectiveSessionId = sessionIdInput || matchedLead.session_id || '';
-    const uaHeader = String(req.headers['user-agent'] || '');
+    if (useDurableOps && opId !== null && opPayload) {
+      if (deps.onBeforeLocalFinalize) {
+        await deps.onBeforeLocalFinalize(opId);
+      }
+      let finResult;
+      try {
+        finResult = await finalizeWebinarBookingLocally(
+          {
+            opId,
+            opPayload,
+            effectiveJoinUrl: finalWebinarUrl,
+            hasJoinToken: false,
+            nowIso: new Date((deps.getNowMs ?? Date.now)()).toISOString(),
+            fallbackTimeLabel: webinarStartIst ?? undefined,
+            useLegacyPostCommitNotify,
+            useLegacyReschedule,
+            onBeforeTxCommit: deps.onBeforeTxCommit,
+          },
+          {
+            withTransactionFn,
+            persistPostBookingJobsFn,
+            applyWebinarRescheduleInTxFn,
+            checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+            getNowMs: deps.getNowMs,
+            getEnv: deps.getEnv,
+          }
+        );
+      } catch (err) {
+        const isLock =
+          Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === '55P03');
+        await markWebinarBookingOpLocalFinalizationPending(
+          opId,
+          isLock ? 'TEMPORARY_LOCK_CONTENTION' : 'LOCAL_FINALIZATION_FAILED',
+          (err as Error).message || 'Local booking finalization failed after external acceptance.',
+          new Date((deps.getNowMs ?? Date.now)()).toISOString(),
+          opRunner
+        ).catch(() => {});
+        res.setHeader('Retry-After', '2');
+        res.status(503).json({
+          error:
+            'Your seat was accepted by Webinar.gg, and we are finishing confirmation. Please retry in a moment.',
+          code: 'BOOKING_FINALIZATION_PENDING',
+          operationId: opId,
+        });
+        return;
+      }
+
+      if (!finResult.finalized) {
+        res.status(409).json({
+          error: 'Could not finalize webinar registration because the lead or booking is no longer active.',
+          code: finResult.reason || 'BOOKING_NOT_FINALIZED',
+          operationId: opId,
+        });
+        return;
+      }
+
+      const leadWithEmail = finResult.leadForDispatch ?? { ...matchedLead, email: normalizedEmail };
+      if (!deps.disablePostCommitDispatch) {
+        if (finResult.persistedJobs) {
+          void dispatchPostBookingJobsFn(finResult.persistedJobs, {
+            runner: deps.notifyRunner,
+            sendWhatsAppNotification: deps.sendWhatsAppNotification,
+            sendTelegramNotification: deps.sendTelegramNotification,
+            checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+            getNowMs: deps.getNowMs,
+            getEnv: deps.getEnv,
+          }).catch((err) => {
+            console.warn(
+              '[Webinar] Post-commit booking notification dispatch failed (durable jobs retained for cron):',
+              (err as Error).message
+            );
+          });
+        } else if (finResult.startChanged && finResult.registrationId && webinarStartUtc && useLegacyReschedule) {
+          void rescheduleWebinarFn({
+            registrationId: finResult.registrationId,
+            lead: leadWithEmail,
+            downlineId: finResult.finalDownlineId,
+            webinarId: cleanWebinarId,
+            webinarTitle,
+            newStartUtc: webinarStartUtc,
+            newLeadJoinUrl: finalWebinarUrl,
+            previousStartIso: finResult.previousStartIso,
+            bookingRef: `WEB-${cleanWebinarId}-${finResult.registrationId}`,
+          }).catch((err) => {
+            console.warn('[Webinar] Reschedule reconciliation failed:', (err as Error).message);
+          });
+        } else if (useLegacyPostCommitNotify) {
+          void postBookingNotifyFn({
+            bookingType: 'webinar_gg',
+            lead: leadWithEmail,
+            downlineId: finResult.finalDownlineId,
+            eventName: webinarTitle,
+            eventStartUtc: webinarStartUtc,
+            fallbackTimeLabel: webinarStartIst ?? undefined,
+            leadJoinUrl: finalWebinarUrl,
+            dlJoinUrl: sanitizeDlWebinarJoinUrl(finalWebinarUrl),
+            bookingRef: `WEB-${cleanWebinarId}-${finResult.registrationId ?? matchedLead.id}`,
+            bookingKeySuffix: `webinar:${cleanWebinarId}`,
+            webinarRegistrationId: finResult.registrationId,
+            webinarId: cleanWebinarId,
+          }).catch((err) => {
+            console.warn('[Webinar] Durable booking confirmation/reminder scheduling failed:', (err as Error).message);
+          });
+        }
+      }
+
+      res.json({
+        success: true,
+        operationId: opId,
+        registrationId: finResult.registrationId,
+        webinarId: cleanWebinarId,
+        webinarTitle,
+        webinarStartUtc,
+        webinarStartIst,
+        webinarUrl: finalWebinarUrl,
+        joinUrl: finalWebinarUrl,
+        email: normalizedEmail,
+        inviteAccepted,
+        ...(webinarStartUtc ? {} : { schedulePending: true }),
+      });
+      return;
+    }
+
     const { browser_env, browser_group } = parseBrowserEnv(uaHeader);
 
     const txResult = await withTransactionFn(async (client) => {

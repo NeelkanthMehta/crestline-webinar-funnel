@@ -3404,6 +3404,11 @@ async function main() {
         cleanupDetails.deletedFunnelSessions = d.rowCount ?? 0;
       }
       if (tracker.phoneKeys.length > 0) {
+        const dW = await observerPool.query(
+          `DELETE FROM webhook_events WHERE provider = ANY($1::text[]) AND (phone_key = ANY($2::text[]) OR delivery_id LIKE $3 OR ref_id LIKE $3)`,
+          [['cal_id', 'webinar_gg_op'], tracker.phoneKeys, `%${RUN_ID}%`]
+        );
+        cleanupDetails.deletedBookingWebhookEvents = dW.rowCount ?? 0;
         const dC = await observerPool.query('DELETE FROM whatsapp_consents WHERE phone_key = ANY($1::text[])', [tracker.phoneKeys]);
         cleanupDetails.deletedConsents = dC.rowCount ?? 0;
         const dO = await observerPool.query('DELETE FROM whatsapp_opt_outs WHERE phone_key = ANY($1::text[])', [tracker.phoneKeys]);
