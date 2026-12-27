@@ -550,6 +550,32 @@ export async function executeControlledManualLeadErasure(
   );
   counts.scrubbedWebhooks += scrubLeadCalEventsRes.rowCount ?? 0;
 
+  // 10c. Lead-owned P1.2/P1.3 conversion records (`wanotifier_conversion`) embed
+  //      the 10-digit phoneKey inside `delivery_id` (`conv:ctx:<phoneKey>` /
+  //      `conv:outcome:<phoneKey>:<journeyId>`). Always scrub lead-owned rows to
+  //      non-PII tombstones even when a surviving sibling lead shares the phone,
+  //      leaving sibling-owned conversion contexts/outcomes untouched.
+  const scrubLeadConversionRes = await client.query(
+    `UPDATE webhook_events
+     SET phone_key = NULL,
+         ref_id = NULL,
+         error_details = NULL,
+         delivery_id = ('erased:conv:' || id::text),
+         status = 'ignored',
+         processed_at = COALESCE(processed_at, NOW()),
+         recovery_payload = jsonb_build_object(
+           'kind', 'wanotifier_conversion',
+           'status', 'erased',
+           'redacted', true,
+           'erasedAtIso', $2::text
+         )
+     WHERE provider = 'wanotifier_conversion'
+       AND recovery_payload->>'leadId' = $1::text
+       AND COALESCE(recovery_payload->>'status', '') <> 'erased'`,
+    [String(req.leadId), erasedAtIso]
+  );
+  counts.scrubbedWebhooks += scrubLeadConversionRes.rowCount ?? 0;
+
   // 11. Shared phone-keyed tables: NEVER delete/scrub when an active Indian sibling lead exists!
   let activeStopSuppressionPreserved = false;
   let consentEvidencePreserved = false;
@@ -590,13 +616,36 @@ export async function executeControlledManualLeadErasure(
     );
     counts.scrubbedWebhooks += scrubUnlinkedBookingRes.rowCount ?? 0;
 
+    // Scrub any remaining phone-keyed conversion records (e.g. legacy rows lacking leadId)
+    // when no surviving sibling lead shares the phone number.
+    const scrubUnlinkedConversionRes = await client.query(
+      `UPDATE webhook_events
+       SET phone_key = NULL,
+           ref_id = NULL,
+           error_details = NULL,
+           delivery_id = ('erased:conv:' || id::text),
+           status = 'ignored',
+           processed_at = COALESCE(processed_at, NOW()),
+           recovery_payload = jsonb_build_object(
+             'kind', 'wanotifier_conversion',
+             'status', 'erased',
+             'redacted', true,
+             'erasedAtIso', $2::text
+           )
+       WHERE phone_key = $1
+         AND provider = 'wanotifier_conversion'
+         AND COALESCE(recovery_payload->>'status', '') <> 'erased'`,
+      [phoneKey, erasedAtIso]
+    );
+    counts.scrubbedWebhooks += scrubUnlinkedConversionRes.rowCount ?? 0;
+
     // Scrub resolved WANotifier webhook payloads; preserve message.received.dedup anchors with PII removed.
     const scrubWhRes = await client.query(
       `UPDATE webhook_events
        SET phone_key = NULL,
            recovery_payload = '{"redacted":true}'::jsonb
        WHERE phone_key = $1
-         AND provider NOT IN ('webinar_gg_op', 'cal_id')
+         AND provider NOT IN ('webinar_gg_op', 'cal_id', 'wanotifier_conversion')
          AND status IN ('processed', 'ignored')
          AND event_type <> 'message.received.dedup'`,
       [phoneKey]
@@ -769,6 +818,11 @@ export async function scanResidualPiiForLead(
         source: 'webhook_events',
         sql: 'SELECT COUNT(*)::int AS cnt FROM webhook_events WHERE phone_key = $1 OR recovery_payload::text ILIKE $2 OR recovery_payload::text ILIKE $3',
         params: [target.phoneKey, `%${target.name}%`, `%${target.email}%`],
+      },
+      {
+        source: 'webhook_events_conversion_delivery_id',
+        sql: `SELECT COUNT(*)::int AS cnt FROM webhook_events WHERE provider = 'wanotifier_conversion' AND delivery_id ILIKE $1`,
+        params: [`%${target.phoneKey}%`],
       },
       {
         source: 'whatsapp_referrals',

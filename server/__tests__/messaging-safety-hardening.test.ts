@@ -91,6 +91,8 @@ function sampleVarsForWorkflow(workflow: LeadWhatsAppWorkflowId) {
         eventTime: '7:00 PM IST',
         joinUrl: 'https://webinar.gg/join/abc',
       };
+    case 'conversion_reply':
+      return { messageBody: 'Approved conversion reply' };
   }
 }
 

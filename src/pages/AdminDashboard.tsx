@@ -2403,15 +2403,7 @@ export default function AdminDashboard({
                     ))}
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <button
-                      type="button"
-                      onClick={handleAddDownlineRow}
-                      className="min-h-[40px] px-4 py-2 rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-surface)] hover:bg-[var(--color-bg-subtle)] text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-text-primary)] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <Plus className="w-3.5 h-3.5 shrink-0" />
-                      <span>Add Another Downline</span>
-                    </button>
+                  <div className="flex flex-wrap items-center justify-end gap-3">
                     <button
                       type="submit"
                       disabled={slotsSaving}

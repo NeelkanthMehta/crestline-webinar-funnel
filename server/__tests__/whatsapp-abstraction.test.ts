@@ -51,10 +51,11 @@ describe('WhatsApp recipient normalization & channel separation', () => {
     }
   });
 
-  it('separates Lead WhatsApp workflows (8) from DL Telegram workflows (3) strictly', () => {
+  it('separates Lead WhatsApp workflows (8 core) from DL Telegram workflows (3 core) strictly', () => {
     assert.equal(REQUIRED_LEAD_WHATSAPP_WORKFLOWS.length, 8);
     assert.equal(DOWNLINE_TELEGRAM_WORKFLOWS.length, 3);
-    assert.equal(ALL_NOTIFICATION_WORKFLOWS.length, 11);
+    // 8 core Lead WA + 1 conversion WA + 3 core DL TG + 2 conversion DL TG = 14
+    assert.equal(ALL_NOTIFICATION_WORKFLOWS.length, 14);
 
     for (const wf of REQUIRED_LEAD_WHATSAPP_WORKFLOWS) {
       assert.equal(isLeadWhatsAppWorkflowId(wf), true);

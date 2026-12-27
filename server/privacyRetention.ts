@@ -656,8 +656,33 @@ export function evaluateWebhookEventRetention(
   );
 
   // Erased tombstones have already had PII removed and do not block retention review.
-  const isErasedTombstone = opState === 'erased' || eventState === 'erased';
+  const payloadRec =
+    record.recoveryPayload && typeof record.recoveryPayload === 'object' && !Array.isArray(record.recoveryPayload)
+      ? (record.recoveryPayload as Record<string, unknown>)
+      : null;
+  const conversionStatus =
+    typeof payloadRec?.status === 'string' ? payloadRec.status.trim().toLowerCase() : null;
+  const isErasedTombstone =
+    opState === 'erased' ||
+    eventState === 'erased' ||
+    (conversionStatus === 'erased' && payloadRec?.redacted === true);
   if (!isErasedTombstone) {
+    if (eventType === 'conversion.context' && conversionStatus === 'active') {
+      const journeyExpiryMs =
+        typeof payloadRec?.journeyExpiresAtIso === 'string'
+          ? Date.parse(payloadRec.journeyExpiresAtIso)
+          : NaN;
+      const windowExpiryMs =
+        typeof payloadRec?.serviceWindowExpiresAtIso === 'string'
+          ? Date.parse(payloadRec.serviceWindowExpiresAtIso)
+          : NaN;
+      const isExpired =
+        (Number.isFinite(journeyExpiryMs) && assessedAtMs >= journeyExpiryMs) ||
+        (Number.isFinite(windowExpiryMs) && assessedAtMs >= windowExpiryMs);
+      if (!isExpired) {
+        protectionReasons.push('UNRESOLVED_WEBHOOK_PROCESSING');
+      }
+    }
     if (!RESOLVED_WEBHOOK_STATUSES.has(normalizedStatus)) {
       protectionReasons.push('UNRESOLVED_WEBHOOK_PROCESSING');
     }

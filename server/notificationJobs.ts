@@ -1,12 +1,14 @@
 import type { CronAttemptBudget } from './cronBudget.ts';
 import { getPool, normalizePhoneKey, type QueryRunner } from './db.ts';
 import {
+  CONVERSION_TELEGRAM_WORKFLOWS,
   type DownlineTelegramWorkflowId,
   DOWNLINE_TELEGRAM_WORKFLOWS,
   type DownlineTelegramWorkflowVariablesMap,
   isDownlineTelegramWorkflowId,
 } from './dlTelegramWorkflows.ts';
 import {
+  CONVERSION_WHATSAPP_WORKFLOWS,
   type LeadWhatsAppWorkflowId,
   type LeadWhatsAppWorkflowVariablesMap,
   REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
@@ -30,7 +32,9 @@ export type NotificationWorkflowVariablesMap = LeadWhatsAppWorkflowVariablesMap 
 
 export const ALL_NOTIFICATION_WORKFLOWS: readonly NotificationWorkflowId[] = [
   ...REQUIRED_LEAD_WHATSAPP_WORKFLOWS,
+  ...CONVERSION_WHATSAPP_WORKFLOWS,
   ...DOWNLINE_TELEGRAM_WORKFLOWS,
+  ...CONVERSION_TELEGRAM_WORKFLOWS,
 ] as const;
 
 export function getNotificationChannelForWorkflow(
@@ -43,7 +47,7 @@ export function getRecipientRoleForWorkflow(
   workflow: NotificationWorkflowId
 ): NotificationRecipientRole {
   if (isDownlineTelegramWorkflowId(workflow)) return 'downline';
-  if (workflow === 'funnel_link_reply') return 'inbound_contact';
+  if (workflow === 'funnel_link_reply' || workflow === 'conversion_reply') return 'inbound_contact';
   return 'lead';
 }
 
@@ -1477,6 +1481,8 @@ export async function inspectBlockedTelegramJobs(
       reason = 'Associated webinar registration is missing or cancelled.';
     } else if (
       row.workflow !== 'downline_lead_alert' &&
+      row.workflow !== 'conversion_sponsor_discussion_dl' &&
+      row.workflow !== 'conversion_ready_to_join_dl' &&
       !row.webinar_registration_id &&
       row.lead_id &&
       (row.lead_booking_cancelled_at || row.lead_booking_status === 'lead')

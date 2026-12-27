@@ -1185,6 +1185,38 @@ export async function validateTransactionalJobEligibility(
     return { action: 'dispatch' };
   }
 
+  if (
+    candidate.workflow === 'conversion_sponsor_discussion_dl' ||
+    candidate.workflow === 'conversion_ready_to_join_dl'
+  ) {
+    if (!candidate.downline_id) {
+      return { action: 'cancel', reason: 'missing_downline_id', status: 'cancelled' };
+    }
+    const dl = await loadActiveDownlineForNotification(candidate.downline_id, runner);
+    if (!dl) {
+      return { action: 'cancel', reason: 'downline_inactive_or_missing', status: 'cancelled' };
+    }
+    const dlEligibility = await checkDlTelegram(dl, runner);
+    if (!dlEligibility.allowed) {
+      if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+        return {
+          action: 'block_unavailable',
+          reason: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+          message:
+            dlEligibility.reasonMessage ||
+            'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+          provider: 'telegram',
+        };
+      }
+      return {
+        action: 'cancel',
+        reason: dlEligibility.reasonCode || 'downline_telegram_not_eligible',
+        status: 'suppressed',
+      };
+    }
+    return { action: 'dispatch' };
+  }
+
   if (candidate.workflow === 'crestline_booking_confirmation_dl') {
     if (!candidate.downline_id) {
       return { action: 'cancel', reason: 'missing_downline_id', status: 'cancelled' };

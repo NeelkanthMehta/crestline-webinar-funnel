@@ -18,6 +18,7 @@ import {
   type CronExecutionBudget,
 } from './cronBudget.ts';
 import {
+  checkWhatsAppConsentAndSuppression,
   acquireWebhookDispatchFence,
   claimDurableWebhookEvent,
   claimLogicalInboundMessageKey,
@@ -34,6 +35,13 @@ import {
   upsertWhatsAppReferral,
   type WebhookEventRow,
 } from './db.ts';
+import {
+  type ConversionFlowDeps,
+  type ConversionHandleResult,
+  detectExactConversionOption,
+  handleInboundConversionMessage,
+  isExactJoinKeyword,
+} from './conversionFlow.ts';
 import { sendWhatsAppNotification, type WhatsAppSendResult } from './whatsapp.ts';
 import {
   isWhatsAppLeadNotificationsEnabled,
@@ -42,6 +50,7 @@ import {
 } from './whatsappConfig.ts';
 import { sanitizeErrorText } from './whatsappHttp.ts';
 import {
+  CONVERSION_REPLY_PURPOSE,
   evaluateServiceWindowEligibility,
   FUNNEL_LINK_REPLY_PURPOSE,
   type InboundServiceWindowEvidence,
@@ -70,7 +79,7 @@ interface InboundAuditEvidence {
   inboundTimestampSource: string | null;
   inboundTimestampTimezoneSource: TimestampTimezoneSource | null;
   serviceWindowExpiresAtIso: string | null;
-  replyPurpose: typeof FUNNEL_LINK_REPLY_PURPOSE;
+  replyPurpose: typeof FUNNEL_LINK_REPLY_PURPOSE | typeof CONVERSION_REPLY_PURPOSE;
   recoverable: boolean;
   dispatchState?: WebhookDispatchState;
   dispatchStartedAtIso?: string | null;
@@ -87,6 +96,7 @@ interface InboundRecoveryPayload {
   optAction: 'opt_out' | 'opt_in' | null;
   deliveryId?: string;
   recoverable?: boolean;
+  conversionRetryable?: boolean;
   dispatchState?: WebhookDispatchState;
   dispatchOwner?: string | null;
   dispatchStartedAtIso?: string | null;
@@ -121,6 +131,16 @@ export interface WaNotifierWebhookDeps {
     source: MeaningfulInteractionSource;
     nowMs?: number;
   }) => Promise<unknown>;
+  checkConsent?: (
+    rawPhone: string,
+    requireExplicitConsent: boolean
+  ) => Promise<{
+    allowed: boolean;
+    reasonCode: 'RECIPIENT_OPTED_OUT' | 'RECIPIENT_SUPPRESSED' | 'MISSING_WHATSAPP_CONSENT' | null;
+    reasonMessage: string | null;
+  }>;
+  conversionDeps?: ConversionFlowDeps;
+  handleConversionMessage?: typeof handleInboundConversionMessage;
   runner?: QueryRunner;
   budget?: CronExecutionBudget;
   sectionDeadlineMs?: number;
@@ -262,6 +282,7 @@ function buildInboundAuditRecord(
     dispatchStartedAtIso?: string | null;
     outcome: string;
     providerAccepted?: boolean | null;
+    replyPurpose?: typeof FUNNEL_LINK_REPLY_PURPOSE | typeof CONVERSION_REPLY_PURPOSE;
   }
 ): {
   audit: InboundAuditEvidence;
@@ -285,7 +306,7 @@ function buildInboundAuditRecord(
       inboundTimestampSource: base.inboundTimestampSource,
       inboundTimestampTimezoneSource: base.inboundTimestampTimezoneSource,
       serviceWindowExpiresAtIso: base.serviceWindowExpiresAtIso,
-      replyPurpose: FUNNEL_LINK_REPLY_PURPOSE,
+      replyPurpose: overrides.replyPurpose ?? FUNNEL_LINK_REPLY_PURPOSE,
       recoverable: overrides.recoverable,
       dispatchState,
       dispatchStartedAtIso: overrides.dispatchStartedAtIso ?? null,
@@ -764,6 +785,22 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
           nowMs?: number;
         }) => updateLatestLeadLastMeaningfulInteractionByPhone(input)
       : null);
+  const checkConsentForConversion =
+    deps.checkConsent ??
+    ((rawPhone: string, requireExplicitConsent: boolean) => {
+      if (deps.conversionDeps?.runner) {
+        return checkWhatsAppConsentAndSuppression(
+          rawPhone,
+          requireExplicitConsent,
+          deps.conversionDeps.runner
+        );
+      }
+      if ((process.env.DATABASE_URL || '').trim() && !deps.recordOptOut) {
+        return checkWhatsAppConsentAndSuppression(rawPhone, requireExplicitConsent);
+      }
+      return Promise.resolve({ allowed: true, reasonCode: null, reasonMessage: null });
+    });
+  const runConversionMessage = deps.handleConversionMessage ?? handleInboundConversionMessage;
 
   return async (req: Request, res: Response): Promise<void> => {
     const rawBody = extractRawBodyBuffer(req);
@@ -1165,6 +1202,270 @@ export function createWaNotifierWebhookHandler(deps: WaNotifierWebhookDeps = {})
         return;
       }
 
+      // P1.2 + P1.3: Exact JOIN keyword and contextual numbered replies (1 / 2 / 3).
+      // Only evaluated when opt-out/opt-in and referral keyword handling do not apply.
+      const isJoinKeyword =
+        optAction === null && parsedRefId === 'DIRECT' && isExactJoinKeyword(inboundTexts);
+      const numericConversionOption =
+        optAction === null && parsedRefId === 'DIRECT' && !isJoinKeyword
+          ? detectExactConversionOption(inboundTexts)
+          : null;
+
+      if (isJoinKeyword || numericConversionOption !== null) {
+        if (!isWhatsAppLeadNotificationsEnabled(getEnv())) {
+          await updateEventStatus(claim.id, {
+            status: 'processed',
+            phoneKey: phoneCandidate.phoneKey,
+            refId: stateOutcome.effectiveRefId,
+            errorDetails: `${WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE}: ${WHATSAPP_NOTIFICATIONS_DISABLED_MESSAGE}`.slice(
+              0,
+              300
+            ),
+            replacementRecoveryPayload: {
+              ...buildInboundAuditRecord(auditBase, {
+                recoverable: false,
+                dispatchState: 'completed',
+                outcome: 'whatsapp_notifications_disabled',
+                providerAccepted: false,
+              }),
+            },
+          });
+          res.status(200).json({
+            ok: true,
+            event: eventType,
+            deliveryId,
+            ref: stateOutcome.effectiveRefId,
+            templateSent: false,
+            sessionReplySent: false,
+            providerAccepted: false,
+            deliveryConfirmed: false,
+            serviceWindowEligible: true,
+            notificationsDisabled: true,
+            reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE,
+          });
+          return;
+        }
+
+        const consentCheck = await checkConsentForConversion(phoneCandidate.phoneKey, false);
+        if (!consentCheck.allowed) {
+          const reasonCode = consentCheck.reasonCode || 'MISSING_WHATSAPP_CONSENT';
+          await updateEventStatus(claim.id, {
+            status: 'processed',
+            phoneKey: phoneCandidate.phoneKey,
+            refId: stateOutcome.effectiveRefId,
+            errorDetails: reasonCode,
+            replacementRecoveryPayload: {
+              ...buildInboundAuditRecord(auditBase, {
+                recoverable: false,
+                dispatchState: 'completed',
+                outcome:
+                  reasonCode === 'MISSING_WHATSAPP_CONSENT'
+                    ? 'suppressed_no_consent'
+                    : 'suppressed_opt_out',
+                providerAccepted: false,
+              }),
+            },
+          });
+          res.status(200).json({
+            ok: true,
+            event: eventType,
+            deliveryId,
+            ref: stateOutcome.effectiveRefId,
+            templateSent: false,
+            sessionReplySent: false,
+            providerAccepted: false,
+            deliveryConfirmed: false,
+            serviceWindowEligible: true,
+            suppressed: true,
+            reasonCode,
+          });
+          return;
+        }
+
+        const conversionServiceWindow: InboundServiceWindowEvidence = {
+          ...serviceWindowEvidence!,
+          replyPurpose: CONVERSION_REPLY_PURPOSE,
+        };
+
+        let conversionResult: ConversionHandleResult;
+        try {
+          conversionResult = await runConversionMessage(
+            {
+              phoneKey: phoneCandidate.phoneKey,
+              rawPhone: phoneCandidate.rawPhone,
+              inboundTexts,
+              parsedRefId,
+              optAction,
+              deliveryId,
+              messageId: messageId || null,
+              serviceWindow: conversionServiceWindow,
+              nowMs: getNowMs(),
+            },
+            {
+              runner: deps.conversionDeps?.runner ?? deps.runner,
+              getNowMs,
+              getEnv,
+              checkDownlineTelegramEligible: deps.conversionDeps?.checkDownlineTelegramEligible,
+              sendTelegramNotification: deps.conversionDeps?.sendTelegramNotification,
+            }
+          );
+        } catch (err) {
+          const errorDetails = sanitizeErrorText(
+            (err as Error).message || 'Conversion flow failed'
+          ).slice(0, 300);
+          // Mark pre-dispatch conversion failures explicitly non-recoverable for
+          // funnel-link cron recovery while allowing bounded same-deliveryId retries.
+          await updateEventStatus(claim.id, {
+            status: 'failed',
+            phoneKey: phoneCandidate.phoneKey,
+            refId: stateOutcome.effectiveRefId,
+            errorDetails,
+            replacementRecoveryPayload: {
+              ...inboundInput,
+              serviceWindow: conversionServiceWindow,
+              conversionRetryable: true,
+              ...buildInboundAuditRecord(auditBase, {
+                recoverable: false,
+                dispatchState: 'pending',
+                dispatchOwner: null,
+                dispatchStartedAtIso: null,
+                outcome: 'conversion_tx_failed_retryable',
+                providerAccepted: false,
+                replyPurpose: CONVERSION_REPLY_PURPOSE,
+              }),
+            },
+          }).catch(() => {});
+          res.status(500).json({ ok: false, error: 'Failed to process conversion reply.' });
+          return;
+        }
+
+        // Numeric replies outside an active JOIN journey (or duplicate completed selections)
+        // MUST NOT trigger conversion actions or stray funnel-link replies.
+        if (!conversionResult.handled || !conversionResult.replyBody) {
+          const reasonOutcome =
+            conversionResult.action === 'duplicate_selection_ignored'
+              ? 'duplicate_conversion_selection_ignored'
+              : 'numeric_reply_no_active_conversion_journey';
+          await updateEventStatus(claim.id, {
+            status: 'ignored',
+            phoneKey: phoneCandidate.phoneKey,
+            refId: stateOutcome.effectiveRefId,
+            errorDetails: reasonOutcome,
+            replacementRecoveryPayload: {
+              ...buildInboundAuditRecord(auditBase, {
+                recoverable: false,
+                dispatchState: 'completed',
+                outcome: reasonOutcome,
+                providerAccepted: false,
+              }),
+            },
+          });
+          res.status(200).json({
+            ok: true,
+            event: eventType,
+            deliveryId,
+            ignored: true,
+            conversionAction: conversionResult.action,
+            templateSent: false,
+            sessionReplySent: false,
+            deliveryConfirmed: false,
+          });
+          return;
+        }
+
+        const dispatchOwner = crypto.randomUUID();
+        const dispatchStartedAtIso = new Date(getNowMs()).toISOString();
+        const fencedPayload: InboundRecoveryPayload = {
+          ...inboundInput,
+          ...buildInboundAuditRecord(auditBase, {
+            recoverable: false,
+            dispatchState: 'dispatch_started',
+            dispatchOwner,
+            dispatchStartedAtIso,
+            outcome: `conversion_dispatch_started:${conversionResult.action}`,
+            providerAccepted: null,
+          }),
+        };
+        const acquired = await acquireDispatchFence(claim.id, {
+          phoneKey: phoneCandidate.phoneKey,
+          refId: stateOutcome.effectiveRefId,
+          recoveryPayload: fencedPayload,
+        }).catch(() => false);
+
+        if (!acquired) {
+          res.status(200).json({
+            ok: true,
+            event: eventType,
+            deliveryId,
+            dispatchFenceBlocked: true,
+            conversionAction: conversionResult.action,
+            templateSent: false,
+            sessionReplySent: false,
+            deliveryConfirmed: false,
+          });
+          return;
+        }
+
+        const sendResult = await notifyWhatsApp({
+          workflow: 'conversion_reply',
+          destinationPhone: phoneCandidate.phoneKey,
+          recipientName: contactName,
+          jobKey: `webhook:wanotifier:${deliveryId}`,
+          serviceWindow: conversionServiceWindow,
+          variables: {
+            messageBody: conversionResult.replyBody,
+          },
+          acquireRetryDispatchFence: async () => false,
+        });
+        const outcome = classifyOutboundOutcome(sendResult);
+        const finalDispatchState: WebhookDispatchState = outcome.queuedForRecovery
+          ? 'pending'
+          : outcome.reconciliationRequired
+            ? 'uncertain_manual_review'
+            : 'completed';
+        await updateEventStatus(claim.id, {
+          status: outcome.eventStatus,
+          phoneKey: phoneCandidate.phoneKey,
+          refId: stateOutcome.effectiveRefId,
+          errorDetails: outcome.errorDetails,
+          replacementRecoveryPayload: {
+            ...buildInboundAuditRecord(auditBase, {
+              recoverable: false,
+              dispatchState: finalDispatchState,
+              dispatchOwner: null,
+              dispatchStartedAtIso,
+              outcome: `${conversionResult.action}:${outcome.outcomeLabel}`,
+              providerAccepted: outcome.providerAccepted,
+            }),
+          },
+          expectedDispatchOwner: dispatchOwner,
+        }).catch(() => {});
+
+        res.status(200).json({
+          ok: true,
+          event: eventType,
+          deliveryId,
+          ref: stateOutcome.effectiveRefId,
+          conversionAction: conversionResult.action,
+          conversionJourneyId: conversionResult.journeyId,
+          conversionOutcome: conversionResult.outcome,
+          signupLinkFound: conversionResult.signupLinkFound,
+          telegramJobId: conversionResult.telegramJobId,
+          telegramJobStatus: conversionResult.telegramJobStatus,
+          templateSent: outcome.templateSent,
+          sessionReplySent: outcome.sessionReplySent,
+          providerAccepted: outcome.providerAccepted,
+          deliveryConfirmed: false,
+          serviceWindowEligible: true,
+          ...(outcome.outcomeLabel === 'whatsapp_notifications_disabled'
+            ? { notificationsDisabled: true, reasonCode: WHATSAPP_NOTIFICATIONS_DISABLED_ERROR_CODE }
+            : {}),
+          ...(outcome.suppressed ? { suppressed: true } : {}),
+          ...(outcome.reconciliationRequired ? { reconciliationRequired: true } : {}),
+        });
+        return;
+      }
+
       const sendPromise = dispatchFencedInboundFunnelReply(
         claim.id,
         inboundInput,
@@ -1276,6 +1577,21 @@ function parseRecoveryPayload(raw: unknown): InboundRecoveryPayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   if (rec.recoverable === false) return null;
+  if (rec.conversionRetryable === true) return null;
+  const recServiceWindow =
+    rec.serviceWindow && typeof rec.serviceWindow === 'object' && !Array.isArray(rec.serviceWindow)
+      ? (rec.serviceWindow as Record<string, unknown>)
+      : null;
+  const recAudit =
+    rec.audit && typeof rec.audit === 'object' && !Array.isArray(rec.audit)
+      ? (rec.audit as Record<string, unknown>)
+      : null;
+  if (
+    recServiceWindow?.replyPurpose === CONVERSION_REPLY_PURPOSE ||
+    recAudit?.replyPurpose === CONVERSION_REPLY_PURPOSE
+  ) {
+    return null;
+  }
   if (typeof rec.phoneKey !== 'string' || typeof rec.rawPhone !== 'string') return null;
   const parsedRefId = typeof rec.parsedRefId === 'string' && rec.parsedRefId ? rec.parsedRefId : 'DIRECT';
   const optAction =

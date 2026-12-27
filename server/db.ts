@@ -1688,6 +1688,28 @@ export async function claimDurableWebhookEvent(
       if (reclaimed) {
         return { claimed: true, id: existingRow.id };
       }
+      // Allow bounded same-deliveryId retries for pre-dispatch conversion transaction failures
+      // (which set recoverable=false so funnel-link cron recovery never hijacks them).
+      if (existingStatus === 'failed' && provider === 'wanotifier' && eventType === 'message.received') {
+        const retryConvRes = await runner.query<{ id: number }>(
+          `UPDATE webhook_events
+           SET status = 'processing',
+               attempts = attempts + 1
+           WHERE id = $1
+             AND provider = 'wanotifier'
+             AND event_type = 'message.received'
+             AND status = 'failed'
+             AND attempts < 5
+             AND recovery_payload->>'conversionRetryable' = 'true'
+             AND recovery_payload->>'dispatchState' = 'pending'
+             AND recovery_payload->>'dispatchOwner' IS NULL
+           RETURNING id`,
+          [existingRow.id]
+        );
+        if ((retryConvRes.rowCount ?? 0) > 0) {
+          return { claimed: true, id: existingRow.id };
+        }
+      }
       return { claimed: false, existingStatus: existingRow.status };
     }
   }

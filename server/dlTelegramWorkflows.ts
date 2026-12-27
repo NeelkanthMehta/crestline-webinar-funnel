@@ -9,12 +9,23 @@
 export type DownlineTelegramWorkflowId =
   | 'downline_lead_alert'
   | 'crestline_booking_confirmation_dl'
-  | 'crestline_reminder_final_dl';
+  | 'crestline_reminder_final_dl'
+  | 'conversion_sponsor_discussion_dl'
+  | 'conversion_ready_to_join_dl';
 
 export const DOWNLINE_TELEGRAM_WORKFLOWS: readonly DownlineTelegramWorkflowId[] = [
   'downline_lead_alert',
   'crestline_booking_confirmation_dl',
   'crestline_reminder_final_dl',
+] as const;
+
+/**
+ * Conversion-journey private sponsor Telegram workflows (P1.3).
+ * Sent strictly to the assigned sponsor (never proprietor fan-out or unrelated downlines).
+ */
+export const CONVERSION_TELEGRAM_WORKFLOWS: readonly DownlineTelegramWorkflowId[] = [
+  'conversion_sponsor_discussion_dl',
+  'conversion_ready_to_join_dl',
 ] as const;
 
 export interface DownlineTelegramWorkflowVariablesMap {
@@ -42,6 +53,14 @@ export interface DownlineTelegramWorkflowVariablesMap {
     eventTime: string;
     participantCount: number | string;
     joinUrl: string;
+  };
+  conversion_sponsor_discussion_dl: {
+    prospectName: string;
+    prospectContact: string;
+  };
+  conversion_ready_to_join_dl: {
+    prospectName: string;
+    prospectContact: string;
   };
 }
 
@@ -91,12 +110,31 @@ const DOWNLINE_TELEGRAM_REGISTRY: {
     description:
       'Private DL T-60 minute session reminder with live participant count and token-stripped join URL.',
   },
+  conversion_sponsor_discussion_dl: {
+    workflow: 'conversion_sponsor_discussion_dl',
+    channel: 'telegram',
+    recipientRole: 'downline',
+    requiredFields: ['prospectName', 'prospectContact'],
+    containsParticipantPii: true,
+    description:
+      'Private sponsor alert when a prospect selects Option 1 (Speak to my sponsor) in the JOIN conversion journey.',
+  },
+  conversion_ready_to_join_dl: {
+    workflow: 'conversion_ready_to_join_dl',
+    channel: 'telegram',
+    recipientRole: 'downline',
+    requiredFields: ['prospectName', 'prospectContact'],
+    containsParticipantPii: true,
+    description:
+      'Private sponsor alert when a prospect selects Option 2 (I\'m ready to join) in the JOIN conversion journey.',
+  },
 };
 
 export function isDownlineTelegramWorkflowId(value: unknown): value is DownlineTelegramWorkflowId {
   return (
     typeof value === 'string' &&
-    (DOWNLINE_TELEGRAM_WORKFLOWS as readonly string[]).includes(value)
+    ((DOWNLINE_TELEGRAM_WORKFLOWS as readonly string[]).includes(value) ||
+      (CONVERSION_TELEGRAM_WORKFLOWS as readonly string[]).includes(value))
   );
 }
 
