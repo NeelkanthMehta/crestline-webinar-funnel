@@ -9,8 +9,31 @@ export type StagingRunnerMode = 'inspect' | 'migrate';
 
 export const EXPECTED_STAGING_DB_NAME = 'neondb';
 export const STAGING_MIGRATION_OPT_IN_ENV = 'ALLOW_TELEGRAM_STAGING_MIGRATION';
+export const EXPECTED_STAGING_ENDPOINT_ID_ENV = 'EXPECTED_STAGING_ENDPOINT_ID';
+export const PRODUCTION_DATABASE_ENDPOINT_ID_ENV = 'PRODUCTION_DATABASE_ENDPOINT_ID';
+
+/**
+ * Hardcoded prohibited production/legacy Neon endpoint IDs rejected regardless
+ * of `DATABASE_URL`, `PRODUCTION_DATABASE_ENDPOINT_ID`, or `EXPECTED_STAGING_ENDPOINT_ID`.
+ * The isolated P0-D integration-test endpoint is intentionally NOT auto-authorized.
+ */
+export const PROHIBITED_TELEGRAM_STAGING_ENDPOINTS: Readonly<Record<string, string>> = {
+  'ep-cold-math-biqzbepv': 'production',
+  'ep-long-breeze-bi2sbau4': 'legacy production',
+};
 
 const NEON_HOST_PATTERN = /^ep-[a-z0-9-]+(?:\.[a-z0-9-]+)+\.neon\.tech$/i;
+const NEON_ENDPOINT_ID_PATTERN = /^ep-[a-z0-9-]+$/i;
+const DISALLOWED_REDIRECT_PARAMS = new Set([
+  'host',
+  'hostaddr',
+  'dbname',
+  'database',
+  'service',
+  'passfile',
+  'target_session_attrs',
+  'options',
+]);
 const PG_URI_REDACT_PATTERN = /postgres(?:ql)?:\/\/[^\s"'`]+/gi;
 
 export interface SafeStagingDbIdentity {
@@ -115,8 +138,56 @@ function parsePostgresUrl(raw: string, label: string): URL {
 }
 
 /**
+ * Normalizes a Neon endpoint identifier supplied as either an endpoint ID (`ep-...`),
+ * a Neon hostname (`ep-....neon.tech`), or a PostgreSQL URL.
+ * Rejects empty, malformed, non-Neon, or ambiguous identifiers.
+ */
+export function normalizeNeonEndpointIdentifier(raw: string, label: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    throw new Error(`${label} is missing or empty. Failing closed.`);
+  }
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new Error(`${label} contains invalid control characters. Failing closed.`);
+  }
+  if (trimmed.startsWith('postgres://') || trimmed.startsWith('postgresql://')) {
+    const parsed = parsePostgresUrl(trimmed, label);
+    const { endpointId } = extractNeonEndpointId(parsed.hostname);
+    if (!NEON_HOST_PATTERN.test(parsed.hostname.trim().toLowerCase()) || !NEON_ENDPOINT_ID_PATTERN.test(endpointId)) {
+      throw new Error(`${label} does not resolve to a valid Neon endpoint ID. Failing closed.`);
+    }
+    return endpointId;
+  }
+  if (NEON_HOST_PATTERN.test(trimmed)) {
+    const { endpointId } = extractNeonEndpointId(trimmed);
+    if (!NEON_ENDPOINT_ID_PATTERN.test(endpointId)) {
+      throw new Error(`${label} does not resolve to a valid Neon endpoint ID. Failing closed.`);
+    }
+    return endpointId;
+  }
+  const normalized = trimmed.endsWith('-pooler')
+    ? trimmed.slice(0, -'-pooler'.length)
+    : trimmed;
+  if (!NEON_ENDPOINT_ID_PATTERN.test(normalized)) {
+    throw new Error(
+      `${label} must be a valid Neon endpoint ID (ep-...) or *.neon.tech hostname. Failing closed.`
+    );
+  }
+  return normalized;
+}
+
+/**
  * Performs fail-closed safety validation for `STAGING_DATABASE_URL` before any connection.
- * Never falls back to `DATABASE_URL` and never returns credentials or full connection strings.
+ * Aligned with `server/privacyStagingRunner.ts`:
+ * - Requires explicit `STAGING_DATABASE_URL` (never falls back to `DATABASE_URL`).
+ * - Requires a direct (non-pooled) Neon endpoint targeting exact database `neondb`.
+ * - Rejects redirect/override/pgbouncer query params, fragments, trailing dots, and unexpected ports.
+ * - Unconditionally rejects known current and legacy production endpoints regardless of `DATABASE_URL`.
+ * - Requires independently configured `PRODUCTION_DATABASE_ENDPOINT_ID` and `EXPECTED_STAGING_ENDPOINT_ID`.
+ * - Rejects missing, malformed, contradictory, or mismatched endpoint configurations.
+ * - Requires `DATABASE_URL` and rejects exact URL, hostname, or Neon endpoint ID collisions.
+ * - Does not auto-authorize any staging or integration-test endpoint.
+ * - Requires exact `ALLOW_TELEGRAM_STAGING_MIGRATION=true` for `--mode=migrate`.
  */
 export function validateStagingDatabaseEnv(
   env: Record<string, string | undefined>,
@@ -131,24 +202,110 @@ export function validateStagingDatabaseEnv(
       'STAGING_DATABASE_URL is missing. Refusing to connect (DATABASE_URL is never used as a fallback).'
     );
   }
+  if (/[\r\n\0]/.test(stagingRaw)) {
+    throw new Error('STAGING_DATABASE_URL contains invalid control characters. Failing closed.');
+  }
 
   const stagingUrl = parsePostgresUrl(stagingRaw, 'STAGING_DATABASE_URL');
-  const stagingHost = stagingUrl.hostname.trim().toLowerCase();
-  if (!NEON_HOST_PATTERN.test(stagingHost)) {
+  if (stagingUrl.hash) {
+    throw new Error('STAGING_DATABASE_URL must not contain a URL fragment (#). Failing closed.');
+  }
+  if (stagingUrl.port && stagingUrl.port !== '5432') {
     throw new Error(
-      `STAGING_DATABASE_URL hostname "${stagingHost || '<empty>'}" is not a valid Neon endpoint (*.neon.tech). Failing closed.`
+      `STAGING_DATABASE_URL specifies unexpected port "${stagingUrl.port}" (only default PostgreSQL port 5432 is permitted). Failing closed.`
     );
   }
 
-  const database = stagingUrl.pathname.replace(/^\/+/, '').trim();
-  if (database !== EXPECTED_STAGING_DB_NAME) {
+  const rawStagingHost = stagingUrl.hostname.trim().toLowerCase();
+  if (rawStagingHost.endsWith('.')) {
+    throw new Error('STAGING_DATABASE_URL hostname must not have a trailing dot. Failing closed.');
+  }
+  if (!NEON_HOST_PATTERN.test(rawStagingHost)) {
     throw new Error(
-      `STAGING_DATABASE_URL database name "${database || '<empty>'}" does not match expected "${EXPECTED_STAGING_DB_NAME}". Failing closed.`
+      `STAGING_DATABASE_URL hostname "${rawStagingHost || '<empty>'}" is not a valid Neon endpoint (*.neon.tech). Failing closed.`
     );
   }
+  const stagingHost = rawStagingHost;
+
+  for (const [rawKey] of stagingUrl.searchParams.entries()) {
+    const key = rawKey.trim().toLowerCase();
+    if (DISALLOWED_REDIRECT_PARAMS.has(key)) {
+      throw new Error(
+        `STAGING_DATABASE_URL contains disallowed query parameter "${key}" that could override target identity or routing. Failing closed.`
+      );
+    }
+    if (key === 'pgbouncer') {
+      throw new Error(
+        'STAGING_DATABASE_URL must not enable pgbouncer/pooled mode. Failing closed.'
+      );
+    }
+  }
+
+  const pathSegments = stagingUrl.pathname.split('/').filter((s) => s.length > 0);
+  if (pathSegments.length !== 1 || pathSegments[0] !== EXPECTED_STAGING_DB_NAME) {
+    const shownDb = pathSegments.join('/');
+    throw new Error(
+      `STAGING_DATABASE_URL database name "${shownDb || '<empty>'}" does not match expected "${EXPECTED_STAGING_DB_NAME}". Failing closed.`
+    );
+  }
+  const database = pathSegments[0];
 
   const stagingEndpoint = extractNeonEndpointId(stagingHost);
+  if (stagingEndpoint.isPooler) {
+    throw new Error(
+      'STAGING_DATABASE_URL must be a direct (non-pooled) Neon connection endpoint. Remove the "-pooler" host variant.'
+    );
+  }
 
+  // Independent hardcoded denylist for known current and legacy production endpoints
+  // (works even when DATABASE_URL or PRODUCTION_DATABASE_ENDPOINT_ID points elsewhere).
+  const prohibitedRole = PROHIBITED_TELEGRAM_STAGING_ENDPOINTS[stagingEndpoint.endpointId];
+  if (prohibitedRole) {
+    throw new Error(
+      `PROHIBITED ENDPOINT: STAGING_DATABASE_URL targets "${stagingEndpoint.endpointId}" (${prohibitedRole} database). Connection strictly refused.`
+    );
+  }
+
+  // Independent pinned production endpoint rejection.
+  const pinnedProdRaw = (env[PRODUCTION_DATABASE_ENDPOINT_ID_ENV] || '').trim();
+  if (!pinnedProdRaw) {
+    throw new Error(
+      `${PRODUCTION_DATABASE_ENDPOINT_ID_ENV} is required to independently guard against targeting production even when local DATABASE_URL is misconfigured. Failing closed.`
+    );
+  }
+  const pinnedProdEndpointId = normalizeNeonEndpointIdentifier(
+    pinnedProdRaw,
+    PRODUCTION_DATABASE_ENDPOINT_ID_ENV
+  );
+  if (stagingEndpoint.endpointId === pinnedProdEndpointId) {
+    throw new Error(
+      `STAGING_DATABASE_URL resolves to the pinned production Neon endpoint ID ("${pinnedProdEndpointId}") configured in ${PRODUCTION_DATABASE_ENDPOINT_ID_ENV}. Refusing to target production.`
+    );
+  }
+
+  // Explicit authorized staging target identification (never hardcoded or auto-authorized).
+  const expectedStagingRaw = (env[EXPECTED_STAGING_ENDPOINT_ID_ENV] || '').trim();
+  if (!expectedStagingRaw) {
+    throw new Error(
+      `${EXPECTED_STAGING_ENDPOINT_ID_ENV} is required to explicitly identify the approved staging Neon endpoint. Failing closed.`
+    );
+  }
+  const expectedStagingEndpointId = normalizeNeonEndpointIdentifier(
+    expectedStagingRaw,
+    EXPECTED_STAGING_ENDPOINT_ID_ENV
+  );
+  const expectedProhibitedRole = PROHIBITED_TELEGRAM_STAGING_ENDPOINTS[expectedStagingEndpointId];
+  if (expectedProhibitedRole) {
+    throw new Error(
+      `PROHIBITED ENDPOINT: ${EXPECTED_STAGING_ENDPOINT_ID_ENV} targets "${expectedStagingEndpointId}" (${expectedProhibitedRole} database). Refusing to proceed.`
+    );
+  }
+  if (expectedStagingEndpointId === pinnedProdEndpointId) {
+    throw new Error(
+      `${EXPECTED_STAGING_ENDPOINT_ID_ENV} matches ${PRODUCTION_DATABASE_ENDPOINT_ID_ENV} ("${pinnedProdEndpointId}"). Refusing to proceed.`
+    );
+  }
+  // Secondary check against local DATABASE_URL (still fail-closed when unset or matching).
   const prodRaw = (env.DATABASE_URL || '').trim();
   if (!prodRaw) {
     throw new Error(
@@ -175,6 +332,18 @@ export function validateStagingDatabaseEnv(
   if (stagingEndpoint.endpointId && stagingEndpoint.endpointId === prodEndpoint.endpointId) {
     throw new Error(
       `STAGING_DATABASE_URL resolves to the same Neon endpoint ID ("${stagingEndpoint.endpointId}") as DATABASE_URL (e.g. pooler vs direct on the same branch). Refusing to proceed.`
+    );
+  }
+
+  if (expectedStagingEndpointId === prodEndpoint.endpointId) {
+    throw new Error(
+      `${EXPECTED_STAGING_ENDPOINT_ID_ENV} matches DATABASE_URL endpoint ID ("${prodEndpoint.endpointId}"). Contradictory configuration; refusing to proceed.`
+    );
+  }
+
+  if (stagingEndpoint.endpointId !== expectedStagingEndpointId) {
+    throw new Error(
+      `STAGING_DATABASE_URL endpoint ID ("${stagingEndpoint.endpointId}") does not match ${EXPECTED_STAGING_ENDPOINT_ID_ENV} ("${expectedStagingEndpointId}"). Failing closed.`
     );
   }
 

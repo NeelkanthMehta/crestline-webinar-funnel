@@ -33,6 +33,8 @@ const STAGING_DIRECT_URL = `postgresql://neondb_owner:${STAGING_SECRET}@ep-stg-b
 const VALID_ENV: Record<string, string> = {
   DATABASE_URL: PROD_POOLED_URL,
   STAGING_DATABASE_URL: STAGING_DIRECT_URL,
+  PRODUCTION_DATABASE_ENDPOINT_ID: 'ep-prod-main-01',
+  EXPECTED_STAGING_ENDPOINT_ID: 'ep-stg-branch-02',
   [STAGING_INTEGRITY_OPT_IN_ENV]: 'true',
   TELEGRAM_BOT_TOKEN: BOT_TOKEN,
 };
@@ -496,6 +498,8 @@ describe('Telegram staging integrity test runner (mocked, no live DB)', () => {
       () =>
         validateStagingIntegrityEnv({
           ...VALID_ENV,
+          PRODUCTION_DATABASE_ENDPOINT_ID: 'ep-other-pinned-99',
+          EXPECTED_STAGING_ENDPOINT_ID: 'ep-prod-main-01',
           DATABASE_URL: PROD_DIRECT_URL,
           STAGING_DATABASE_URL: PROD_DIRECT_URL,
         }),
@@ -507,10 +511,23 @@ describe('Telegram staging integrity test runner (mocked, no live DB)', () => {
       () =>
         validateStagingIntegrityEnv({
           ...VALID_ENV,
+          PRODUCTION_DATABASE_ENDPOINT_ID: 'ep-other-pinned-99',
+          EXPECTED_STAGING_ENDPOINT_ID: 'ep-prod-main-01',
           DATABASE_URL: PROD_POOLED_URL,
           STAGING_DATABASE_URL: PROD_DIRECT_URL,
         }),
       /same Neon endpoint ID/
+    );
+
+    // Pinned production endpoint rejects staging even when DATABASE_URL points elsewhere
+    assert.throws(
+      () =>
+        validateStagingIntegrityEnv({
+          ...VALID_ENV,
+          DATABASE_URL: `postgresql://neondb_owner:${PROD_SECRET}@ep-other-pinned-99.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`,
+          STAGING_DATABASE_URL: PROD_DIRECT_URL,
+        }),
+      /pinned production Neon endpoint ID/
     );
 
     // Pooled staging URL must be rejected for concurrency tests

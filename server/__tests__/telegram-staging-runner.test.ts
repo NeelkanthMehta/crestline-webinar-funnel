@@ -4,8 +4,11 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import type { PoolConfig } from 'pg';
 import {
+  EXPECTED_STAGING_ENDPOINT_ID_ENV,
   extractNeonEndpointId,
+  normalizeNeonEndpointIdentifier,
   parseStagingRunnerMode,
+  PRODUCTION_DATABASE_ENDPOINT_ID_ENV,
   redactDatabaseSecrets,
   runTelegramStagingValidation,
   type StagingPoolLike,
@@ -16,7 +19,19 @@ const PROD_SECRET = 'ProdSuperSecretPwd_999';
 const STAGING_SECRET = 'StagingSuperSecretPwd_111';
 const PROD_URL = `postgresql://neondb_owner:${PROD_SECRET}@ep-prod-branch-01-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
 const PROD_DIRECT_URL = `postgresql://neondb_owner:${PROD_SECRET}@ep-prod-branch-01.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
-const STAGING_URL = `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+const STAGING_URL = `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+const STAGING_POOLED_URL = `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+const OTHER_URL = `postgresql://neondb_owner:${PROD_SECRET}@ep-other-branch-99.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+const REAL_PROD_URL = `postgresql://neondb_owner:${PROD_SECRET}@ep-cold-math-biqzbepv.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+const LEGACY_PROD_URL = `postgresql://neondb_owner:${PROD_SECRET}@ep-long-breeze-bi2sbau4.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+const P0D_TEST_URL = `postgresql://neondb_owner:${STAGING_SECRET}@ep-floral-leaf-bi1vakj3.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+
+const VALID_BASE_ENV: Record<string, string> = {
+  DATABASE_URL: PROD_URL,
+  STAGING_DATABASE_URL: STAGING_URL,
+  [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+  [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-staging-temp-02',
+};
 
 function makeMockPool(options: {
   databaseName?: string;
@@ -149,22 +164,294 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
       /not a valid Neon endpoint/
     );
     assert.throws(
-      () => validateStagingDatabaseEnv({ STAGING_DATABASE_URL: STAGING_URL }, 'inspect'),
+      () => validateStagingDatabaseEnv({ ...VALID_BASE_ENV, DATABASE_URL: undefined }, 'inspect'),
       /DATABASE_URL is not set/
     );
   });
 
-  it('rejects identical URLs, matching hostnames, pooler-vs-direct same Neon endpoint, and wrong database names', () => {
-    assert.throws(
-      () => validateStagingDatabaseEnv({ DATABASE_URL: PROD_URL, STAGING_DATABASE_URL: PROD_URL }, 'inspect'),
-      /identical to DATABASE_URL/
-    );
-
-    const sameHostDiffCreds = `postgresql://other:pass@ep-prod-branch-01-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+  it('enforces independent PRODUCTION_DATABASE_ENDPOINT_ID and EXPECTED_STAGING_ENDPOINT_ID isolation', () => {
+    // Missing or malformed PRODUCTION_DATABASE_ENDPOINT_ID
     assert.throws(
       () =>
         validateStagingDatabaseEnv(
-          { DATABASE_URL: PROD_URL, STAGING_DATABASE_URL: sameHostDiffCreds },
+          { ...VALID_BASE_ENV, [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: undefined },
+          'inspect'
+        ),
+      /PRODUCTION_DATABASE_ENDPOINT_ID is required/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          { ...VALID_BASE_ENV, [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'not-an-endpoint' },
+          'inspect'
+        ),
+      /must be a valid Neon endpoint ID/
+    );
+
+    // Missing or malformed EXPECTED_STAGING_ENDPOINT_ID
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          { ...VALID_BASE_ENV, [EXPECTED_STAGING_ENDPOINT_ID_ENV]: undefined },
+          'inspect'
+        ),
+      /EXPECTED_STAGING_ENDPOINT_ID is required/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          { ...VALID_BASE_ENV, [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'bad host!' },
+          'inspect'
+        ),
+      /must be a valid Neon endpoint ID/
+    );
+
+    // Current production endpoint rejected even when DATABASE_URL and PRODUCTION_DATABASE_ENDPOINT_ID point elsewhere
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            DATABASE_URL: OTHER_URL,
+            STAGING_DATABASE_URL: REAL_PROD_URL,
+            [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-other-branch-99',
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-cold-math-biqzbepv',
+          },
+          'inspect'
+        ),
+      /PROHIBITED ENDPOINT.*ep-cold-math-biqzbepv/
+    );
+
+    // Legacy production endpoint rejected even when DATABASE_URL and PRODUCTION_DATABASE_ENDPOINT_ID point elsewhere
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            DATABASE_URL: OTHER_URL,
+            STAGING_DATABASE_URL: LEGACY_PROD_URL,
+            [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-other-branch-99',
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-long-breeze-bi2sbau4',
+          },
+          'migrate'
+        ),
+      /PROHIBITED ENDPOINT.*ep-long-breeze-bi2sbau4/
+    );
+
+    // Pinned production endpoint rejected even when DATABASE_URL points elsewhere
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            DATABASE_URL: OTHER_URL,
+            STAGING_DATABASE_URL: STAGING_URL,
+            [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-staging-temp-02',
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-staging-temp-02',
+          },
+          'inspect'
+        ),
+      /pinned production Neon endpoint ID/
+    );
+
+    // Mismatched staging endpoint vs EXPECTED_STAGING_ENDPOINT_ID
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            ...VALID_BASE_ENV,
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-different-staging-03',
+          },
+          'inspect'
+        ),
+      /does not match EXPECTED_STAGING_ENDPOINT_ID/
+    );
+
+    // Contradictory configs: EXPECTED_STAGING matches PRODUCTION_DATABASE_ENDPOINT_ID or DATABASE_URL or prohibited endpoints
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            ...VALID_BASE_ENV,
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+          },
+          'inspect'
+        ),
+      /EXPECTED_STAGING_ENDPOINT_ID matches PRODUCTION_DATABASE_ENDPOINT_ID/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            ...VALID_BASE_ENV,
+            DATABASE_URL: `postgresql://neondb_owner:${PROD_SECRET}@ep-other-branch-99-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`,
+            STAGING_DATABASE_URL: STAGING_URL,
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-other-branch-99',
+          },
+          'inspect'
+        ),
+      /EXPECTED_STAGING_ENDPOINT_ID matches DATABASE_URL endpoint ID/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            ...VALID_BASE_ENV,
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-cold-math-biqzbepv',
+          },
+          'inspect'
+        ),
+      /PROHIBITED ENDPOINT.*ep-cold-math-biqzbepv/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            ...VALID_BASE_ENV,
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-long-breeze-bi2sbau4',
+          },
+          'inspect'
+        ),
+      /PROHIBITED ENDPOINT.*ep-long-breeze-bi2sbau4/
+    );
+
+    // Isolated P0-D integration-test endpoint is NOT auto-authorized for Telegram staging
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            ...VALID_BASE_ENV,
+            STAGING_DATABASE_URL: P0D_TEST_URL,
+          },
+          'migrate'
+        ),
+      /does not match EXPECTED_STAGING_ENDPOINT_ID/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            DATABASE_URL: PROD_URL,
+            STAGING_DATABASE_URL: P0D_TEST_URL,
+            [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+          },
+          'inspect'
+        ),
+      /EXPECTED_STAGING_ENDPOINT_ID is required/
+    );
+
+    // Normalizes hostname and URL forms (including -pooler suffix) consistently
+    assert.equal(
+      normalizeNeonEndpointIdentifier('ep-prod-branch-01-pooler.ap-southeast-1.aws.neon.tech', 'TEST'),
+      'ep-prod-branch-01'
+    );
+    assert.equal(normalizeNeonEndpointIdentifier(PROD_URL, 'TEST'), 'ep-prod-branch-01');
+  });
+
+  it('rejects pooled connections, redirect query params, fragments, trailing dots, non-5432 ports, and validates before connecting', async () => {
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          { ...VALID_BASE_ENV, STAGING_DATABASE_URL: STAGING_POOLED_URL },
+          'inspect'
+        ),
+      /direct \(non-pooled\) Neon connection/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          { ...VALID_BASE_ENV, STAGING_DATABASE_URL: `${STAGING_URL}&pgbouncer=true` },
+          'inspect'
+        ),
+      /pgbouncer/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          { ...VALID_BASE_ENV, STAGING_DATABASE_URL: `${STAGING_URL}&host=ep-cold-math-biqzbepv.c-5.ap-southeast-1.aws.neon.tech` },
+          'inspect'
+        ),
+      /disallowed query parameter "host"/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          { ...VALID_BASE_ENV, STAGING_DATABASE_URL: `${STAGING_URL}#frag` },
+          'inspect'
+        ),
+      /URL fragment/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            ...VALID_BASE_ENV,
+            STAGING_DATABASE_URL: `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02.ap-southeast-1.aws.neon.tech:6543/neondb?sslmode=require`,
+          },
+          'inspect'
+        ),
+      /unexpected port "6543"/
+    );
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            ...VALID_BASE_ENV,
+            STAGING_DATABASE_URL: `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02.ap-southeast-1.aws.neon.tech./neondb?sslmode=require`,
+          },
+          'inspect'
+        ),
+      /trailing dot/
+    );
+
+    // Validation runs strictly BEFORE createPool / connect in both inspect and migrate modes
+    let createPoolCalls = 0;
+    const forbiddenCreatePool = (): StagingPoolLike => {
+      createPoolCalls += 1;
+      throw new Error('createPool must NOT be called when validation fails');
+    };
+    for (const mode of ['inspect', 'migrate'] as const) {
+      await assert.rejects(
+        () =>
+          runTelegramStagingValidation(
+            mode,
+            {
+              DATABASE_URL: OTHER_URL,
+              STAGING_DATABASE_URL: REAL_PROD_URL,
+              [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-other-branch-99',
+              [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-cold-math-biqzbepv',
+              ALLOW_TELEGRAM_STAGING_MIGRATION: 'true',
+            },
+            { createPool: forbiddenCreatePool, logger: { log: () => {}, error: () => {} } }
+          ),
+        /PROHIBITED ENDPOINT/
+      );
+    }
+    assert.equal(createPoolCalls, 0);
+  });
+
+  it('rejects identical URLs, matching hostnames, pooler-vs-direct same Neon endpoint, and wrong database names', () => {
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            DATABASE_URL: PROD_DIRECT_URL,
+            STAGING_DATABASE_URL: PROD_DIRECT_URL,
+            [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-other-branch-99',
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+          },
+          'inspect'
+        ),
+      /identical to DATABASE_URL/
+    );
+
+    const sameHostDiffCreds = `postgresql://other:pass@ep-prod-branch-01.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`;
+    assert.throws(
+      () =>
+        validateStagingDatabaseEnv(
+          {
+            DATABASE_URL: PROD_DIRECT_URL,
+            STAGING_DATABASE_URL: sameHostDiffCreds,
+            [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-other-branch-99',
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+          },
           'inspect'
         ),
       /hostname matches DATABASE_URL hostname/
@@ -182,15 +469,20 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
     assert.throws(
       () =>
         validateStagingDatabaseEnv(
-          { DATABASE_URL: PROD_URL, STAGING_DATABASE_URL: PROD_DIRECT_URL },
+          {
+            DATABASE_URL: PROD_URL,
+            STAGING_DATABASE_URL: PROD_DIRECT_URL,
+            [PRODUCTION_DATABASE_ENDPOINT_ID_ENV]: 'ep-other-branch-99',
+            [EXPECTED_STAGING_ENDPOINT_ID_ENV]: 'ep-prod-branch-01',
+          },
           'inspect'
         ),
       /same Neon endpoint ID/
     );
 
-    const wrongDb = `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02-pooler.ap-southeast-1.aws.neon.tech/otherdb?sslmode=require`;
+    const wrongDb = `postgresql://neondb_owner:${STAGING_SECRET}@ep-staging-temp-02.ap-southeast-1.aws.neon.tech/otherdb?sslmode=require`;
     assert.throws(
-      () => validateStagingDatabaseEnv({ DATABASE_URL: PROD_URL, STAGING_DATABASE_URL: wrongDb }, 'inspect'),
+      () => validateStagingDatabaseEnv({ ...VALID_BASE_ENV, STAGING_DATABASE_URL: wrongDb }, 'inspect'),
       /does not match expected "neondb"/
     );
   });
@@ -201,8 +493,7 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
         () =>
           validateStagingDatabaseEnv(
             {
-              DATABASE_URL: PROD_URL,
-              STAGING_DATABASE_URL: STAGING_URL,
+              ...VALID_BASE_ENV,
               ALLOW_TELEGRAM_STAGING_MIGRATION: val,
             },
             'migrate'
@@ -211,17 +502,14 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
       );
     }
 
-    const okInspect = validateStagingDatabaseEnv(
-      { DATABASE_URL: PROD_URL, STAGING_DATABASE_URL: STAGING_URL },
-      'inspect'
-    );
+    const okInspect = validateStagingDatabaseEnv(VALID_BASE_ENV, 'inspect');
     assert.equal(okInspect.identity.database, 'neondb');
     assert.equal(okInspect.identity.endpointId, 'ep-staging-temp-02');
+    assert.equal(okInspect.identity.isPooler, false);
 
     const okMigrate = validateStagingDatabaseEnv(
       {
-        DATABASE_URL: PROD_URL,
-        STAGING_DATABASE_URL: STAGING_URL,
+        ...VALID_BASE_ENV,
         ALLOW_TELEGRAM_STAGING_MIGRATION: 'true',
       },
       'migrate'
@@ -233,7 +521,7 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
     const prevDbUrl = process.env.DATABASE_URL;
     const mock = makeMockPool();
     const logs: string[] = [];
-    const env = { DATABASE_URL: PROD_URL, STAGING_DATABASE_URL: STAGING_URL };
+    const env = { ...VALID_BASE_ENV };
 
     const result = await runTelegramStagingValidation('inspect', env, {
       createPool: mock.createPool,
@@ -252,7 +540,8 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
     assert.ok(mock.released);
     assert.ok(mock.ended);
     assert.ok(mock.capturedConfig);
-    assert.ok(String(mock.capturedConfig.connectionString).includes('ep-staging-temp-02-pooler'));
+    assert.ok(String(mock.capturedConfig.connectionString).includes('ep-staging-temp-02.ap-southeast-1'));
+    assert.equal(String(mock.capturedConfig.connectionString).includes('-pooler'), false);
     assert.ok(String(mock.capturedConfig.connectionString).includes('sslmode=verify-full'));
     assert.deepEqual(mock.capturedConfig.ssl, { rejectUnauthorized: true });
 
@@ -277,8 +566,7 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
     const ok = await runTelegramStagingValidation(
       'migrate',
       {
-        DATABASE_URL: PROD_URL,
-        STAGING_DATABASE_URL: STAGING_URL,
+        ...VALID_BASE_ENV,
         ALLOW_TELEGRAM_STAGING_MIGRATION: 'true',
       },
       {
@@ -299,7 +587,8 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
     assert.ok(mock.executedSql.includes('BEGIN'));
     assert.ok(mock.executedSql.includes('COMMIT'));
     assert.ok(mock.released && mock.ended);
-    assert.ok(String(mock.capturedConfig?.connectionString).includes('ep-staging-temp-02-pooler'));
+    assert.ok(String(mock.capturedConfig?.connectionString).includes('ep-staging-temp-02.ap-southeast-1'));
+    assert.equal(String(mock.capturedConfig?.connectionString).includes('-pooler'), false);
     assert.equal(JSON.stringify({ ok, logs }).includes(STAGING_SECRET), false);
 
     // Failure inside migration triggers ROLLBACK and redacts leaked URL/password in error message
@@ -309,8 +598,7 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
         runTelegramStagingValidation(
           'migrate',
           {
-            DATABASE_URL: PROD_URL,
-            STAGING_DATABASE_URL: STAGING_URL,
+            ...VALID_BASE_ENV,
             ALLOW_TELEGRAM_STAGING_MIGRATION: 'true',
           },
           {
@@ -355,7 +643,7 @@ describe('Telegram staging-only database runner (mocked, no live DB)', () => {
 
   it('queries pg_trigger (excluding internal triggers) instead of information_schema.triggers to avoid duplicating multi-event triggers', async () => {
     const singleTriggerMock = makeMockPool();
-    const env = { DATABASE_URL: PROD_URL, STAGING_DATABASE_URL: STAGING_URL };
+    const env = { ...VALID_BASE_ENV };
 
     const singleResult = await runTelegramStagingValidation('inspect', env, {
       createPool: singleTriggerMock.createPool,
