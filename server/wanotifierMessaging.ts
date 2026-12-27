@@ -39,6 +39,11 @@ export const MIN_PLAUSIBLE_EPOCH_MS = Date.parse('2020-01-01T00:00:00.000Z');
 
 export const FUNNEL_LINK_REPLY_SENDER_NAME = 'Rajiv Mehta';
 export const FUNNEL_LINK_REPLY_PURPOSE = 'requested_funnel_link_reply';
+export const CONVERSION_REPLY_PURPOSE = 'requested_conversion_reply';
+
+export type SessionReplyPurpose =
+  | typeof FUNNEL_LINK_REPLY_PURPOSE
+  | typeof CONVERSION_REPLY_PURPOSE;
 
 export type TimestampTimezoneSource =
   | 'explicit_offset'
@@ -57,7 +62,7 @@ export interface InboundServiceWindowEvidence {
   inboundTimestampSource: string;
   inboundTimestampTimezoneSource?: TimestampTimezoneSource | null;
   serviceWindowExpiresAtIso?: string | null;
-  replyPurpose: typeof FUNNEL_LINK_REPLY_PURPOSE;
+  replyPurpose: SessionReplyPurpose;
 }
 
 export type TimestampParseResult =
@@ -531,9 +536,11 @@ function parseRetryAfterSeconds(headerValue: string | null): number | null {
 }
 
 export interface WaNotifierMessagingSendInput {
+  workflow?: 'funnel_link_reply' | 'conversion_reply';
   recipient: NormalizedWhatsAppRecipient;
   recipientName?: string | null;
   trackedUrl: string;
+  messageBody?: string | null;
   serviceWindow: InboundServiceWindowEvidence | null | undefined;
   timeoutMs: number;
   fetchImpl: typeof fetch;
@@ -545,7 +552,8 @@ function buildBlockedResult(
   recipient: NormalizedWhatsAppRecipient,
   errorCode: string,
   errorMessage: string,
-  errorCategory: WhatsAppSendResult['errorCategory']
+  errorCategory: WhatsAppSendResult['errorCategory'],
+  workflow: 'funnel_link_reply' | 'conversion_reply' = 'funnel_link_reply'
 ): Omit<WhatsAppSendResult, 'attempts'> {
   return {
     ok: false,
@@ -555,7 +563,7 @@ function buildBlockedResult(
     state: 'rejected_permanent',
     retryable: false,
     provider: 'wanotifier',
-    workflow: 'funnel_link_reply',
+    workflow,
     recipientPhone: recipient.digits,
     httpStatus: null,
     providerMessageId: null,
@@ -567,7 +575,8 @@ function buildBlockedResult(
 }
 
 /**
- * Sends the free-form `funnel_link_reply` message via WANotifier Messaging API.
+ * Sends a free-form session reply (`funnel_link_reply` or `conversion_reply`)
+ * via WANotifier Messaging API inside an active 24-hour customer service window.
  * - Never falls back to any transactional template webhook URL.
  * - Never exposes `WANOTIFIER_API_KEY` in logs, errors, exceptions, or responses.
  * - Treats provider acceptance (`error: false`) as distinct from confirmed delivery.
@@ -576,6 +585,9 @@ function buildBlockedResult(
 export async function sendViaWaNotifierMessagingApi(
   input: WaNotifierMessagingSendInput
 ): Promise<Omit<WhatsAppSendResult, 'attempts'>> {
+  const workflow: 'funnel_link_reply' | 'conversion_reply' =
+    input.workflow === 'conversion_reply' ? 'conversion_reply' : 'funnel_link_reply';
+
   // Global outbound WhatsApp kill switch (authoritative Messaging API transport boundary guard).
   if (!isWhatsAppLeadNotificationsEnabled(input.env)) {
     return {
@@ -586,7 +598,7 @@ export async function sendViaWaNotifierMessagingApi(
       state: 'provider_unavailable',
       retryable: false,
       provider: 'wanotifier',
-      workflow: 'funnel_link_reply',
+      workflow,
       recipientPhone: input.recipient.digits,
       httpStatus: null,
       providerMessageId: null,
@@ -605,7 +617,8 @@ export async function sendViaWaNotifierMessagingApi(
       input.recipient,
       'MISSING_WANOTIFIER_API_KEY',
       `${WANOTIFIER_API_KEY_ENV_VAR} is not configured; refusing free-form session reply with no template fallback.`,
-      'configuration_error'
+      'configuration_error',
+      workflow
     );
   }
 
@@ -614,7 +627,8 @@ export async function sendViaWaNotifierMessagingApi(
       input.recipient,
       'INVALID_WANOTIFIER_API_KEY',
       `${WANOTIFIER_API_KEY_ENV_VAR} appears to contain placeholder text.`,
-      'configuration_error'
+      'configuration_error',
+      workflow
     );
   }
 
@@ -625,20 +639,31 @@ export async function sendViaWaNotifierMessagingApi(
       input.recipient,
       windowCheck.errorCode,
       windowCheck.errorMessage,
-      'invalid_request_error'
+      'invalid_request_error',
+      workflow
     );
   }
 
-  const bodyResult = formatFunnelLinkSessionReplyBody({
-    recipientName: input.recipientName,
-    trackedUrl: input.trackedUrl,
-  });
+  const bodyResult: { ok: true; body: string } | { ok: false; errorCode: string; errorMessage: string } =
+    workflow === 'conversion_reply'
+      ? typeof input.messageBody === 'string' && input.messageBody.trim().length > 0
+        ? { ok: true, body: input.messageBody.trim() }
+        : {
+            ok: false,
+            errorCode: 'INVALID_CONVERSION_REPLY_BODY',
+            errorMessage: 'Message body is required for conversion_reply.',
+          }
+      : formatFunnelLinkSessionReplyBody({
+          recipientName: input.recipientName,
+          trackedUrl: input.trackedUrl,
+        });
   if (!bodyResult.ok) {
     return buildBlockedResult(
       input.recipient,
       bodyResult.errorCode,
       bodyResult.errorMessage,
-      'invalid_request_error'
+      'invalid_request_error',
+      workflow
     );
   }
 
@@ -684,7 +709,7 @@ export async function sendViaWaNotifierMessagingApi(
           state: 'uncertain_timeout',
           retryable: false,
           provider: 'wanotifier',
-          workflow: 'funnel_link_reply',
+          workflow,
           recipientPhone: input.recipient.digits,
           httpStatus: response.status,
           providerMessageId: null,
@@ -706,7 +731,7 @@ export async function sendViaWaNotifierMessagingApi(
           state: 'uncertain_timeout',
           retryable: false,
           provider: 'wanotifier',
-          workflow: 'funnel_link_reply',
+          workflow,
           recipientPhone: input.recipient.digits,
           httpStatus: response.status,
           providerMessageId: null,
@@ -728,7 +753,7 @@ export async function sendViaWaNotifierMessagingApi(
           state: 'accepted',
           retryable: false,
           provider: 'wanotifier',
-          workflow: 'funnel_link_reply',
+          workflow,
           recipientPhone: input.recipient.digits,
           httpStatus: response.status,
           providerMessageId: extractProviderMessageId(parsedPayload),
@@ -758,7 +783,7 @@ export async function sendViaWaNotifierMessagingApi(
           state: 'rejected_permanent',
           retryable: false,
           provider: 'wanotifier',
-          workflow: 'funnel_link_reply',
+          workflow,
           recipientPhone: input.recipient.digits,
           httpStatus: response.status,
           providerMessageId: extractProviderMessageId(parsedPayload),
@@ -777,7 +802,7 @@ export async function sendViaWaNotifierMessagingApi(
         state: 'uncertain_timeout',
         retryable: false,
         provider: 'wanotifier',
-        workflow: 'funnel_link_reply',
+        workflow,
         recipientPhone: input.recipient.digits,
         httpStatus: response.status,
         providerMessageId: extractProviderMessageId(parsedPayload),
@@ -805,7 +830,7 @@ export async function sendViaWaNotifierMessagingApi(
         state: 'uncertain_timeout',
         retryable: false,
         provider: 'wanotifier',
-        workflow: 'funnel_link_reply',
+        workflow,
         recipientPhone: input.recipient.digits,
         httpStatus: response.status,
         providerMessageId: null,
@@ -831,7 +856,7 @@ export async function sendViaWaNotifierMessagingApi(
         state: 'uncertain_timeout',
         retryable: false,
         provider: 'wanotifier',
-        workflow: 'funnel_link_reply',
+        workflow,
         recipientPhone: input.recipient.digits,
         httpStatus: response.status,
         providerMessageId: extractProviderMessageId(parsedPayload),
@@ -855,7 +880,7 @@ export async function sendViaWaNotifierMessagingApi(
       state: 'rejected_permanent',
       retryable: false,
       provider: 'wanotifier',
-      workflow: 'funnel_link_reply',
+      workflow,
       recipientPhone: input.recipient.digits,
       httpStatus: response.status,
       providerMessageId: extractProviderMessageId(parsedPayload),
@@ -882,7 +907,7 @@ export async function sendViaWaNotifierMessagingApi(
       state: 'uncertain_timeout',
       retryable: false,
       provider: 'wanotifier',
-      workflow: 'funnel_link_reply',
+      workflow,
       recipientPhone: input.recipient.digits,
       httpStatus: null,
       providerMessageId: null,

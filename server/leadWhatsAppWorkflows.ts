@@ -12,7 +12,8 @@ export type LeadWhatsAppWorkflowId =
   | 'crestline_booking_confirmation_lead'
   | 'crestline_reminder_booking'
   | 'crestline_reminder_event_day'
-  | 'crestline_reminder_final_lead';
+  | 'crestline_reminder_final_lead'
+  | 'conversion_reply';
 
 export type WhatsAppMessageKind = 'session_reply' | 'template';
 export type WhatsAppTemplateCategory = 'marketing' | 'utility';
@@ -32,6 +33,15 @@ export const REQUIRED_LEAD_WHATSAPP_WORKFLOWS: readonly LeadWhatsAppWorkflowId[]
   'crestline_reminder_booking',
   'crestline_reminder_event_day',
   'crestline_reminder_final_lead',
+] as const;
+
+/**
+ * Conversion-journey free-form WhatsApp session reply workflow (P1.2 + P1.3).
+ * Uses the existing WANotifier Messaging API (`WANOTIFIER_API_KEY`) inside an
+ * active 24-hour customer service window; requires no new Meta template or env var.
+ */
+export const CONVERSION_WHATSAPP_WORKFLOWS: readonly LeadWhatsAppWorkflowId[] = [
+  'conversion_reply',
 ] as const;
 
 /**
@@ -100,6 +110,9 @@ export interface LeadWhatsAppWorkflowVariablesMap {
     eventTime: string;
     joinUrl: string;
   };
+  conversion_reply: {
+    messageBody: string;
+  };
 }
 
 export interface LeadWorkflowConfig<W extends LeadWhatsAppWorkflowId = LeadWhatsAppWorkflowId> {
@@ -153,6 +166,7 @@ const REQUIRED_LEAD_WORKFLOW_FIELDS: Record<LeadWhatsAppWorkflowId, readonly str
   crestline_reminder_booking: ['leadName', 'eventDate', 'eventTime', 'joinUrl'],
   crestline_reminder_event_day: ['leadName', 'eventDate', 'eventTime', 'joinUrl'],
   crestline_reminder_final_lead: ['leadName', 'eventDate', 'eventTime', 'joinUrl'],
+  conversion_reply: ['messageBody'],
 };
 
 export function getRequiredFieldCount(workflow: LeadWhatsAppWorkflowId): number {
@@ -187,7 +201,8 @@ export function validateWorkflowVariables<W extends LeadWhatsAppWorkflowId>(
 export function isLeadWhatsAppWorkflowId(value: unknown): value is LeadWhatsAppWorkflowId {
   return (
     typeof value === 'string' &&
-    (REQUIRED_LEAD_WHATSAPP_WORKFLOWS as readonly string[]).includes(value)
+    ((REQUIRED_LEAD_WHATSAPP_WORKFLOWS as readonly string[]).includes(value) ||
+      (CONVERSION_WHATSAPP_WORKFLOWS as readonly string[]).includes(value))
   );
 }
 
@@ -379,6 +394,25 @@ const LEAD_WHATSAPP_REGISTRY: {
       sanitizeTemplateValue(vars.eventDate),
       sanitizeTemplateValue(vars.eventTime),
       sanitizeTemplateValue(vars.joinUrl),
+    ],
+  },
+  conversion_reply: {
+    workflow: 'conversion_reply',
+    channel: 'whatsapp',
+    messageKind: 'session_reply',
+    category: 'session',
+    recipientRole: 'inbound_contact',
+    requiresExplicitConsent: false,
+    requiresActiveServiceWindow: true,
+    wanotifierWebhookUrlEnvVar: '',
+    wanotifierVarKeysEnvVar: '',
+    wanotifierParamCountEnvVar: '',
+    defaultRecipientName: 'there',
+    toNamedVariables: (vars) => ({
+      messageBody: typeof vars.messageBody === 'string' ? vars.messageBody.trim() : '',
+    }),
+    toOrderedValues: (vars) => [
+      typeof vars.messageBody === 'string' ? vars.messageBody.trim() : '',
     ],
   },
 };

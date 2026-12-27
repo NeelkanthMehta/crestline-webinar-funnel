@@ -672,6 +672,25 @@ export function formatDownlineTelegramMessage<W extends DownlineTelegramWorkflow
 
   if (workflow === 'crestline_booking_confirmation_dl') {
     const v = variables as DownlineTelegramWorkflowVariablesMap['crestline_booking_confirmation_dl'];
+    if (v.bookingType === 'cal_id') {
+      const sponsorLabel = String(v.sponsorName || '').trim() || 'Unassigned';
+      const dateLabel = String(v.eventDate || '').trim() || 'Date to be confirmed';
+      const timeLabel = String(v.eventTime || '').trim() || 'Time to be confirmed';
+      const platformLabel = String(v.meetingPlatform || '').trim() || 'To be confirmed';
+      const text = [
+        '📅 <b>New One-to-One Meeting Scheduled</b>',
+        '',
+        `👤 <b>Prospect:</b> ${escapeTelegramHtml(String(v.participantName).trim())}`,
+        `📱 <b>Contact:</b> ${escapeTelegramHtml(String(v.participantMobile).trim())}`,
+        `🤝 <b>Sponsor:</b> ${escapeTelegramHtml(sponsorLabel)}`,
+        `📆 <b>Date:</b> ${escapeTelegramHtml(dateLabel)}`,
+        `🕒 <b>Time:</b> ${escapeTelegramHtml(timeLabel)}`,
+        `📍 <b>Platform:</b> ${escapeTelegramHtml(platformLabel)}`,
+        '',
+        'The prospect has successfully scheduled a one-to-one business discussion.',
+      ].join('\n');
+      return { text: enforceTelegramMessageLimit(text), parseMode: 'HTML' };
+    }
     const text = [
       '<b>Session Booking Confirmed</b>',
       '',
@@ -681,6 +700,37 @@ export function formatDownlineTelegramMessage<W extends DownlineTelegramWorkflow
       `<b>Event:</b> ${escapeTelegramHtml(String(v.eventName).trim())}`,
       `<b>Date &amp; Time:</b> ${escapeTelegramHtml(String(v.eventDateTime).trim())}`,
       `<b>Reference:</b> <code>${escapeTelegramHtml(String(v.bookingRef).trim())}</code>`,
+    ].join('\n');
+    return { text: enforceTelegramMessageLimit(text), parseMode: 'HTML' };
+  }
+
+  if (workflow === 'conversion_sponsor_discussion_dl') {
+    const v =
+      variables as DownlineTelegramWorkflowVariablesMap['conversion_sponsor_discussion_dl'];
+    const text = [
+      '📞 <b>Sponsor Discussion Requested</b>',
+      '',
+      `<b>Prospect:</b> ${escapeTelegramHtml(String(v.prospectName).trim())}`,
+      `<b>Contact:</b> ${escapeTelegramHtml(String(v.prospectContact).trim())}`,
+      '',
+      'The prospect has requested a personal discussion about the business opportunity.',
+      '',
+      'Please contact the prospect and assist them with their questions.',
+    ].join('\n');
+    return { text: enforceTelegramMessageLimit(text), parseMode: 'HTML' };
+  }
+
+  if (workflow === 'conversion_ready_to_join_dl') {
+    const v = variables as DownlineTelegramWorkflowVariablesMap['conversion_ready_to_join_dl'];
+    const text = [
+      '🎯 <b>High-Intent Prospect — Ready to Join</b>',
+      '',
+      `<b>Prospect:</b> ${escapeTelegramHtml(String(v.prospectName).trim())}`,
+      `<b>Contact:</b> ${escapeTelegramHtml(String(v.prospectContact).trim())}`,
+      '',
+      'The prospect has expressed readiness to join the business opportunity.',
+      '',
+      'Please assist the prospect with the official registration process.',
     ].join('\n');
     return { text: enforceTelegramMessageLimit(text), parseMode: 'HTML' };
   }

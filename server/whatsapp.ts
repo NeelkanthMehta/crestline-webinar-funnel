@@ -693,11 +693,19 @@ export function createWhatsAppService(deps: WhatsAppServiceDeps = {}) {
       totalAttempts = attempt;
       const current = isSessionReply
         ? await sendSessionAdapter({
+            workflow:
+              request.workflow === 'conversion_reply'
+                ? 'conversion_reply'
+                : 'funnel_link_reply',
             recipient: recipientResult.recipient,
             recipientName,
             trackedUrl: String(
               (request.variables as { trackedUrl?: unknown }).trackedUrl ?? ''
             ),
+            messageBody:
+              request.workflow === 'conversion_reply'
+                ? String((request.variables as { messageBody?: unknown }).messageBody ?? '')
+                : undefined,
             serviceWindow: request.serviceWindow,
             timeoutMs: attemptTimeoutMs,
             fetchImpl,

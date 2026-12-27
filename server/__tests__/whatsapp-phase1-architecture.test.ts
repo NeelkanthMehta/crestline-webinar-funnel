@@ -1804,10 +1804,11 @@ describe('Phase 1 Section A: 3-stage Nudge sequence', () => {
     });
     assert.equal(sentCalls.length, 0);
 
-    // Lead WhatsApp registry contains strictly 8 workflows; DL workflows belong to Telegram only
+    // Lead WhatsApp core registry contains strictly 8 workflows; DL core workflows belong to Telegram only
     assert.equal(REQUIRED_LEAD_WHATSAPP_WORKFLOWS.length, 8);
     assert.equal(DOWNLINE_TELEGRAM_WORKFLOWS.length, 3);
-    assert.equal(ALL_NOTIFICATION_WORKFLOWS.length, 11);
+    // 8 core Lead WA + 1 conversion WA + 3 core DL TG + 2 conversion DL TG = 14
+    assert.equal(ALL_NOTIFICATION_WORKFLOWS.length, 14);
     for (const wf of REQUIRED_LEAD_WHATSAPP_WORKFLOWS) {
       assert.equal(getNotificationChannelForWorkflow(wf), 'whatsapp');
     }
@@ -2645,12 +2646,12 @@ describe('Phase 1 Section D: Concurrency, restart recovery, timeout safety & ret
 });
 
 // =========================================================================
-// E. SCOPE PROTECTION (NO REPLAY / NO JOIN)
+// E. SCOPE PROTECTION (NO REPLAY; APPROVED P1.2/P1.3 JOIN WORKFLOWS ONLY)
 // =========================================================================
-describe('Phase 1 Section E: Scope protection (no REPLAY or JOIN workflows)', () => {
-  it('contains zero replay or join keyword templates/notifications in the workflow registry and webhook ignores them', async () => {
+describe('Phase 1 Section E: Scope protection (no REPLAY workflows)', () => {
+  it('contains zero replay keyword workflows and only approved P1.2/P1.3 conversion workflows', async () => {
     for (const wf of ALL_NOTIFICATION_WORKFLOWS) {
-      assert.doesNotMatch(wf, /replay|join/i);
+      assert.doesNotMatch(wf, /replay/i);
     }
 
     const db = createPhase1MockDb();

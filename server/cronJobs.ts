@@ -203,6 +203,8 @@ async function checkCandidateBeforeDispatch(
   // using the exact same validator as immediate post-commit dispatch.
   if (
     candidate.workflow === 'downline_lead_alert' ||
+    candidate.workflow === 'conversion_sponsor_discussion_dl' ||
+    candidate.workflow === 'conversion_ready_to_join_dl' ||
     candidate.workflow === 'crestline_booking_confirmation_dl' ||
     candidate.workflow === 'crestline_booking_confirmation_lead'
   ) {

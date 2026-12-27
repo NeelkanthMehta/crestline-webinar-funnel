@@ -6,6 +6,7 @@ import {
   type QueryRunner,
 } from './db.ts';
 import { isDownlineTelegramAccountEligible } from './telegram.ts';
+import { parseProprietorDownlineId } from './telegramConfig.ts';
 import { normalizeWhatsAppRecipient, sendWhatsAppNotification } from './whatsapp.ts';
 import {
   isWhatsAppLeadNotificationsEnabled,
@@ -1184,6 +1185,38 @@ export async function validateTransactionalJobEligibility(
     return { action: 'dispatch' };
   }
 
+  if (
+    candidate.workflow === 'conversion_sponsor_discussion_dl' ||
+    candidate.workflow === 'conversion_ready_to_join_dl'
+  ) {
+    if (!candidate.downline_id) {
+      return { action: 'cancel', reason: 'missing_downline_id', status: 'cancelled' };
+    }
+    const dl = await loadActiveDownlineForNotification(candidate.downline_id, runner);
+    if (!dl) {
+      return { action: 'cancel', reason: 'downline_inactive_or_missing', status: 'cancelled' };
+    }
+    const dlEligibility = await checkDlTelegram(dl, runner);
+    if (!dlEligibility.allowed) {
+      if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
+        return {
+          action: 'block_unavailable',
+          reason: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
+          message:
+            dlEligibility.reasonMessage ||
+            'Telegram bot is not yet implemented/configured; DL notifications never fall back to WhatsApp.',
+          provider: 'telegram',
+        };
+      }
+      return {
+        action: 'cancel',
+        reason: dlEligibility.reasonCode || 'downline_telegram_not_eligible',
+        status: 'suppressed',
+      };
+    }
+    return { action: 'dispatch' };
+  }
+
   if (candidate.workflow === 'crestline_booking_confirmation_dl') {
     if (!candidate.downline_id) {
       return { action: 'cancel', reason: 'missing_downline_id', status: 'cancelled' };
@@ -1315,6 +1348,33 @@ export async function validateTransactionalJobEligibility(
   return { action: 'dispatch' };
 }
 
+/**
+ * Derives a safe, token-free display label for a Cal.id meeting platform from a URL.
+ * Never exposes query strings, paths, fragments, or private meeting tokens.
+ */
+export function deriveCalIdMeetingPlatform(rawUrl: string | null | undefined): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return 'To be confirmed';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return 'To be confirmed';
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'meet.google.com') return 'Google Meet';
+    if (host === 'zoom.us' || host.endsWith('.zoom.us')) return 'Zoom';
+    if (host === 'teams.microsoft.com' || host.endsWith('.teams.microsoft.com') || host === 'teams.live.com') {
+      return 'Microsoft Teams';
+    }
+    if (host === 'cal.id' || host.endsWith('.cal.id') || host === 'cal.com' || host.endsWith('.cal.com')) {
+      return 'Cal.id (Online 1-on-1)';
+    }
+    return host ? `Online Video (${host})` : 'To be confirmed';
+  } catch {
+    return 'To be confirmed';
+  }
+}
+
 export interface PostBookingNotificationInput {
   bookingType: 'cal_id' | 'webinar_gg';
   lead: BookingNotificationLead;
@@ -1325,6 +1385,7 @@ export interface PostBookingNotificationInput {
   fallbackTimeLabel?: string;
   leadJoinUrl: string;
   dlJoinUrl?: string;
+  meetingPlatform?: string;
   bookingRef: string;
   bookingKeySuffix: string;
   webinarRegistrationId?: number | null;
@@ -1336,6 +1397,7 @@ export interface PersistedPostBookingJobs {
   nudgesCancelled: number;
   leadConfirmJob: WhatsAppOutboundJobRow | null;
   dlConfirmJob: WhatsAppOutboundJobRow | null;
+  proprietorConfirmJob?: WhatsAppOutboundJobRow | null;
   remindersScheduled: number;
 }
 
@@ -1387,6 +1449,7 @@ export async function prepareAndPersistPostBookingJobs(
 
   let leadConfirmJob: WhatsAppOutboundJobRow | null = null;
   let dlConfirmJob: WhatsAppOutboundJobRow | null = null;
+  let proprietorConfirmJob: WhatsAppOutboundJobRow | null = null;
 
   // 2. Durably persist Lead booking confirmation (independent Lead consent & phone validation)
   if (!leadPhoneCheck.ok) {
@@ -1437,47 +1500,57 @@ export async function prepareAndPersistPostBookingJobs(
     }
   }
 
-  // 3. Durably persist responsible DL booking confirmation (EXCLUSIVE Telegram channel)
+  // 3. Durably persist Telegram booking confirmation(s) (EXCLUSIVE Telegram channel)
+  // For Cal.id 1-on-1 appointments, notify BOTH the assigned sponsor and the configured
+  // proprietor (PROPRIETOR_DOWNLINE_ID) with identical content, deduplicated when they
+  // are the same downline record. Webinar bookings keep single-sponsor behavior unchanged.
   const dl = await loadActiveDownlineForNotification(input.downlineId, txRunner);
   const checkDlTelegram =
     options.checkDownlineTelegramEligible ??
     ((d, r) => isDownlineTelegramEligible(d, r, getEnv()));
-  if (!dl) {
-    console.warn(
-      `[BookingConfirmation] No active responsible DL resolved for lead=${input.lead.id} (downlineId=${input.downlineId ?? 'none'}, ${input.bookingKeySuffix}); skipping DL confirmation safely.`
-    );
-  } else {
-    const dlEligibility = await checkDlTelegram(dl, txRunner);
-    const cleanEmail = (input.lead.email || '').trim();
-    const participantEmail =
-      cleanEmail && !cleanEmail.endsWith('@crestline-lead.local') ? cleanEmail : 'Not provided';
+  const cleanEmail = (input.lead.email || '').trim();
+  const participantEmail =
+    cleanEmail && !cleanEmail.endsWith('@crestline-lead.local') ? cleanEmail : 'Not provided';
+
+  const persistTelegramBookingJob = async (
+    targetDl: DownlineRecord,
+    recipientKind: 'sponsor' | 'proprietor',
+    sharedVariables: {
+      participantName: string;
+      participantMobile: string;
+      participantEmail: string;
+      eventName: string;
+      eventDateTime: string;
+      bookingRef: string;
+      bookingType?: 'cal_id' | 'webinar_gg';
+      sponsorName?: string;
+      eventDate?: string;
+      eventTime?: string;
+      meetingPlatform?: string;
+    }
+  ): Promise<WhatsAppOutboundJobRow | null> => {
+    const dlEligibility = await checkDlTelegram(targetDl, txRunner);
     const dlJobInput = {
-      jobKey: `crestline_booking_confirmation_dl:dl:${dl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
+      jobKey: `crestline_booking_confirmation_dl:dl:${targetDl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
       channel: 'telegram' as const,
       recipientRole: 'downline' as const,
       workflow: 'crestline_booking_confirmation_dl' as const,
       destinationPhone: '',
-      recipientName: dl.member_name || dl.sponsor_code || 'Partner',
+      recipientName: targetDl.member_name || targetDl.sponsor_code || 'Partner',
       leadId: input.lead.id,
       webinarRegistrationId: input.webinarRegistrationId ?? null,
-      downlineId: dl.id,
-      variables: {
-        participantName: input.lead.name,
-        participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
-        participantEmail,
-        eventName: input.eventName,
-        eventDateTime,
-        bookingRef: input.bookingRef,
-      },
+      downlineId: targetDl.id,
+      variables: sharedVariables,
       metadata: {
         bookingType: input.bookingType,
         bookingRef: input.bookingRef,
-        downlineId: dl.id,
+        downlineId: targetDl.id,
+        recipientKind,
       },
     };
     if (!dlEligibility.allowed) {
       if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
-        dlConfirmJob = await recordBlockedOutboundJob(
+        const blocked = await recordBlockedOutboundJob(
           {
             ...dlJobInput,
             reasonCode: dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED',
@@ -1487,13 +1560,81 @@ export async function prepareAndPersistPostBookingJobs(
           },
           txRunner
         );
+        console.info(
+          `[BookingConfirmation] ${recipientKind === 'proprietor' ? 'Proprietor' : 'Responsible DL'} id=${targetDl.id} (${targetDl.sponsor_code}) skipped (${dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED'}); no WhatsApp fallback.`
+        );
+        return blocked;
       }
       console.info(
-        `[BookingConfirmation] Responsible DL id=${dl.id} (${dl.sponsor_code}) skipped (${dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED'}); no WhatsApp fallback.`
+        `[BookingConfirmation] ${recipientKind === 'proprietor' ? 'Proprietor' : 'Responsible DL'} id=${targetDl.id} (${targetDl.sponsor_code}) skipped (${dlEligibility.reasonCode || 'TELEGRAM_NOT_CONFIGURED'}); no WhatsApp fallback.`
       );
-    } else {
-      dlConfirmJob = await schedulePendingOutboundJob(dlJobInput, txRunner);
+      return null;
     }
+    return schedulePendingOutboundJob(dlJobInput, txRunner);
+  };
+
+  let proprietorDl: DownlineRecord | null = null;
+  if (input.bookingType === 'cal_id') {
+    const propCfg = parseProprietorDownlineId(getEnv());
+    if (propCfg.error) {
+      console.warn(`[BookingConfirmation] ${propCfg.error}`);
+    } else if (!propCfg.configured) {
+      console.info(
+        `[BookingConfirmation] PROPRIETOR_DOWNLINE_ID is not configured; skipping separate proprietor Telegram notification for lead=${input.lead.id} (${input.bookingKeySuffix}).`
+      );
+    } else if (propCfg.downlineId !== null) {
+      if (dl && dl.id === propCfg.downlineId) {
+        proprietorDl = dl;
+      } else {
+        proprietorDl = await loadActiveDownlineForNotification(propCfg.downlineId, txRunner);
+        if (!proprietorDl) {
+          console.warn(
+            `[BookingConfirmation] Configured PROPRIETOR_DOWNLINE_ID=${propCfg.downlineId} was not found or is inactive; skipping proprietor notification safely.`
+          );
+        }
+      }
+    }
+  }
+
+  const sponsorName =
+    dl ? dl.member_name?.trim() || dl.sponsor_code?.trim() || 'Assigned Partner' : 'Unassigned';
+  const meetingPlatform =
+    input.meetingPlatform !== undefined
+      ? (input.meetingPlatform.trim() || 'To be confirmed')
+      : deriveCalIdMeetingPlatform(input.dlJoinUrl || input.leadJoinUrl);
+
+  const sharedDlVariables = {
+    participantName: input.lead.name,
+    participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
+    participantEmail,
+    eventName: input.eventName,
+    eventDateTime,
+    bookingRef: input.bookingRef,
+    ...(input.bookingType === 'cal_id'
+      ? {
+          bookingType: 'cal_id' as const,
+          sponsorName,
+          eventDate,
+          eventTime,
+          meetingPlatform,
+        }
+      : {}),
+  };
+
+  if (!dl) {
+    console.warn(
+      `[BookingConfirmation] No active responsible DL resolved for lead=${input.lead.id} (downlineId=${input.downlineId ?? 'none'}, ${input.bookingKeySuffix}); skipping DL confirmation safely.`
+    );
+  } else {
+    dlConfirmJob = await persistTelegramBookingJob(dl, 'sponsor', sharedDlVariables);
+  }
+
+  if (input.bookingType === 'cal_id' && proprietorDl && (!dl || proprietorDl.id !== dl.id)) {
+    proprietorConfirmJob = await persistTelegramBookingJob(
+      proprietorDl,
+      'proprietor',
+      sharedDlVariables
+    );
   }
 
   // 4. Schedule next-day, alternate-day, event-day morning, and final 60-min reminders
@@ -1523,6 +1664,7 @@ export async function prepareAndPersistPostBookingJobs(
     nudgesCancelled,
     leadConfirmJob,
     dlConfirmJob,
+    proprietorConfirmJob,
     remindersScheduled,
   };
 }
@@ -1531,6 +1673,7 @@ export async function prepareAndPersistPostBookingJobs(
  * Attempts immediate post-commit dispatch for already-persisted booking
  * confirmation jobs using their DB job IDs and atomic claiming.
  * Revalidates live eligibility and kill switches before claiming.
+ * Dispatches each recipient independently so failure for one does not block another.
  * Never creates duplicate jobs.
  */
 export async function dispatchPersistedPostBookingJobs(
@@ -1539,6 +1682,7 @@ export async function dispatchPersistedPostBookingJobs(
 ): Promise<{
   leadConfirmed: boolean;
   dlConfirmed: boolean;
+  proprietorConfirmed?: boolean;
 }> {
   const runner = deps.runner ?? getPool();
   const getEnv = deps.getEnv ?? (() => process.env);
@@ -1570,17 +1714,47 @@ export async function dispatchPersistedPostBookingJobs(
 
   let dlConfirmed = false;
   if (persisted.dlConfirmJob && persisted.dlConfirmJob.status === 'pending') {
-    const out = await dispatchPersistedOutboundJobById(persisted.dlConfirmJob.id, {
-      runner,
-      sendTelegramNotification: deps.sendTelegramNotification,
-      getNowMs: deps.getNowMs,
-      getEnv,
-      beforeClaimCheck,
-    });
-    dlConfirmed = out.finalStatus === 'accepted';
+    try {
+      const out = await dispatchPersistedOutboundJobById(persisted.dlConfirmJob.id, {
+        runner,
+        sendTelegramNotification: deps.sendTelegramNotification,
+        getNowMs: deps.getNowMs,
+        getEnv,
+        beforeClaimCheck,
+      });
+      dlConfirmed = out.finalStatus === 'accepted';
+    } catch (err) {
+      console.warn(
+        `[BookingConfirmation] Sponsor Telegram dispatch threw for job=${persisted.dlConfirmJob.id} (retained in outbox):`,
+        (err as Error).message
+      );
+    }
   }
 
-  return { leadConfirmed, dlConfirmed };
+  let proprietorConfirmed = false;
+  if (
+    persisted.proprietorConfirmJob &&
+    persisted.proprietorConfirmJob.status === 'pending' &&
+    persisted.proprietorConfirmJob.id !== persisted.dlConfirmJob?.id
+  ) {
+    try {
+      const out = await dispatchPersistedOutboundJobById(persisted.proprietorConfirmJob.id, {
+        runner,
+        sendTelegramNotification: deps.sendTelegramNotification,
+        getNowMs: deps.getNowMs,
+        getEnv,
+        beforeClaimCheck,
+      });
+      proprietorConfirmed = out.finalStatus === 'accepted';
+    } catch (err) {
+      console.warn(
+        `[BookingConfirmation] Proprietor Telegram dispatch threw for job=${persisted.proprietorConfirmJob.id} (retained in outbox):`,
+        (err as Error).message
+      );
+    }
+  }
+
+  return { leadConfirmed, dlConfirmed, proprietorConfirmed };
 }
 
 export async function handlePostBookingNotifications(
@@ -1590,6 +1764,7 @@ export async function handlePostBookingNotifications(
   nudgesCancelled: number;
   leadConfirmed: boolean;
   dlConfirmed: boolean;
+  proprietorConfirmed?: boolean;
   remindersScheduled: number;
 }> {
   const runner = deps.runner ?? getPool();
@@ -1609,6 +1784,7 @@ export async function handlePostBookingNotifications(
     nudgesCancelled: persisted.nudgesCancelled,
     leadConfirmed: dispatched.leadConfirmed,
     dlConfirmed: dispatched.dlConfirmed,
+    proprietorConfirmed: dispatched.proprietorConfirmed,
     remindersScheduled: persisted.remindersScheduled,
   };
 }
@@ -2125,6 +2301,7 @@ export async function applyCalIdRescheduleInTx(
     calBookingUid: string | null;
     newStartUtc: string;
     newJoinUrl: string;
+    meetingPlatform?: string;
     eventName?: string;
     skipLeadRowUpdate?: boolean;
   },
@@ -2177,6 +2354,7 @@ export async function applyCalIdRescheduleInTx(
       eventStartUtc: input.newStartUtc,
       leadJoinUrl: input.newJoinUrl,
       dlJoinUrl: input.newJoinUrl,
+      meetingPlatform: input.meetingPlatform,
       bookingRef: `CAL-${input.calBookingUid || input.lead.id}`,
       bookingKeySuffix: `cal:${input.calBookingUid || 'default'}:resched:${epochSec || nowIso}`,
       isReschedule: true,
