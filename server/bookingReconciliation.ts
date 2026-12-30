@@ -24,6 +24,19 @@ import {
 } from './notificationScheduler.ts';
 import { updateLeadLastMeaningfulInteraction } from './privacyInteraction.ts';
 import {
+  evaluateIntentExpiryForWebhook,
+  findActiveCalIdBookingForLead,
+  findCalIdBookingByUid,
+  findCalIdBookingIntentByRefHash,
+  timingSafeHashEquals,
+  type CalIdBookingRow,
+} from './calIdCorrelation.ts';
+import {
+  DEFAULT_CAL_ID_URL,
+  resolvePhysicalEventDisplayName,
+  resolvePhysicalMeetingConfig,
+} from './physicalMeeting.ts';
+import {
   CAL_ID_PROVIDER,
   claimCalIdEventForProcessing,
   claimWebinarOpForLocalFinalization,
@@ -794,6 +807,75 @@ export async function processPersistedCalIdEvent(
     persistedJobs: null,
   });
 
+  // Fail closed when attendee phone fields conflict or contain a malformed/unsupported value.
+  // Never mutate a booking, reassign a lead, or dispatch notifications while identity is unresolved.
+  if (eventPayload.phoneConflict || eventPayload.phoneInvalid) {
+    const reasonCode =
+      eventPayload.identityReasonCode ||
+      (eventPayload.phoneConflict ? 'CONFLICTING_ATTENDEE_PHONE' : 'INVALID_ATTENDEE_PHONE');
+    const updated = await updateCalIdEventOutcome(
+      eventId,
+      {
+        status: 'failed',
+        eventState: 'conflict',
+        reasonCode,
+        errorDetails: `${reasonCode}: Attendee phone identity could not be safely verified; manual reconciliation required before mutating booking or notifying.`,
+        manualReconciliation: true,
+        adminAuditEntry: makeAuditEntry('conflict', reasonCode),
+        nowIso,
+        ...casGuard,
+      },
+      runnerLike
+    );
+    if (!updated) return staleConflictResult();
+    return {
+      httpStatus: 200,
+      responseBody: {
+        ok: true,
+        accepted: true,
+        status: 'manual_reconciliation_required',
+        reason: reasonCode,
+        eventId,
+      },
+      outcome: 'conflict',
+      persistedJobs: null,
+    };
+  }
+
+  // Fail closed when cwf_booking_ref fields conflict or are malformed across any lifecycle event.
+  if (eventPayload.refStatus === 'conflict' || eventPayload.refStatus === 'malformed') {
+    const reasonCode =
+      eventPayload.refReasonCode ||
+      (eventPayload.refStatus === 'conflict' ? 'CONFLICTING_BOOKING_REF' : 'MALFORMED_BOOKING_REF');
+    const updated = await updateCalIdEventOutcome(
+      eventId,
+      {
+        status: 'failed',
+        eventState: 'conflict',
+        reasonCode,
+        errorDetails: `${reasonCode}: Booking correlation reference could not be safely validated; manual reconciliation required without mutation or notifications.`,
+        manualReconciliation: true,
+        adminAuditEntry: makeAuditEntry('conflict', reasonCode),
+        nowIso,
+        ...casGuard,
+      },
+      runnerLike
+    );
+    if (!updated) return staleConflictResult();
+    return {
+      httpStatus: 200,
+      responseBody: {
+        ok: true,
+        accepted: true,
+        status: 'manual_reconciliation_required',
+        reason: reasonCode,
+        eventId,
+      },
+      outcome: 'conflict',
+      persistedJobs: null,
+    };
+  }
+
   // Flag genuinely ambiguous event identities (missing bookingUid, rescheduleUid, AND providerEventId)
   // for review instead of silently discarding or collapsing unrelated bookings.
   if (eventPayload.identityAmbiguous) {
@@ -928,26 +1010,26 @@ export async function processPersistedCalIdEvent(
     }
   }
 
-  const match = await matchCalIdLeadSafely(
-    {
-      bookingUid: eventPayload.bookingUid,
-      rescheduleUid: eventPayload.rescheduleUid,
-      phoneKey: eventPayload.phoneKey,
-    },
-    queryFn
-  );
-
-  if (match.kind === 'conflict' || match.kind === 'ambiguous') {
+  // =========================================================================
+  // Option C1 Enforced Cal.id Correlation (no phone-only initial fallback)
+  // =========================================================================
+  const failManual = async (
+    nextState: 'conflict' | 'manual_review' | 'unmatched',
+    reasonCode: string,
+    detail: string,
+    extra: { matchedLeadId?: number | null; candidateLeadIds?: number[] } = {}
+  ): Promise<CalIdEventProcessResult> => {
     const updated = await updateCalIdEventOutcome(
       eventId,
       {
         status: 'failed',
-        eventState: match.kind,
-        reasonCode: match.reasonCode,
-        errorDetails: `${match.reasonCode}: Manual reconciliation required before mutating booking or notifying.`,
-        candidateLeadIds: match.candidateLeadIds,
+        eventState: nextState,
+        reasonCode,
+        errorDetails: `${reasonCode}: ${detail}`,
+        matchedLeadId: extra.matchedLeadId ?? null,
+        candidateLeadIds: extra.candidateLeadIds,
         manualReconciliation: true,
-        adminAuditEntry: makeAuditEntry(match.kind, match.reasonCode),
+        adminAuditEntry: makeAuditEntry(nextState, reasonCode),
         nowIso,
         ...casGuard,
       },
@@ -960,197 +1042,1272 @@ export async function processPersistedCalIdEvent(
         ok: true,
         accepted: true,
         status: 'manual_reconciliation_required',
-        reason: match.reasonCode,
+        reason: reasonCode,
         eventId,
       },
-      outcome: match.kind,
+      outcome: nextState === 'unmatched' ? 'unmatched' : 'conflict',
       persistedJobs: null,
     };
-  }
+  };
 
-  if (match.kind === 'unmatched') {
-    const attemptNum = deps.attemptNumber ?? 1;
-    const isTerminalManual =
-      match.reasonCode === 'MISSING_IDENTIFIERS' || attemptNum >= MAX_BOOKING_EVENT_ATTEMPTS;
-    const nextState = isTerminalManual ? 'manual_review' : 'unmatched';
-    const updated = await updateCalIdEventOutcome(
+  const ignoreEvent = async (
+    reasonCode: string,
+    matchedLeadId: number | null,
+    runner: QueryRunner = runnerLike
+  ): Promise<CalIdEventProcessResult> => {
+    const ok = await updateCalIdEventOutcome(
       eventId,
       {
-        status: 'failed',
-        eventState: nextState,
-        reasonCode: match.reasonCode,
-        errorDetails: `${match.reasonCode}: Event persisted durably; ${isTerminalManual ? 'manual reconciliation required.' : 'retained for bounded recovery.'}`,
-        manualReconciliation: isTerminalManual,
-        adminAuditEntry: makeAuditEntry(nextState, match.reasonCode),
+        status: 'ignored',
+        eventState: 'ignored',
+        matchedLeadId,
+        reasonCode,
+        errorDetails: null,
+        redactOnTerminal: true,
+        adminAuditEntry: makeAuditEntry('ignored', reasonCode),
         nowIso,
         ...casGuard,
       },
-      runnerLike
+      runner
     );
-    if (!updated) return staleConflictResult();
+    if (!ok) return staleConflictResult();
     return {
       httpStatus: 200,
-      responseBody: {
-        ok: true,
-        accepted: true,
-        status: isTerminalManual ? 'manual_reconciliation_required' : 'pending_recovery',
-        reason: match.reasonCode,
-        eventId,
-      },
-      outcome: 'unmatched',
+      responseBody: { ok: true, ignored: true, reason: reasonCode, eventId },
+      outcome: 'ignored',
       persistedJobs: null,
     };
-  }
+  };
 
-  const matchedLead = match.lead;
+  const env = (deps.getEnv ?? (() => process.env))();
+  const physicalConfig = resolvePhysicalMeetingConfig(env, {
+    calIdUrl: deps.calIdFallbackUrl,
+  });
+  const physicalDirectionsUrl = physicalConfig.valid ? physicalConfig.mapsDirectionsUrl : '';
+  const resolvedEventName = resolvePhysicalEventDisplayName(eventPayload.eventTitle);
 
-  // Prevent delayed BOOKING_CREATED from resurrecting a cancelled booking.
+  // -------------------------------------------------------------------------
+  // Case A: Initial BOOKING_CREATED (strict server-issued reference required)
+  // -------------------------------------------------------------------------
   if (isCalCreated && !isCalRescheduled && !isCalCancelled) {
-    const priorCancelEvent = await hasProcessedCancellationForCalUid(
-      eventPayload.bookingUid,
-      runnerLike
-    );
-    const leadCancelledSameUid =
-      Boolean((matchedLead as { booking_cancelled_at?: string | Date | null }).booking_cancelled_at) &&
-      Boolean(eventPayload.bookingUid) &&
-      matchedLead.cal_booking_uid === eventPayload.bookingUid;
-
-    if (priorCancelEvent || leadCancelledSameUid) {
-      const updated = await updateCalIdEventOutcome(
-        eventId,
-        {
-          status: 'ignored',
-          eventState: 'ignored',
-          matchedLeadId: matchedLead.id,
-          reasonCode: 'DELAYED_CREATE_AFTER_CANCEL',
-          errorDetails: null,
-          redactOnTerminal: true,
-          adminAuditEntry: makeAuditEntry('ignored', 'DELAYED_CREATE_AFTER_CANCEL'),
-          nowIso,
-          ...casGuard,
-        },
-        runnerLike
+    if (eventPayload.refStatus !== 'valid' || !eventPayload.refHash) {
+      return failManual(
+        'manual_review',
+        eventPayload.refReasonCode || 'MISSING_BOOKING_REF',
+        'Initial booking is missing a valid server-issued cwf_booking_ref; phone-only initial association is disabled.'
       );
-      if (!updated) return staleConflictResult();
-      return {
-        httpStatus: 200,
-        responseBody: { ok: true, ignored: true, reason: 'DELAYED_CREATE_AFTER_CANCEL', eventId },
-        outcome: 'ignored',
-        persistedJobs: null,
-      };
     }
-  }
+    if (!eventPayload.bookingUid) {
+      return failManual(
+        'manual_review',
+        'MISSING_EVENT_IDENTITY',
+        'Initial booking is missing payload.uid.'
+      );
+    }
+    if (!eventPayload.phoneKey) {
+      return failManual(
+        'manual_review',
+        'MISSING_ATTENDEE_PHONE',
+        'Initial booking is missing a verified attendee phone number.'
+      );
+    }
 
-  try {
-    if (isCalCancelled) {
-      // Perform cancellation check & mutation inside the normalized-phone lifecycle lock (3000ms timeout)
-      // so a delayed/obsolete UID cancellation can NEVER cancel a newer current appointment.
-      const cancelOut = await withTransactionFn(async (client) => {
-        await acquirePhoneLifecycleLock(client, matchedLead.phone);
-        const freshRes = await client.query<{
-          id: number;
-          cal_booking_uid: string | null;
-          booking_cancelled_at: string | Date | null;
-        }>(
-          `SELECT id, cal_booking_uid, booking_cancelled_at
-           FROM leads
-           WHERE id = $1
-           LIMIT 1`,
-          [matchedLead.id]
-        );
-        const authLead = freshRes.rows[0];
-        if (!authLead) {
+    const intentHash = eventPayload.refHash;
+    const incomingUid = eventPayload.bookingUid;
+    const incomingPhoneKey = eventPayload.phoneKey;
+    const incomingBookingId = eventPayload.calBookingId ?? null;
+
+    try {
+      const txOut = await withTransactionFn(async (client) => {
+        const failInTx = async (
+          nextState: 'conflict' | 'manual_review',
+          reasonCode: string,
+          detail: string,
+          matchedLeadId: number | null = null
+        ) => {
           const ok = await updateCalIdEventOutcome(
             eventId,
             {
-              status: 'ignored',
-              eventState: 'ignored',
-              matchedLeadId: null,
-              reasonCode: 'LEAD_MISSING_OR_ERASED',
-              redactOnTerminal: true,
-              adminAuditEntry: makeAuditEntry('ignored', 'LEAD_MISSING_OR_ERASED'),
+              status: 'failed',
+              eventState: nextState,
+              reasonCode,
+              errorDetails: `${reasonCode}: ${detail}`,
+              matchedLeadId,
+              candidateLeadIds: matchedLeadId ? [matchedLeadId] : undefined,
+              manualReconciliation: true,
+              adminAuditEntry: makeAuditEntry(nextState, reasonCode),
               nowIso,
               ...casGuard,
             },
             client
           );
           if (!ok) throw new CalIdCasConflictError();
-          return { outcome: 'ignored' as const, reason: 'LEAD_MISSING_OR_ERASED' };
+          return { outcome: 'conflict' as const, reason: reasonCode, persistedJobs: null };
+        };
+
+        const ignoreInTx = async (reasonCode: string, matchedLeadId: number | null) => {
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'ignored',
+              eventState: 'ignored',
+              matchedLeadId,
+              reasonCode,
+              errorDetails: null,
+              redactOnTerminal: true,
+              adminAuditEntry: makeAuditEntry('ignored', reasonCode),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+          return { outcome: 'ignored' as const, reason: reasonCode, persistedJobs: null };
+        };
+
+        // Read lock key non-lockingly first so global lock order matches
+        // booking-intent issuance & privacy erasure (phone_lifecycle -> row locks),
+        // preventing AB-BA deadlocks in PostgreSQL.
+        const intentPreview = await findCalIdBookingIntentByRefHash(intentHash, client, false);
+        if (!intentPreview) {
+          return failInTx(
+            'manual_review',
+            'UNKNOWN_BOOKING_REF',
+            'No server-issued booking intent matches the provided cwf_booking_ref.'
+          );
         }
 
-        if (eventPayload.bookingUid) {
-          const successor = await findSupersedingCalBookingUid(eventPayload.bookingUid, client);
-          if (successor) {
-            const ok = await updateCalIdEventOutcome(
-              eventId,
-              {
-                status: 'ignored',
-                eventState: 'ignored',
-                matchedLeadId: authLead.id,
-                reasonCode: 'SUPERSEDED_BOOKING_UID',
-                redactOnTerminal: true,
-                adminAuditEntry: makeAuditEntry('ignored', 'SUPERSEDED_BOOKING_UID'),
-                nowIso,
-                ...casGuard,
-              },
-              client
-            );
-            if (!ok) throw new CalIdCasConflictError();
-            return { outcome: 'ignored' as const, reason: 'SUPERSEDED_BOOKING_UID' };
-          }
+        // Serialize all lifecycle operations on the intent's authorised phone identity FIRST.
+        const leadPhoneKey = await acquirePhoneLifecycleLock(client, intentPreview.phone_key);
 
+        const intent = await findCalIdBookingIntentByRefHash(intentHash, client, true);
+        if (!intent) {
+          return failInTx(
+            'manual_review',
+            'UNKNOWN_BOOKING_REF',
+            'No server-issued booking intent matches the provided cwf_booking_ref.'
+          );
+        }
+
+        if (intent.status === 'revoked') {
+          return failInTx(
+            'manual_review',
+            'REVOKED_BOOKING_REF',
+            'Booking intent was revoked before booking creation.',
+            intent.lead_id
+          );
+        }
+        if (intent.status === 'consumed') {
+          if (intent.consumed_booking_uid === incomingUid) {
+            return ignoreInTx('DUPLICATE_BOOKING_CREATED', intent.lead_id);
+          }
+          // Handle delayed BOOKING_CREATED for a replacement UID belonging to THIS same intent lineage.
+          const sameLineageUidRow = await findCalIdBookingByUid(incomingUid, client, true);
           if (
-            authLead.cal_booking_uid &&
-            authLead.cal_booking_uid !== eventPayload.bookingUid
+            sameLineageUidRow &&
+            sameLineageUidRow.intent_id === intent.id &&
+            sameLineageUidRow.lead_id === intent.lead_id
           ) {
-            const ok = await updateCalIdEventOutcome(
-              eventId,
-              {
-                status: 'ignored',
-                eventState: 'ignored',
-                matchedLeadId: authLead.id,
-                reasonCode: 'CANCEL_UID_MISMATCH_SUPERSEDED',
-                redactOnTerminal: true,
-                adminAuditEntry: makeAuditEntry('ignored', 'CANCEL_UID_MISMATCH_SUPERSEDED'),
-                nowIso,
-                ...casGuard,
-              },
-              client
+            if (sameLineageUidRow.status === 'cancelled') {
+              return ignoreInTx('DELAYED_CREATE_AFTER_CANCEL', intent.lead_id);
+            }
+            if (sameLineageUidRow.status === 'superseded') {
+              return ignoreInTx('SUPERSEDED_BOOKING_UID', intent.lead_id);
+            }
+            return ignoreInTx('DUPLICATE_BOOKING_CREATED', intent.lead_id);
+          }
+          return failInTx(
+            'conflict',
+            'CONSUMED_REF_UID_CONFLICT',
+            'Booking reference was already consumed by a different booking UID.',
+            intent.lead_id
+          );
+        }
+
+        // Evaluate expiry conservatively using durable receipt time and (only when
+        // delivered late) validated HMAC-authenticated provider `$.createdAt`.
+        const effectiveReceiptIso = eventPayload.receivedAtIso || nowIso;
+        const expiryEval = evaluateIntentExpiryForWebhook({
+          intentStatus: intent.status,
+          intentCreatedAt: intent.created_at,
+          intentExpiresAt: intent.expires_at,
+          providerCreatedAt: eventPayload.providerCreatedAt,
+          receivedAtIso: effectiveReceiptIso,
+        });
+        if (expiryEval.expired) {
+          if (intent.status === 'active') {
+            await client.query(
+              `UPDATE cal_id_booking_intents
+               SET status = 'expired', updated_at = $2::timestamptz
+               WHERE id = $1 AND status = 'active'`,
+              [intent.id, nowIso]
             );
-            if (!ok) throw new CalIdCasConflictError();
-            return { outcome: 'ignored' as const, reason: 'CANCEL_UID_MISMATCH_SUPERSEDED' };
+          }
+          return failInTx(
+            'manual_review',
+            'EXPIRED_BOOKING_REF',
+            `Initial booking intent expired before booking creation (evaluated_by=${expiryEval.evaluatedBy}${expiryEval.providerTimestampRejectedReason ? `, provider_ts=${expiryEval.providerTimestampRejectedReason}` : ''}).`,
+            intent.lead_id
+          );
+        }
+
+        // Optional fail-closed event type enforcement when operator configures the
+        // live-verified numeric Cal.id eventTypeId (PENDING LIVE mapping verification).
+        const expectedEventTypeIdRaw = (env.CAL_ID_EXPECTED_EVENT_TYPE_ID || '').trim();
+        if (expectedEventTypeIdRaw && /^\d+$/.test(expectedEventTypeIdRaw)) {
+          const expectedEventTypeId = Number.parseInt(expectedEventTypeIdRaw, 10);
+          if (
+            eventPayload.calEventTypeId === undefined ||
+            eventPayload.calEventTypeId === null ||
+            eventPayload.calEventTypeId !== expectedEventTypeId
+          ) {
+            return failInTx(
+              'conflict',
+              'EVENT_TYPE_MISMATCH',
+              'Webhook eventTypeId is missing or does not match the configured physical meeting event type.',
+              intent.lead_id
+            );
+          }
+        }
+
+        // Validate attendee phone matches the authorised intent's canonical phone identity.
+        if (incomingPhoneKey !== intent.phone_key) {
+          return failInTx(
+            'conflict',
+            'PHONE_INTENT_MISMATCH',
+            'Attendee phone in webhook does not match the authorised lead bound to this booking reference.',
+            intent.lead_id
+          );
+        }
+
+        const freshLeadRes = await client.query<
+          CalIdLeadRow & { booking_cancelled_at?: string | Date | null; booking_status?: string | null }
+        >(
+          `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
+                  assigned_downline_id, assignment_source, downline_counted,
+                  utm_source, utm_campaign, utm_content, ref_id,
+                  cal_booking_uid, appointment_start_at, appointment_join_url,
+                  booking_cancelled_at, booking_status, created_at,
+                  whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+           FROM leads
+           WHERE id = $1
+           LIMIT 1`,
+          [intent.lead_id]
+        );
+        const authLead = freshLeadRes.rows[0];
+        if (!authLead) {
+          return ignoreInTx('LEAD_MISSING_OR_ERASED', null);
+        }
+        const authLeadPhoneKey = normalizePhoneKey(authLead.phone);
+        if (!authLeadPhoneKey || authLeadPhoneKey !== intent.phone_key) {
+          return failInTx(
+            'conflict',
+            'PHONE_INTENT_MISMATCH',
+            'Authorised lead phone identity no longer matches the booking intent.',
+            authLead.id
+          );
+        }
+
+        // Check existing durable UID ownership across all leads.
+        const existingUidRow = await findCalIdBookingByUid(incomingUid, client, true);
+        if (existingUidRow) {
+          if (existingUidRow.lead_id !== authLead.id) {
+            return failInTx(
+              'conflict',
+              'BOOKING_UID_OWNERSHIP_CONFLICT',
+              'Booking UID is already owned by a different lead.',
+              authLead.id
+            );
+          }
+          if (existingUidRow.status === 'active') {
+            return ignoreInTx('DUPLICATE_BOOKING_CREATED', authLead.id);
+          }
+          if (existingUidRow.status === 'superseded') {
+            return ignoreInTx('SUPERSEDED_BOOKING_UID', authLead.id);
+          }
+          return ignoreInTx('DELAYED_CREATE_AFTER_CANCEL', authLead.id);
+        }
+
+        // Also guard against out-of-order cancel-before-create in durable event history.
+        if (await hasProcessedCancellationForCalUid(incomingUid, client)) {
+          return ignoreInTx('DELAYED_CREATE_AFTER_CANCEL', authLead.id);
+        }
+
+        // Guard against an existing different active booking on this lead.
+        const existingActiveForLead = await findActiveCalIdBookingForLead(authLead.id, client, true);
+        const hasLegacyActiveCal =
+          Boolean(authLead.cal_booking_uid) &&
+          !authLead.booking_cancelled_at &&
+          authLead.booking_status !== 'lead' &&
+          authLead.cal_booking_uid !== incomingUid;
+        if ((existingActiveForLead && existingActiveForLead.booking_uid !== incomingUid) || hasLegacyActiveCal) {
+          return failInTx(
+            'conflict',
+            'ACTIVE_BOOKING_UID_CONFLICT',
+            'Lead already has a different active Cal.id booking UID; refusing to overwrite automatically.',
+            authLead.id
+          );
+        }
+
+        // Atomically consume intent (single-use enforcement).
+        // When `expiryEval.evaluatedBy === 'provider_created_at'`, the webhook was
+        // validly created before expiry and delivered late within conservative bounds.
+        // When `expiryEval.evaluatedBy === 'receipt_time'`, guard against durable
+        // `effectiveReceiptIso` rather than retry-time `nowIso` so valid delayed recovery
+        // succeeds without extending expired intents.
+        const consumeRes =
+          expiryEval.evaluatedBy === 'provider_created_at'
+            ? await client.query<{ id: number }>(
+                `UPDATE cal_id_booking_intents
+                 SET status = 'consumed',
+                     consumed_booking_uid = $2::text,
+                     consumed_booking_id = $3::bigint,
+                     consumed_at = $4::timestamptz,
+                     updated_at = $4::timestamptz
+                 WHERE id = $1
+                   AND status = 'active'
+                 RETURNING id`,
+                [intent.id, incomingUid, incomingBookingId, nowIso]
+              )
+            : await client.query<{ id: number }>(
+                `UPDATE cal_id_booking_intents
+                 SET status = 'consumed',
+                     consumed_booking_uid = $2::text,
+                     consumed_booking_id = $3::bigint,
+                     consumed_at = $4::timestamptz,
+                     updated_at = $4::timestamptz
+                 WHERE id = $1
+                   AND status = 'active'
+                   AND expires_at > $5::timestamptz
+                 RETURNING id`,
+                [intent.id, incomingUid, incomingBookingId, nowIso, effectiveReceiptIso]
+              );
+        if ((consumeRes.rowCount ?? consumeRes.rows.length) !== 1) {
+          throw new CalIdCasConflictError('Booking intent could not be atomically consumed.');
+        }
+
+        // Preserve original authorised sponsor attribution from intent/lead.
+        const leadForRouting: CalIdLeadRow =
+          authLead.assigned_downline_id === null && intent.assigned_downline_id !== null
+            ? {
+                ...authLead,
+                assigned_downline_id: intent.assigned_downline_id,
+                sponsor_id: authLead.sponsor_id ?? intent.sponsor_id,
+                assignment_source: authLead.assignment_source ?? 'sponsor_lock',
+              }
+            : authLead;
+        const routing = await resolveLeadBookingRouting(client, leadForRouting, nowIso);
+
+        // Insert durable authoritative booking ownership record.
+        await client.query(
+          `INSERT INTO cal_id_bookings (
+            booking_uid, cal_booking_id, lead_id, intent_id, ref_hash,
+            phone_key, assigned_downline_id, sponsor_id, cal_event_link,
+            status, root_booking_uid, appointment_start_at, appointment_end_at,
+            created_at, updated_at
+          ) VALUES (
+            $1, $2::bigint, $3, $4, $5,
+            $6, $7, $8, $9,
+            'active', $1, $10::timestamptz, $11::timestamptz,
+            $12::timestamptz, $12::timestamptz
+          )`,
+          [
+            incomingUid,
+            incomingBookingId,
+            authLead.id,
+            intent.id,
+            intentHash,
+            intent.phone_key,
+            routing.finalDownlineId,
+            leadForRouting.sponsor_id ?? intent.sponsor_id ?? null,
+            intent.cal_event_link,
+            eventPayload.appointmentStart,
+            eventPayload.appointmentEnd ?? null,
+            nowIso,
+          ]
+        );
+
+        await client.query(
+          `UPDATE leads
+           SET booking_status = 'booked',
+               cal_booking_uid = $1::text,
+               booked_at = COALESCE(booked_at, $2::text),
+               appointment_start_at = COALESCE($3::timestamptz, appointment_start_at),
+               appointment_join_url = COALESCE(NULLIF($4::text, ''), appointment_join_url),
+               booking_cancelled_at = NULL,
+               booking_event_name = COALESCE(NULLIF($10::text, ''), booking_event_name),
+               assigned_downline_id = $5,
+               downline_slot = $6,
+               assignment_source = $7,
+               downline_counted = CASE WHEN $8::boolean THEN 1 ELSE downline_counted END,
+               reminder_24h_sent = FALSE,
+               reminder_1h_sent = FALSE
+           WHERE id = $9`,
+          [
+            incomingUid,
+            nowIso,
+            eventPayload.appointmentStart,
+            physicalDirectionsUrl,
+            routing.finalDownlineId,
+            routing.finalSlotNumber,
+            routing.finalSource,
+            routing.shouldIncrementCount,
+            authLead.id,
+            resolvedEventName,
+          ]
+        );
+
+        await updateLeadLastMeaningfulInteraction(
+          {
+            leadId: authLead.id,
+            eventAt: nowIso,
+            source: 'booking_created',
+          },
+          client
+        );
+
+        await cancelPendingLeadNudges(
+          authLead.id,
+          'booking_confirmed',
+          client,
+          leadPhoneKey,
+          { lockAlreadyHeld: true }
+        );
+
+        const bookingTimeLabel = eventPayload.appointmentStart
+          ? formatIstEventDateTime(eventPayload.appointmentStart)
+          : eventPayload.startRaw || 'Confirmed';
+        const persistedJobs = await persistPostBookingJobsFn(
+          {
+            bookingType: 'cal_id',
+            lead: leadForRouting,
+            downlineId: routing.finalDownlineId,
+            eventName: resolvedEventName,
+            eventStartUtc: eventPayload.appointmentStart,
+            fallbackTimeLabel: bookingTimeLabel,
+            leadJoinUrl: physicalDirectionsUrl,
+            dlJoinUrl: physicalDirectionsUrl,
+            calIdUrl: deps.calIdFallbackUrl,
+            meetingPlatform: physicalConfig.formatLabel,
+            bookingRef: `CAL-${incomingUid}`,
+            bookingKeySuffix: `cal:${incomingUid}`,
+          },
+          client,
+          {
+            checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+            getNowMs: deps.getNowMs,
+            getEnv: deps.getEnv,
+            lockAlreadyHeld: true,
+          }
+        );
+
+        if (deps.onBeforeTxCommit) {
+          await deps.onBeforeTxCommit();
+        }
+
+        const ok = await updateCalIdEventOutcome(
+          eventId,
+          {
+            status: 'processed',
+            eventState: 'processed',
+            matchedLeadId: authLead.id,
+            reasonCode: 'MATCHED_BY_VERIFIED_REF',
+            redactOnTerminal: true,
+            adminAuditEntry: makeAuditEntry('processed', 'MATCHED_BY_VERIFIED_REF'),
+            nowIso,
+            ...casGuard,
+          },
+          client
+        );
+        if (!ok) throw new CalIdCasConflictError();
+
+        return { outcome: 'processed' as const, reason: 'MATCHED_BY_VERIFIED_REF', persistedJobs };
+      });
+
+      if (txOut.outcome === 'ignored') {
+        return {
+          httpStatus: 200,
+          responseBody: { ok: true, ignored: true, reason: txOut.reason, eventId },
+          outcome: 'ignored',
+          persistedJobs: null,
+        };
+      }
+      if (txOut.outcome === 'conflict') {
+        return {
+          httpStatus: 200,
+          responseBody: {
+            ok: true,
+            accepted: true,
+            status: 'manual_reconciliation_required',
+            reason: txOut.reason,
+            eventId,
+          },
+          outcome: 'conflict',
+          persistedJobs: null,
+        };
+      }
+      return {
+        httpStatus: 200,
+        responseBody: { ok: true, eventId },
+        outcome: 'processed',
+        persistedJobs: txOut.persistedJobs,
+      };
+    } catch (err) {
+      if (err instanceof CalIdCasConflictError) {
+        return staleConflictResult();
+      }
+      if (isUncertainSessionError(err)) throw err;
+      const isLock = isPgLockTimeoutError(err);
+      const reason = isLock ? 'TEMPORARY_LOCK_CONTENTION' : 'PROCESSING_ERROR';
+      const updated = await updateCalIdEventOutcome(
+        eventId,
+        {
+          status: 'failed',
+          eventState: 'failed_retryable',
+          reasonCode: reason,
+          errorDetails: isLock
+            ? 'TEMPORARY_LOCK_CONTENTION: Retained durably for bounded recovery.'
+            : (err as Error).message || 'Cal.id booking creation failed.',
+          manualReconciliation: false,
+          adminAuditEntry: makeAuditEntry('failed_retryable', reason),
+          nowIso,
+          ...casGuard,
+        },
+        runnerLike
+      ).catch(() => false);
+      if (!updated) return staleConflictResult();
+      return {
+        httpStatus: 200,
+        responseBody: {
+          ok: true,
+          accepted: true,
+          status: 'pending_recovery',
+          retryable: true,
+          reason,
+          eventId,
+        },
+        outcome: 'failed_retryable',
+        persistedJobs: null,
+      };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Case B: BOOKING_RESCHEDULED (established UID lineage; survives intent expiry)
+  // -------------------------------------------------------------------------
+  if (isCalRescheduled && !isCalCancelled) {
+    const lookupUid = eventPayload.rescheduleUid || eventPayload.bookingUid;
+    if (!lookupUid) {
+      return failManual(
+        'manual_review',
+        'MISSING_EVENT_IDENTITY',
+        'Reschedule event is missing payload.rescheduleUid and payload.uid.'
+      );
+    }
+
+    try {
+      const txOut = await withTransactionFn(async (client) => {
+        const failInTx = async (
+          nextState: 'conflict' | 'manual_review',
+          reasonCode: string,
+          detail: string,
+          matchedLeadId: number | null = null
+        ) => {
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'failed',
+              eventState: nextState,
+              reasonCode,
+              errorDetails: `${reasonCode}: ${detail}`,
+              matchedLeadId,
+              candidateLeadIds: matchedLeadId ? [matchedLeadId] : undefined,
+              manualReconciliation: true,
+              adminAuditEntry: makeAuditEntry(nextState, reasonCode),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+          return { outcome: 'conflict' as const, reason: reasonCode, persistedJobs: null };
+        };
+
+        const ignoreInTx = async (reasonCode: string, matchedLeadId: number | null) => {
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'ignored',
+              eventState: 'ignored',
+              matchedLeadId,
+              reasonCode,
+              errorDetails: null,
+              redactOnTerminal: true,
+              adminAuditEntry: makeAuditEntry('ignored', reasonCode),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+          return { outcome: 'ignored' as const, reason: reasonCode, persistedJobs: null };
+        };
+
+        // Acquire phone_lifecycle advisory lock BEFORE row FOR UPDATE lock
+        // to match global lock ordering and eliminate AB-BA deadlocks.
+        const origPreview: CalIdBookingRow | null = await findCalIdBookingByUid(lookupUid, client, false);
+        if (origPreview) {
+          await acquirePhoneLifecycleLock(client, origPreview.phone_key);
+        }
+        const origBooking: CalIdBookingRow | null = await findCalIdBookingByUid(lookupUid, client, true);
+        if (origBooking) {
+          if (!origPreview || origPreview.phone_key !== origBooking.phone_key) {
+            await acquirePhoneLifecycleLock(client, origBooking.phone_key);
           }
 
-          // Post-erasure replay safeguard: phone-only cancellation must NEVER mutate
-          // a lead that does not already carry this exact booking UID.
-          if (match.matchSource === 'phone' && !authLead.cal_booking_uid) {
+          // Reference ownership check (for Option C1 bookings carrying ref_hash; never checks intent expiry!).
+          if (origBooking.ref_hash !== null) {
+            if (
+              eventPayload.refStatus !== 'valid' ||
+              !timingSafeHashEquals(eventPayload.refHash, origBooking.ref_hash)
+            ) {
+              return failInTx(
+                'conflict',
+                'REF_OWNERSHIP_MISMATCH',
+                'Reschedule booking reference is missing or does not match the established booking reference.',
+                origBooking.lead_id
+              );
+            }
+          }
+
+          if (eventPayload.phoneKey && eventPayload.phoneKey !== origBooking.phone_key) {
+            return failInTx(
+              'conflict',
+              'UID_PHONE_CONFLICT',
+              'Attendee phone in reschedule webhook conflicts with the established booking owner.',
+              origBooking.lead_id
+            );
+          }
+
+          if (origBooking.status === 'cancelled') {
+            return ignoreInTx('RESCHEDULE_AFTER_CANCEL', origBooking.lead_id);
+          }
+          if (origBooking.status === 'superseded') {
+            if (
+              eventPayload.bookingUid &&
+              origBooking.superseded_by_booking_uid === eventPayload.bookingUid
+            ) {
+              return ignoreInTx('DUPLICATE_RESCHEDULE', origBooking.lead_id);
+            }
+            return failInTx(
+              'manual_review',
+              'SUPERSEDED_BOOKING_UID',
+              'Reschedule references an already-superseded booking UID that does not match the known replacement.',
+              origBooking.lead_id
+            );
+          }
+
+          const newUid = eventPayload.bookingUid || origBooking.booking_uid;
+          // Conservative multi-hop safeguard: genuine diagnostics verified 1-hop (A -> B).
+          // Route 2nd+ reschedule hops to durable manual review without incorrect mutations.
+          if (
+            origBooking.supersedes_booking_uid !== null &&
+            newUid !== origBooking.booking_uid
+          ) {
+            return failInTx(
+              'manual_review',
+              'MULTI_HOP_RESCHEDULE_REVIEW',
+              'Consecutive multi-hop reschedule detected; routed to manual review because multi-hop provider semantics are unverified.',
+              origBooking.lead_id
+            );
+          }
+
+          // Check replacement UID ownership conflict.
+          if (newUid !== origBooking.booking_uid) {
+            const existingRepl = await findCalIdBookingByUid(newUid, client, true);
+            if (existingRepl) {
+              if (existingRepl.lead_id !== origBooking.lead_id) {
+                return failInTx(
+                  'conflict',
+                  'BOOKING_UID_OWNERSHIP_CONFLICT',
+                  'Replacement booking UID is already owned by a different lead.',
+                  origBooking.lead_id
+                );
+              }
+              if (existingRepl.status === 'active') {
+                return ignoreInTx('DUPLICATE_RESCHEDULE', origBooking.lead_id);
+              }
+              return ignoreInTx('SUPERSEDED_BOOKING_UID', origBooking.lead_id);
+            }
+          }
+
+          const freshLeadRes = await client.query<CalIdLeadRow>(
+            `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
+                    assigned_downline_id, assignment_source, downline_counted,
+                    utm_source, utm_campaign, utm_content, ref_id,
+                    cal_booking_uid, appointment_start_at, appointment_join_url,
+                    booking_cancelled_at, booking_status, created_at,
+                    whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+             FROM leads
+             WHERE id = $1
+             LIMIT 1`,
+            [origBooking.lead_id]
+          );
+          const authLead = freshLeadRes.rows[0];
+          if (!authLead) {
+            return ignoreInTx('LEAD_MISSING_OR_ERASED', null);
+          }
+
+          if (newUid !== origBooking.booking_uid) {
+            await client.query(
+              `UPDATE cal_id_bookings
+               SET status = 'superseded',
+                   superseded_by_booking_uid = $2::text,
+                   superseded_at = $3::timestamptz,
+                   updated_at = $3::timestamptz
+               WHERE id = $1`,
+              [origBooking.id, newUid, nowIso]
+            );
+            await client.query(
+              `INSERT INTO cal_id_bookings (
+                booking_uid, cal_booking_id, lead_id, intent_id, ref_hash,
+                phone_key, assigned_downline_id, sponsor_id, cal_event_link,
+                status, root_booking_uid, supersedes_booking_uid,
+                appointment_start_at, appointment_end_at, created_at, updated_at
+              ) VALUES (
+                $1, $2::bigint, $3, $4, $5,
+                $6, $7, $8, $9,
+                'active', $10, $11,
+                $12::timestamptz, $13::timestamptz, $14::timestamptz, $14::timestamptz
+              )`,
+              [
+                newUid,
+                eventPayload.calBookingId ?? null,
+                origBooking.lead_id,
+                origBooking.intent_id,
+                origBooking.ref_hash,
+                origBooking.phone_key,
+                origBooking.assigned_downline_id,
+                origBooking.sponsor_id,
+                origBooking.cal_event_link,
+                origBooking.root_booking_uid,
+                origBooking.booking_uid,
+                eventPayload.appointmentStart,
+                eventPayload.appointmentEnd ?? null,
+                nowIso,
+              ]
+            );
+          } else {
+            await client.query(
+              `UPDATE cal_id_bookings
+               SET appointment_start_at = COALESCE($2::timestamptz, appointment_start_at),
+                   appointment_end_at = COALESCE($3::timestamptz, appointment_end_at),
+                   updated_at = $4::timestamptz
+               WHERE id = $1`,
+              [origBooking.id, eventPayload.appointmentStart, eventPayload.appointmentEnd ?? null, nowIso]
+            );
+          }
+
+          const previousStartIso = origBooking.appointment_start_at
+            ? new Date(origBooking.appointment_start_at).toISOString()
+            : authLead.appointment_start_at
+              ? new Date(authLead.appointment_start_at).toISOString()
+              : null;
+          const isScheduleChanged =
+            Boolean(eventPayload.appointmentStart) &&
+            previousStartIso !== eventPayload.appointmentStart;
+
+          // Preserve original authorised sponsor attribution; never transfer ownership.
+          await client.query(
+            `UPDATE leads
+             SET booking_status = 'booked',
+                 cal_booking_uid = $1::text,
+                 appointment_start_at = COALESCE($2::timestamptz, appointment_start_at),
+                 appointment_join_url = COALESCE(NULLIF($3::text, ''), appointment_join_url),
+                 booking_cancelled_at = NULL,
+                 booking_event_name = COALESCE(NULLIF($5::text, ''), booking_event_name),
+                 reminder_24h_sent = CASE WHEN $6::boolean THEN FALSE ELSE reminder_24h_sent END,
+                 reminder_1h_sent = CASE WHEN $6::boolean THEN FALSE ELSE reminder_1h_sent END
+             WHERE id = $4`,
+            [
+              newUid,
+              eventPayload.appointmentStart,
+              physicalDirectionsUrl,
+              authLead.id,
+              resolvedEventName,
+              isScheduleChanged,
+            ]
+          );
+
+          await updateLeadLastMeaningfulInteraction(
+            { leadId: authLead.id, eventAt: nowIso, source: 'booking_rescheduled' },
+            client
+          );
+
+          let persistedJobs: PersistedPostBookingJobs | null = null;
+          if (isScheduleChanged && eventPayload.appointmentStart) {
+            const reschedOut = await applyCalIdRescheduleInTxFn(
+              {
+                lead: authLead,
+                downlineId: origBooking.assigned_downline_id ?? authLead.assigned_downline_id,
+                calBookingUid: newUid,
+                newStartUtc: eventPayload.appointmentStart,
+                newJoinUrl: physicalDirectionsUrl,
+                calIdUrl: deps.calIdFallbackUrl,
+                meetingPlatform: physicalConfig.formatLabel,
+                eventName: resolvedEventName,
+                skipLeadRowUpdate: true,
+              },
+              client,
+              {
+                checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+                getNowMs: deps.getNowMs,
+                getEnv: deps.getEnv,
+              }
+            );
+            persistedJobs = reschedOut.persisted;
+          }
+
+          if (deps.onBeforeTxCommit) await deps.onBeforeTxCommit();
+
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'processed',
+              eventState: 'processed',
+              matchedLeadId: authLead.id,
+              reasonCode: 'MATCHED_BY_VERIFIED_LINEAGE',
+              redactOnTerminal: true,
+              adminAuditEntry: makeAuditEntry('processed', 'MATCHED_BY_VERIFIED_LINEAGE'),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+
+          return { outcome: 'processed' as const, reason: 'MATCHED_BY_VERIFIED_LINEAGE', persistedJobs };
+        }
+
+        // Historical pre-C1 booking compatibility (strictly UID-matched, NEVER phone-only).
+        // Reject if an Option C1 booking reference is unexpectedly attached to a pre-C1 row
+        // so one lead's reference can never steer a historical booking.
+        if (eventPayload.refStatus === 'valid') {
+          return failInTx(
+            'conflict',
+            'REF_OWNERSHIP_MISMATCH',
+            'A cwf_booking_ref was supplied for a historical booking with no Option C1 lineage record; routed to manual review.'
+          );
+        }
+        const histRes = await client.query<
+          CalIdLeadRow & { booking_cancelled_at?: string | Date | null }
+        >(
+          `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
+                  assigned_downline_id, assignment_source, downline_counted,
+                  utm_source, utm_campaign, utm_content, ref_id,
+                  cal_booking_uid, appointment_start_at, appointment_join_url,
+                  booking_cancelled_at, booking_status, created_at,
+                  whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+           FROM leads
+           WHERE cal_booking_uid = $1
+           LIMIT 2`,
+          [lookupUid]
+        );
+        if (histRes.rows.length > 1) {
+          return failInTx('conflict', 'UID_OWNERSHIP_AMBIGUOUS', 'Multiple historical leads match this booking UID.');
+        }
+        const histLead = histRes.rows[0];
+        if (!histLead) {
+          return failInTx(
+            'manual_review',
+            'UNKNOWN_ORIGINAL_BOOKING_UID',
+            'No established booking matches this reschedule UID; phone-only matching is disabled.'
+          );
+        }
+        await acquirePhoneLifecycleLock(client, histLead.phone);
+        const histPhoneKey = normalizePhoneKey(histLead.phone);
+        if (eventPayload.phoneKey && histPhoneKey && eventPayload.phoneKey !== histPhoneKey) {
+          return failInTx(
+            'conflict',
+            'UID_PHONE_CONFLICT',
+            'Attendee phone conflicts with historical booking owner.',
+            histLead.id
+          );
+        }
+        if (histLead.booking_cancelled_at) {
+          return ignoreInTx('RESCHEDULE_AFTER_CANCEL', histLead.id);
+        }
+
+        const newUid = eventPayload.bookingUid || histLead.cal_booking_uid || lookupUid;
+        const previousStartIso = histLead.appointment_start_at
+          ? new Date(histLead.appointment_start_at).toISOString()
+          : null;
+        const isScheduleChanged =
+          Boolean(eventPayload.appointmentStart) &&
+          previousStartIso !== eventPayload.appointmentStart;
+
+        await client.query(
+          `UPDATE leads
+           SET booking_status = 'booked',
+               cal_booking_uid = $1::text,
+               appointment_start_at = COALESCE($2::timestamptz, appointment_start_at),
+               appointment_join_url = COALESCE(NULLIF($3::text, ''), appointment_join_url),
+               booking_cancelled_at = NULL,
+               booking_event_name = COALESCE(NULLIF($5::text, ''), booking_event_name),
+               reminder_24h_sent = CASE WHEN $6::boolean THEN FALSE ELSE reminder_24h_sent END,
+               reminder_1h_sent = CASE WHEN $6::boolean THEN FALSE ELSE reminder_1h_sent END
+           WHERE id = $4`,
+          [
+            newUid,
+            eventPayload.appointmentStart,
+            physicalDirectionsUrl,
+            histLead.id,
+            resolvedEventName,
+            isScheduleChanged,
+          ]
+        );
+        await updateLeadLastMeaningfulInteraction(
+          { leadId: histLead.id, eventAt: nowIso, source: 'booking_rescheduled' },
+          client
+        );
+
+        let persistedJobs: PersistedPostBookingJobs | null = null;
+        if (isScheduleChanged && eventPayload.appointmentStart) {
+          const reschedOut = await applyCalIdRescheduleInTxFn(
+            {
+              lead: histLead,
+              downlineId: histLead.assigned_downline_id,
+              calBookingUid: newUid,
+              newStartUtc: eventPayload.appointmentStart,
+              newJoinUrl: physicalDirectionsUrl,
+              calIdUrl: deps.calIdFallbackUrl,
+              meetingPlatform: physicalConfig.formatLabel,
+              eventName: resolvedEventName,
+              skipLeadRowUpdate: true,
+            },
+            client,
+            {
+              checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
+              getNowMs: deps.getNowMs,
+              getEnv: deps.getEnv,
+            }
+          );
+          persistedJobs = reschedOut.persisted;
+        }
+        const ok = await updateCalIdEventOutcome(
+          eventId,
+          {
+            status: 'processed',
+            eventState: 'processed',
+            matchedLeadId: histLead.id,
+            reasonCode: 'MATCHED_BY_HISTORICAL_UID',
+            redactOnTerminal: true,
+            adminAuditEntry: makeAuditEntry('processed', 'MATCHED_BY_HISTORICAL_UID'),
+            nowIso,
+            ...casGuard,
+          },
+          client
+        );
+        if (!ok) throw new CalIdCasConflictError();
+        return { outcome: 'processed' as const, reason: 'MATCHED_BY_HISTORICAL_UID', persistedJobs };
+      });
+
+      if (txOut.outcome === 'ignored') {
+        return {
+          httpStatus: 200,
+          responseBody: { ok: true, ignored: true, reason: txOut.reason, eventId },
+          outcome: 'ignored',
+          persistedJobs: null,
+        };
+      }
+      if (txOut.outcome === 'conflict') {
+        return {
+          httpStatus: 200,
+          responseBody: {
+            ok: true,
+            accepted: true,
+            status: 'manual_reconciliation_required',
+            reason: txOut.reason,
+            eventId,
+          },
+          outcome: 'conflict',
+          persistedJobs: null,
+        };
+      }
+      return {
+        httpStatus: 200,
+        responseBody: { ok: true, eventId },
+        outcome: 'processed',
+        persistedJobs: txOut.persistedJobs,
+      };
+    } catch (err) {
+      if (err instanceof CalIdCasConflictError) return staleConflictResult();
+      if (isUncertainSessionError(err)) throw err;
+      const isLock = isPgLockTimeoutError(err);
+      const reason = isLock ? 'TEMPORARY_LOCK_CONTENTION' : 'PROCESSING_ERROR';
+      const updated = await updateCalIdEventOutcome(
+        eventId,
+        {
+          status: 'failed',
+          eventState: 'failed_retryable',
+          reasonCode: reason,
+          errorDetails: (err as Error).message || 'Cal.id reschedule processing failed.',
+          manualReconciliation: false,
+          adminAuditEntry: makeAuditEntry('failed_retryable', reason),
+          nowIso,
+          ...casGuard,
+        },
+        runnerLike
+      ).catch(() => false);
+      if (!updated) return staleConflictResult();
+      return {
+        httpStatus: 200,
+        responseBody: {
+          ok: true,
+          accepted: true,
+          status: 'pending_recovery',
+          retryable: true,
+          reason,
+          eventId,
+        },
+        outcome: 'failed_retryable',
+        persistedJobs: null,
+      };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Case C: BOOKING_CANCELLED (established UID ownership; protects replacement)
+  // -------------------------------------------------------------------------
+  if (isCalCancelled) {
+    if (!eventPayload.bookingUid) {
+      return failManual(
+        'manual_review',
+        'MISSING_EVENT_IDENTITY',
+        'Cancellation event is missing payload.uid.'
+      );
+    }
+    const targetUid = eventPayload.bookingUid;
+
+    try {
+      const cancelOut = await withTransactionFn(async (client) => {
+        const targetPreview = await findCalIdBookingByUid(targetUid, client, false);
+        if (targetPreview) {
+          await acquirePhoneLifecycleLock(client, targetPreview.phone_key);
+        }
+        const targetBooking = await findCalIdBookingByUid(targetUid, client, true);
+        if (targetBooking) {
+          if (!targetPreview || targetPreview.phone_key !== targetBooking.phone_key) {
+            await acquirePhoneLifecycleLock(client, targetBooking.phone_key);
+          }
+
+          if (targetBooking.ref_hash !== null) {
+            if (
+              eventPayload.refStatus !== 'valid' ||
+              !timingSafeHashEquals(eventPayload.refHash, targetBooking.ref_hash)
+            ) {
+              const ok = await updateCalIdEventOutcome(
+                eventId,
+                {
+                  status: 'failed',
+                  eventState: 'conflict',
+                  matchedLeadId: targetBooking.lead_id,
+                  reasonCode: 'REF_OWNERSHIP_MISMATCH',
+                  errorDetails:
+                    'REF_OWNERSHIP_MISMATCH: Cancellation booking reference is missing or does not match the established booking.',
+                  manualReconciliation: true,
+                  adminAuditEntry: makeAuditEntry('conflict', 'REF_OWNERSHIP_MISMATCH'),
+                  nowIso,
+                  ...casGuard,
+                },
+                client
+              );
+              if (!ok) throw new CalIdCasConflictError();
+              return { outcome: 'conflict' as const, reason: 'REF_OWNERSHIP_MISMATCH' };
+            }
+          }
+
+          if (eventPayload.phoneKey && eventPayload.phoneKey !== targetBooking.phone_key) {
             const ok = await updateCalIdEventOutcome(
               eventId,
               {
                 status: 'failed',
-                eventState: 'manual_review',
-                matchedLeadId: authLead.id,
-                reasonCode: 'UNVERIFIED_UID_PHONE_ONLY_MATCH',
+                eventState: 'conflict',
+                matchedLeadId: targetBooking.lead_id,
+                reasonCode: 'UID_PHONE_CONFLICT',
                 errorDetails:
-                  'UNVERIFIED_UID_PHONE_ONLY_MATCH: Cancellation matched by phone only on a lead without matching booking UID; retained without mutation.',
+                  'UID_PHONE_CONFLICT: Cancellation attendee phone conflicts with established booking owner.',
                 manualReconciliation: true,
-                adminAuditEntry: makeAuditEntry('manual_review', 'UNVERIFIED_UID_PHONE_ONLY_MATCH'),
+                adminAuditEntry: makeAuditEntry('conflict', 'UID_PHONE_CONFLICT'),
                 nowIso,
                 ...casGuard,
               },
               client
             );
             if (!ok) throw new CalIdCasConflictError();
-            return { outcome: 'manual_review' as const, reason: 'UNVERIFIED_UID_PHONE_ONLY_MATCH' };
+            return { outcome: 'conflict' as const, reason: 'UID_PHONE_CONFLICT' };
           }
+
+          if (targetBooking.status === 'superseded') {
+            const ok = await updateCalIdEventOutcome(
+              eventId,
+              {
+                status: 'ignored',
+                eventState: 'ignored',
+                matchedLeadId: targetBooking.lead_id,
+                reasonCode: 'CANCEL_SUPERSEDED_BOOKING_UID',
+                redactOnTerminal: true,
+                adminAuditEntry: makeAuditEntry('ignored', 'CANCEL_SUPERSEDED_BOOKING_UID'),
+                nowIso,
+                ...casGuard,
+              },
+              client
+            );
+            if (!ok) throw new CalIdCasConflictError();
+            return { outcome: 'ignored' as const, reason: 'CANCEL_SUPERSEDED_BOOKING_UID' };
+          }
+
+          if (targetBooking.status === 'cancelled') {
+            const ok = await updateCalIdEventOutcome(
+              eventId,
+              {
+                status: 'ignored',
+                eventState: 'ignored',
+                matchedLeadId: targetBooking.lead_id,
+                reasonCode: 'DUPLICATE_BOOKING_CANCELLED',
+                redactOnTerminal: true,
+                adminAuditEntry: makeAuditEntry('ignored', 'DUPLICATE_BOOKING_CANCELLED'),
+                nowIso,
+                ...casGuard,
+              },
+              client
+            );
+            if (!ok) throw new CalIdCasConflictError();
+            return { outcome: 'ignored' as const, reason: 'DUPLICATE_BOOKING_CANCELLED' };
+          }
+
+          await client.query(
+            `UPDATE cal_id_bookings
+             SET status = 'cancelled',
+                 cancelled_at = $2::timestamptz,
+                 updated_at = $2::timestamptz
+             WHERE id = $1`,
+            [targetBooking.id, nowIso]
+          );
+
+          await cancelCalIdBookingFn(
+            {
+              leadId: targetBooking.lead_id,
+              reason: normEvent ? normEvent.toLowerCase() : 'cal_id_booking_cancelled',
+            },
+            client
+          );
+
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'processed',
+              eventState: 'processed',
+              matchedLeadId: targetBooking.lead_id,
+              reasonCode: 'CANCELLED',
+              redactOnTerminal: true,
+              adminAuditEntry: makeAuditEntry('processed', 'CANCELLED'),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+          return { outcome: 'processed' as const, reason: 'CANCELLED' };
         }
 
-        // Always pass the already-locked transaction `client` so cancellation executes
-        // atomically inside this phone-locked transaction and never deadlocks on a
-        // second pool connection from `deps.cancelRunner`.
+        // Historical pre-C1 cancellation compatibility (strictly UID-matched, NEVER phone-only).
+        if (eventPayload.refStatus === 'valid') {
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'failed',
+              eventState: 'conflict',
+              reasonCode: 'REF_OWNERSHIP_MISMATCH',
+              errorDetails:
+                'REF_OWNERSHIP_MISMATCH: A cwf_booking_ref was supplied for a historical booking with no Option C1 lineage record.',
+              manualReconciliation: true,
+              adminAuditEntry: makeAuditEntry('conflict', 'REF_OWNERSHIP_MISMATCH'),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+          return { outcome: 'conflict' as const, reason: 'REF_OWNERSHIP_MISMATCH' };
+        }
+        const histRes = await client.query<{ id: number; phone: string; cal_booking_uid: string | null }>(
+          `SELECT id, phone, cal_booking_uid FROM leads WHERE cal_booking_uid = $1 LIMIT 2`,
+          [targetUid]
+        );
+        if (histRes.rows.length > 1) {
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'failed',
+              eventState: 'conflict',
+              reasonCode: 'UID_OWNERSHIP_AMBIGUOUS',
+              errorDetails: 'UID_OWNERSHIP_AMBIGUOUS: Multiple historical leads match cancellation UID.',
+              manualReconciliation: true,
+              adminAuditEntry: makeAuditEntry('conflict', 'UID_OWNERSHIP_AMBIGUOUS'),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+          return { outcome: 'conflict' as const, reason: 'UID_OWNERSHIP_AMBIGUOUS' };
+        }
+        const histLead = histRes.rows[0];
+        if (!histLead) {
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'failed',
+              eventState: 'manual_review',
+              reasonCode: 'UNKNOWN_BOOKING_UID',
+              errorDetails:
+                'UNKNOWN_BOOKING_UID: No established booking matches cancellation UID; phone-only matching is disabled.',
+              manualReconciliation: true,
+              adminAuditEntry: makeAuditEntry('manual_review', 'UNKNOWN_BOOKING_UID'),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+          return { outcome: 'conflict' as const, reason: 'UNKNOWN_BOOKING_UID' };
+        }
+        await acquirePhoneLifecycleLock(client, histLead.phone);
+        const histPhoneKey = normalizePhoneKey(histLead.phone);
+        if (eventPayload.phoneKey && histPhoneKey && eventPayload.phoneKey !== histPhoneKey) {
+          const ok = await updateCalIdEventOutcome(
+            eventId,
+            {
+              status: 'failed',
+              eventState: 'conflict',
+              matchedLeadId: histLead.id,
+              reasonCode: 'UID_PHONE_CONFLICT',
+              errorDetails: 'UID_PHONE_CONFLICT: Cancellation attendee phone conflicts with historical booking owner.',
+              manualReconciliation: true,
+              adminAuditEntry: makeAuditEntry('conflict', 'UID_PHONE_CONFLICT'),
+              nowIso,
+              ...casGuard,
+            },
+            client
+          );
+          if (!ok) throw new CalIdCasConflictError();
+          return { outcome: 'conflict' as const, reason: 'UID_PHONE_CONFLICT' };
+        }
+
         await cancelCalIdBookingFn(
           {
-            leadId: authLead.id,
+            leadId: histLead.id,
             reason: normEvent ? normEvent.toLowerCase() : 'cal_id_booking_cancelled',
           },
           client
@@ -1160,7 +2317,7 @@ export async function processPersistedCalIdEvent(
           {
             status: 'processed',
             eventState: 'processed',
-            matchedLeadId: authLead.id,
+            matchedLeadId: histLead.id,
             reasonCode: 'CANCELLED',
             redactOnTerminal: true,
             adminAuditEntry: makeAuditEntry('processed', 'CANCELLED'),
@@ -1181,7 +2338,7 @@ export async function processPersistedCalIdEvent(
           persistedJobs: null,
         };
       }
-      if (cancelOut.outcome === 'manual_review') {
+      if (cancelOut.outcome === 'conflict') {
         return {
           httpStatus: 200,
           responseBody: {
@@ -1201,432 +2358,43 @@ export async function processPersistedCalIdEvent(
         outcome: 'processed',
         persistedJobs: null,
       };
-    }
-
-    const bookingFallbackUrl =
-      eventPayload.joinUrl || matchedLead.appointment_join_url || deps.calIdFallbackUrl;
-
-    const txOut = await withTransactionFn(async (client) => {
-      const leadPhoneKey = await acquirePhoneLifecycleLock(client, matchedLead.phone);
-      const freshLeadRes = await client.query<
-        CalIdLeadRow & { booking_cancelled_at?: string | Date | null; booking_status?: string | null }
-      >(
-        `SELECT id, session_id, name, phone, email, location, sponsor_id, referral_phone,
-                assigned_downline_id, assignment_source, downline_counted,
-                utm_source, utm_campaign, utm_content, ref_id,
-                cal_booking_uid, appointment_start_at, appointment_join_url,
-                booking_cancelled_at, booking_status, created_at,
-                whatsapp_opt_in, whatsapp_opt_out, COALESCE(whatsapp_suppressed, FALSE) AS whatsapp_suppressed
-         FROM leads
-         WHERE id = $1
-         LIMIT 1`,
-        [matchedLead.id]
-      );
-      const authLead = freshLeadRes.rows[0];
-      if (!authLead) {
-        const ok = await updateCalIdEventOutcome(
-          eventId,
-          {
-            status: 'ignored',
-            eventState: 'ignored',
-            matchedLeadId: null,
-            reasonCode: 'LEAD_MISSING_OR_ERASED',
-            redactOnTerminal: true,
-            adminAuditEntry: makeAuditEntry('ignored', 'LEAD_MISSING_OR_ERASED'),
-            nowIso,
-            ...casGuard,
-          },
-          client
-        );
-        if (!ok) throw new CalIdCasConflictError();
-        return { ignored: true as const, conflict: false as const, reason: 'LEAD_MISSING_OR_ERASED', persistedJobs: null };
-      }
-
-      // Re-check superseded UID history under the phone lock!
-      if (eventPayload.bookingUid) {
-        const successor = await findSupersedingCalBookingUid(eventPayload.bookingUid, client);
-        if (successor) {
-          const ok = await updateCalIdEventOutcome(
-            eventId,
-            {
-              status: 'ignored',
-              eventState: 'ignored',
-              matchedLeadId: authLead.id,
-              reasonCode: 'SUPERSEDED_BOOKING_UID',
-              redactOnTerminal: true,
-              adminAuditEntry: makeAuditEntry('ignored', 'SUPERSEDED_BOOKING_UID'),
-              nowIso,
-              ...casGuard,
-            },
-            client
-          );
-          if (!ok) throw new CalIdCasConflictError();
-          return { ignored: true as const, conflict: false as const, reason: 'SUPERSEDED_BOOKING_UID', persistedJobs: null };
-        }
-      }
-
-      // Re-check delayed BOOKING_CREATED after cancel under the phone lock!
-      if (
-        isCalCreated &&
-        !isCalRescheduled &&
-        ((authLead as { booking_cancelled_at?: string | Date | null }).booking_cancelled_at &&
-          eventPayload.bookingUid &&
-          authLead.cal_booking_uid === eventPayload.bookingUid)
-      ) {
-        const ok = await updateCalIdEventOutcome(
-          eventId,
-          {
-            status: 'ignored',
-            eventState: 'ignored',
-            matchedLeadId: authLead.id,
-            reasonCode: 'DELAYED_CREATE_AFTER_CANCEL',
-            redactOnTerminal: true,
-            adminAuditEntry: makeAuditEntry('ignored', 'DELAYED_CREATE_AFTER_CANCEL'),
-            nowIso,
-            ...casGuard,
-          },
-          client
-        );
-        if (!ok) throw new CalIdCasConflictError();
-        return { ignored: true as const, conflict: false as const, reason: 'DELAYED_CREATE_AFTER_CANCEL', persistedJobs: null };
-      }
-
-      // Post-erasure replay safeguard (partial, zero new retention):
-      // 1) A phone-only reschedule on a lead without a matching booking UID cannot
-      //    establish ownership safely -> retain in non-mutating manual review.
-      if (isCalRescheduled && match.matchSource === 'phone' && !authLead.cal_booking_uid) {
-        const ok = await updateCalIdEventOutcome(
-          eventId,
-          {
-            status: 'failed',
-            eventState: 'manual_review',
-            matchedLeadId: authLead.id,
-            candidateLeadIds: [authLead.id],
-            reasonCode: 'UNVERIFIED_UID_PHONE_ONLY_MATCH',
-            errorDetails:
-              'UNVERIFIED_UID_PHONE_ONLY_MATCH: Reschedule matched by phone only on a lead without a matching booking UID; retained without mutation.',
-            manualReconciliation: true,
-            adminAuditEntry: makeAuditEntry('manual_review', 'UNVERIFIED_UID_PHONE_ONLY_MATCH'),
-            nowIso,
-            ...casGuard,
-          },
-          client
-        );
-        if (!ok) throw new CalIdCasConflictError();
-        return { ignored: false as const, conflict: true as const, reason: 'UNVERIFIED_UID_PHONE_ONLY_MATCH', persistedJobs: null };
-      }
-
-      // 2) If a phone-only BOOKING_CREATED carries a strict timezone-aware provider
-      //    creation timestamp earlier than the lead's creation timestamp, refuse to
-      //    attach the old event to the newer lead journey.
-      if (isCalCreated && !isCalRescheduled && match.matchSource === 'phone') {
-        const evCreatedMs = parseStrictUtcTimestampMs(eventPayload.providerCreatedAt);
-        const leadCreatedMs = parseStrictUtcTimestampMs(authLead.created_at);
-        if (evCreatedMs !== null && leadCreatedMs !== null && evCreatedMs < leadCreatedMs) {
-          const ok = await updateCalIdEventOutcome(
-            eventId,
-            {
-              status: 'failed',
-              eventState: 'manual_review',
-              matchedLeadId: authLead.id,
-              candidateLeadIds: [authLead.id],
-              reasonCode: 'PRE_LEAD_EVENT_TIMESTAMP',
-              errorDetails:
-                'PRE_LEAD_EVENT_TIMESTAMP: Phone-only booking event timestamp precedes lead creation; retained for review without mutating lead.',
-              manualReconciliation: true,
-              adminAuditEntry: makeAuditEntry('manual_review', 'PRE_LEAD_EVENT_TIMESTAMP'),
-              nowIso,
-              ...casGuard,
-            },
-            client
-          );
-          if (!ok) throw new CalIdCasConflictError();
-          return { ignored: false as const, conflict: true as const, reason: 'PRE_LEAD_EVENT_TIMESTAMP', persistedJobs: null };
-        }
-      }
-
-      // Active booking UID conflict guard:
-      // - A delayed/conflicting BOOKING_CREATED for a different UID (without rescheduleUid)
-      //   MUST NOT silently overwrite an active non-cancelled booking.
-      // - A reschedule referencing an obsolete rescheduleUid that doesn't match the current
-      //   active UID MUST NOT overwrite the current appointment.
-      const hasActiveCalBooking =
-        Boolean(authLead.cal_booking_uid) &&
-        !(authLead as { booking_cancelled_at?: string | Date | null }).booking_cancelled_at &&
-        authLead.booking_status !== 'lead';
-
-      if (isCalCreated && !isCalRescheduled && hasActiveCalBooking && eventPayload.bookingUid && !eventPayload.rescheduleUid) {
-        if (authLead.cal_booking_uid !== eventPayload.bookingUid) {
-          const ok = await updateCalIdEventOutcome(
-            eventId,
-            {
-              status: 'failed',
-              eventState: 'conflict',
-              matchedLeadId: authLead.id,
-              candidateLeadIds: [authLead.id],
-              reasonCode: 'ACTIVE_BOOKING_UID_CONFLICT',
-              errorDetails: 'ACTIVE_BOOKING_UID_CONFLICT: Lead already has a different active Cal.id booking UID; refusing to overwrite automatically.',
-              manualReconciliation: true,
-              adminAuditEntry: makeAuditEntry('conflict', 'ACTIVE_BOOKING_UID_CONFLICT'),
-              nowIso,
-              ...casGuard,
-            },
-            client
-          );
-          if (!ok) throw new CalIdCasConflictError();
-          return { ignored: false as const, conflict: true as const, reason: 'ACTIVE_BOOKING_UID_CONFLICT', persistedJobs: null };
-        }
-      }
-
-      if (isCalRescheduled && hasActiveCalBooking) {
-        const matchesCurrentFrom =
-          Boolean(eventPayload.rescheduleUid) &&
-          eventPayload.rescheduleUid === authLead.cal_booking_uid;
-        const matchesCurrentSame =
-          Boolean(eventPayload.bookingUid) &&
-          eventPayload.bookingUid === authLead.cal_booking_uid;
-        if (!matchesCurrentFrom && !matchesCurrentSame) {
-          if (eventPayload.rescheduleUid) {
-            const ok = await updateCalIdEventOutcome(
-              eventId,
-              {
-                status: 'ignored',
-                eventState: 'ignored',
-                matchedLeadId: authLead.id,
-                reasonCode: 'RESCHEDULE_UID_MISMATCH_SUPERSEDED',
-                redactOnTerminal: true,
-                adminAuditEntry: makeAuditEntry('ignored', 'RESCHEDULE_UID_MISMATCH_SUPERSEDED'),
-                nowIso,
-                ...casGuard,
-              },
-              client
-            );
-            if (!ok) throw new CalIdCasConflictError();
-            return { ignored: true as const, conflict: false as const, reason: 'RESCHEDULE_UID_MISMATCH_SUPERSEDED', persistedJobs: null };
-          }
-          const ok = await updateCalIdEventOutcome(
-            eventId,
-            {
-              status: 'failed',
-              eventState: 'conflict',
-              matchedLeadId: authLead.id,
-              candidateLeadIds: [authLead.id],
-              reasonCode: 'RESCHEDULE_UID_CONFLICT',
-              errorDetails: 'RESCHEDULE_UID_CONFLICT: Reschedule event does not match current active booking UID; retained for review.',
-              manualReconciliation: true,
-              adminAuditEntry: makeAuditEntry('conflict', 'RESCHEDULE_UID_CONFLICT'),
-              nowIso,
-              ...casGuard,
-            },
-            client
-          );
-          if (!ok) throw new CalIdCasConflictError();
-          return { ignored: false as const, conflict: true as const, reason: 'RESCHEDULE_UID_CONFLICT', persistedJobs: null };
-        }
-      }
-
-      const routing = await resolveLeadBookingRouting(client, authLead, nowIso);
-      const appointmentStart = eventPayload.appointmentStart;
-      const previousStartIso = authLead.appointment_start_at
-        ? new Date(authLead.appointment_start_at).toISOString()
-        : null;
-      const isScheduleChanged =
-        isCalRescheduled &&
-        Boolean(appointmentStart) &&
-        previousStartIso !== appointmentStart;
-
-      await client.query(
-        `UPDATE leads
-         SET booking_status = 'booked',
-             cal_booking_uid = COALESCE(NULLIF($1::text, ''), cal_booking_uid),
-             booked_at = COALESCE(booked_at, $2::text),
-             appointment_start_at = COALESCE($3::timestamptz, appointment_start_at),
-             appointment_join_url = COALESCE(NULLIF($4::text, ''), appointment_join_url),
-             booking_cancelled_at = NULL,
-             booking_event_name = COALESCE(NULLIF($10::text, ''), booking_event_name),
-             assigned_downline_id = $5,
-             downline_slot = $6,
-             assignment_source = $7,
-             downline_counted = CASE WHEN $8::boolean THEN 1 ELSE downline_counted END,
-             reminder_24h_sent = CASE WHEN $11::boolean THEN FALSE ELSE reminder_24h_sent END,
-             reminder_1h_sent = CASE WHEN $11::boolean THEN FALSE ELSE reminder_1h_sent END
-         WHERE id = $9`,
-        [
-          eventPayload.bookingUid || '',
-          nowIso,
-          appointmentStart,
-          eventPayload.joinUrl || '',
-          routing.finalDownlineId,
-          routing.finalSlotNumber,
-          routing.finalSource,
-          routing.shouldIncrementCount,
-          authLead.id,
-          eventPayload.eventTitle,
-          isScheduleChanged,
-        ]
-      );
-      await updateLeadLastMeaningfulInteraction(
-        {
-          leadId: authLead.id,
-          eventAt: nowIso,
-          source: isCalRescheduled ? 'booking_rescheduled' : 'booking_created',
-        },
-        client
-      );
-
-      let persistedJobs: PersistedPostBookingJobs;
-      const meetingPlatform = deriveCalIdMeetingPlatform(
-        eventPayload.joinUrl || authLead.appointment_join_url
-      );
-      if (isScheduleChanged && appointmentStart) {
-        const reschedOut = await applyCalIdRescheduleInTxFn(
-          {
-            lead: authLead,
-            downlineId: routing.finalDownlineId,
-            calBookingUid: eventPayload.bookingUid || authLead.cal_booking_uid || null,
-            newStartUtc: appointmentStart,
-            newJoinUrl: bookingFallbackUrl,
-            meetingPlatform,
-            eventName: eventPayload.eventTitle,
-            skipLeadRowUpdate: true,
-          },
-          client,
-          {
-            checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
-            getNowMs: deps.getNowMs,
-            getEnv: deps.getEnv,
-          }
-        );
-        persistedJobs = reschedOut.persisted;
-      } else {
-        await cancelPendingLeadNudges(
-          authLead.id,
-          'booking_confirmed',
-          client,
-          leadPhoneKey,
-          { lockAlreadyHeld: true }
-        );
-        const bookingTimeLabel = appointmentStart
-          ? formatIstEventDateTime(appointmentStart)
-          : eventPayload.startRaw || 'Confirmed';
-        persistedJobs = await persistPostBookingJobsFn(
-          {
-            bookingType: 'cal_id',
-            lead: authLead,
-            downlineId: routing.finalDownlineId,
-            eventName: eventPayload.eventTitle,
-            eventStartUtc: appointmentStart,
-            fallbackTimeLabel: bookingTimeLabel,
-            leadJoinUrl: bookingFallbackUrl,
-            dlJoinUrl: bookingFallbackUrl,
-            meetingPlatform,
-            bookingRef: `CAL-${eventPayload.bookingUid || authLead.id}`,
-            bookingKeySuffix: `cal:${eventPayload.bookingUid || 'default'}`,
-          },
-          client,
-          {
-            checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
-            getNowMs: deps.getNowMs,
-            getEnv: deps.getEnv,
-            lockAlreadyHeld: true,
-          }
-        );
-      }
-
-      if (deps.onBeforeTxCommit) {
-        await deps.onBeforeTxCommit();
-      }
-
-      const matchReason = match.matchSource === 'booking_uid' ? 'MATCHED_BY_UID' : 'MATCHED_BY_PHONE';
-      const ok = await updateCalIdEventOutcome(
+    } catch (err) {
+      if (err instanceof CalIdCasConflictError) return staleConflictResult();
+      if (isUncertainSessionError(err)) throw err;
+      const isLock = isPgLockTimeoutError(err);
+      const reason = isLock ? 'TEMPORARY_LOCK_CONTENTION' : 'PROCESSING_ERROR';
+      const updated = await updateCalIdEventOutcome(
         eventId,
         {
-          status: 'processed',
-          eventState: 'processed',
-          matchedLeadId: authLead.id,
-          reasonCode: matchReason,
-          redactOnTerminal: true,
-          adminAuditEntry: makeAuditEntry('processed', matchReason),
+          status: 'failed',
+          eventState: 'failed_retryable',
+          reasonCode: reason,
+          errorDetails: (err as Error).message || 'Cal.id cancellation processing failed.',
+          manualReconciliation: false,
+          adminAuditEntry: makeAuditEntry('failed_retryable', reason),
           nowIso,
           ...casGuard,
         },
-        client
-      );
-      if (!ok) throw new CalIdCasConflictError();
-
-      return { ignored: false as const, conflict: false as const, reason: null, persistedJobs };
-    });
-
-    if (txOut.ignored) {
-      return {
-        httpStatus: 200,
-        responseBody: { ok: true, ignored: true, reason: txOut.reason || 'DELAYED_CREATE_AFTER_CANCEL', eventId },
-        outcome: 'ignored',
-        persistedJobs: null,
-      };
-    }
-
-    if (txOut.conflict) {
+        runnerLike
+      ).catch(() => false);
+      if (!updated) return staleConflictResult();
       return {
         httpStatus: 200,
         responseBody: {
           ok: true,
           accepted: true,
-          status: 'manual_reconciliation_required',
-          reason: txOut.reason,
+          status: 'pending_recovery',
+          retryable: true,
+          reason,
           eventId,
         },
-        outcome: 'conflict',
+        outcome: 'failed_retryable',
         persistedJobs: null,
       };
     }
-
-    return {
-      httpStatus: 200,
-      responseBody: { ok: true, eventId },
-      outcome: 'processed',
-      persistedJobs: txOut.persistedJobs,
-    };
-  } catch (err) {
-    if (err instanceof CalIdCasConflictError) {
-      return staleConflictResult();
-    }
-    if (isUncertainSessionError(err)) {
-      throw err;
-    }
-    const isLock = isPgLockTimeoutError(err);
-    const reason = isLock ? 'TEMPORARY_LOCK_CONTENTION' : 'PROCESSING_ERROR';
-    const updated = await updateCalIdEventOutcome(
-      eventId,
-      {
-        status: 'failed',
-        eventState: 'failed_retryable',
-        reasonCode: reason,
-        errorDetails: isLock
-          ? 'TEMPORARY_LOCK_CONTENTION: Retained durably for bounded recovery.'
-          : (err as Error).message || 'Cal.id event processing failed.',
-        manualReconciliation: false,
-        adminAuditEntry: makeAuditEntry('failed_retryable', reason),
-        nowIso,
-        ...casGuard,
-      },
-      runnerLike
-    ).catch(() => false);
-    if (!updated) return staleConflictResult();
-    return {
-      httpStatus: 200,
-      responseBody: {
-        ok: true,
-        accepted: true,
-        status: 'pending_recovery',
-        retryable: true,
-        reason,
-        eventId,
-      },
-      outcome: 'failed_retryable',
-      persistedJobs: null,
-    };
   }
+
+  return ignoreEvent('UNSUPPORTED_EVENT_TYPE', null);
 }
 
 export interface BookingRecoverySummary {
@@ -1840,11 +2608,22 @@ export async function recoverPendingBookingOperations(
         });
         if (!claimed) continue;
         summary.calEventsAttempted += 1;
-        const result = await processPersistedCalIdEvent(row.id, evPayload, {
+        const evWithReceipt: CalIdEventPayload = evPayload.receivedAtIso
+          ? evPayload
+          : {
+              ...evPayload,
+              receivedAtIso:
+                row.received_at instanceof Date
+                  ? row.received_at.toISOString()
+                  : typeof row.received_at === 'string' && row.received_at.trim()
+                    ? row.received_at.trim()
+                    : null,
+            };
+        const result = await processPersistedCalIdEvent(row.id, evWithReceipt, {
           queryFn: runner.query.bind(runner),
           withTransactionFn: runTx,
           cancelRunner: runner,
-          calIdFallbackUrl: deps.calIdFallbackUrl || 'https://cal.id/rajivmehta/bizopp-meeting',
+          calIdFallbackUrl: deps.calIdFallbackUrl || DEFAULT_CAL_ID_URL,
           checkDownlineTelegramEligible: deps.checkDownlineTelegramEligible,
           getNowMs,
           getEnv: deps.getEnv,

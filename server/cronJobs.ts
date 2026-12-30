@@ -1,4 +1,10 @@
 import {
+  DEFAULT_CAL_ID_URL,
+  INVALID_PHYSICAL_MEETING_CONFIG_CODE,
+  isOnlineVideoMeetingUrl,
+  resolvePhysicalMeetingConfig,
+} from './physicalMeeting.ts';
+import {
   computeCronRotationIndex,
   createCronExecutionBudget,
   getRotatedCronSections,
@@ -1033,7 +1039,7 @@ export async function runWhatsAppCronCycle(
   const appUrl = deps.getAppUrl ? deps.getAppUrl() : process.env.APP_URL;
   const calIdFallback = deps.getCalIdUrl
     ? deps.getCalIdUrl()
-    : 'https://cal.id/rajivmehta/bizopp-meeting';
+    : DEFAULT_CAL_ID_URL;
   const webinarFallback = deps.getWebinarUrl
     ? deps.getWebinarUrl()
     : 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto';
@@ -1698,7 +1704,29 @@ export async function runWhatsAppCronCycle(
       const startEpochSec = Math.floor(eventStartMs / 1000);
       const eventDate = formatIstEventDate(eventStartMs);
       const eventTime = formatIstEventTime(eventStartMs);
-      const joinUrl = booking.appointment_join_url || calIdFallback;
+      const isHistoricalOnlineBooking = isOnlineVideoMeetingUrl(booking.appointment_join_url);
+      let joinUrl = '';
+      let physicalConfig: ReturnType<typeof resolvePhysicalMeetingConfig> | null = null;
+      if (isHistoricalOnlineBooking) {
+        // Preserve pre-cutover online Cal.id bookings without rewriting DB records
+        // or silently converting them into in-person Ackruti Star venue reminders.
+        joinUrl = String(booking.appointment_join_url || '').trim();
+        console.info(
+          `[CronCalReminders] Preserving historical online Cal.id booking url for lead=${booking.id}; not converting to physical venue reminder.`
+        );
+      } else {
+        physicalConfig = resolvePhysicalMeetingConfig(getEnv(), {
+          calIdUrl: calIdFallback,
+        });
+        if (!physicalConfig.valid) {
+          console.error(
+            `[CronCalReminders] ${INVALID_PHYSICAL_MEETING_CONFIG_CODE} for lead=${booking.id}; skipping physical meeting reminder to avoid misleading details: ${physicalConfig.errors.join(' | ')}`
+          );
+          summary.blockedUnavailable += 1;
+          continue;
+        }
+        joinUrl = physicalConfig.mapsDirectionsUrl;
+      }
       let waBudgetDeferred = false;
 
       if (leadWaEligible) {
@@ -1901,12 +1929,22 @@ export async function runWhatsAppCronCycle(
                   downlineId: dl.id,
                   scheduledFor: plan.final60m.scheduledForUtc,
                   expiresAt: plan.final60m.expiresAtUtc,
-                  variables: {
-                    eventDate,
-                    eventTime,
-                    participantCount: '1',
-                    joinUrl,
-                  },
+                  variables: isHistoricalOnlineBooking
+                    ? {
+                        eventDate,
+                        eventTime,
+                        participantCount: '1',
+                        joinUrl,
+                      }
+                    : {
+                        eventDate,
+                        eventTime,
+                        participantCount: '1',
+                        joinUrl,
+                        bookingType: 'cal_id' as const,
+                        meetingFormat: physicalConfig!.formatLabel,
+                        venueAddress: physicalConfig!.venueAddress,
+                      },
                   metadata: {
                     bookingType: 'cal_id',
                     downlineId: dl.id,

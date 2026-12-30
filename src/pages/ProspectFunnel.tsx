@@ -1,14 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, CalendarPlus, Check, ExternalLink, Loader2, Volume2 } from 'lucide-react';
+import { ArrowRight, CalendarPlus, Check, Clock, ExternalLink, Loader2, MapPin, Phone, Volume2 } from 'lucide-react';
 import CalIdBooking from '../components/CalIdBooking';
 import YouTubePlayer, { type YouTubePlayerHandle } from '../components/YouTubePlayer';
 import {
   WHATSAPP_CONSENT_SOURCE,
   WHATSAPP_CONSENT_TEXT,
   WHATSAPP_CONSENT_VERSION,
+  buildCalIdBookingUrl,
   extractCalIdParams,
   getYouTubeVideoId,
   getOrCreateSessionId,
+  isSafeGoogleMapsUrl,
   type PublicFunnelConfig,
   sendTelemetryEvent,
   validateAndNormalizeIndianMobile,
@@ -23,6 +25,7 @@ interface ProspectFunnelProps {
 
 interface SubmittedLead {
   leadId?: number;
+  bookingAuthToken?: string;
   name: string;
   age: number;
   sex: string;
@@ -30,6 +33,14 @@ interface SubmittedLead {
   phone: string;
   email: string;
   ref: string;
+}
+
+interface CalBookingIntentState {
+  leadId: number;
+  bookingRef: string;
+  expiresAt: string;
+  calIdLink: string;
+  calIdUrl: string;
 }
 
 interface LeadContact {
@@ -208,6 +219,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const [videoLoadError, setVideoLoadError] = useState(false);
 
   const [bookingOption, setBookingOption] = useState<'one_on_one' | 'webinar'>('one_on_one');
+  const [calBookingIntent, setCalBookingIntent] = useState<CalBookingIntentState | null>(null);
+  const [calIntentLoading, setCalIntentLoading] = useState(false);
+  const [calIntentError, setCalIntentError] = useState('');
+  const [calIntentRetrySeq, setCalIntentRetrySeq] = useState(0);
   const [webinarOptions, setWebinarOptions] = useState<WebinarOptionItem[]>([]);
   const [webinarOptionsLoading, setWebinarOptionsLoading] = useState(false);
   const [webinarOptionsError, setWebinarOptionsError] = useState('');
@@ -231,6 +246,8 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
   const bookingClickSentRef = useRef(false);
 
   const { calLink: calIdLink, publicUrl: calIdPublicUrl } = extractCalIdParams(config.CAL_ID_URL);
+  const hasValidPhysicalCalConfig =
+    config.PHYSICAL_MEETING_CONFIG_VALID !== false && Boolean(config.CAL_ID_URL.trim());
   const videoId = getYouTubeVideoId(config.VIDEO_URL);
 
   useEffect(() => {
@@ -274,6 +291,123 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       setWebinarOptionsLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (step !== 3 || bookingOption !== 'one_on_one' || !hasValidPhysicalCalConfig || !submittedLead) {
+      return;
+    }
+    const leadId = submittedLead.leadId;
+    const bookingAuthToken = submittedLead.bookingAuthToken;
+    if (!leadId || !bookingAuthToken) {
+      setCalBookingIntent(null);
+      setCalIntentError('Unable to verify your registration session for secure booking. Please refresh and submit Step 1 again.');
+      return;
+    }
+
+    // Reuse valid in-memory intent for the exact same lead (prevents churn on tab switches).
+    if (
+      calBookingIntent &&
+      calBookingIntent.leadId === leadId &&
+      Date.parse(calBookingIntent.expiresAt) > Date.now() + 60_000
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const prepareIntent = async () => {
+      setCalIntentLoading(true);
+      setCalIntentError('');
+      try {
+        const res = await fetch('/api/cal-id/booking-intent', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${bookingAuthToken}`,
+          },
+          body: JSON.stringify({
+            session_id: sessionIdRef.current,
+            lead_id: leadId,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          booking_ref?: string;
+          expires_at?: string;
+          cal_id_link?: string;
+          cal_id_url?: string;
+          error?: string;
+        };
+        if (cancelled) return;
+        if (
+          !res.ok ||
+          !data.ok ||
+          typeof data.booking_ref !== 'string' ||
+          !/^cwf1_[0-9a-f]{32}$/.test(data.booking_ref) ||
+          typeof data.expires_at !== 'string'
+        ) {
+          setCalBookingIntent(null);
+          setCalIntentError(
+            data.error || 'Could not securely prepare your in-person booking scheduler. Please retry.'
+          );
+          return;
+        }
+        setCalBookingIntent({
+          leadId,
+          bookingRef: data.booking_ref,
+          expiresAt: data.expires_at,
+          calIdLink: data.cal_id_link || calIdLink,
+          calIdUrl: data.cal_id_url || calIdPublicUrl,
+        });
+      } catch {
+        if (!cancelled) {
+          setCalBookingIntent(null);
+          setCalIntentError(
+            'Network error while securely preparing your booking link. Please check your connection and retry.'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setCalIntentLoading(false);
+        }
+      }
+    };
+
+    void prepareIntent();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    step,
+    bookingOption,
+    hasValidPhysicalCalConfig,
+    submittedLead?.leadId,
+    submittedLead?.bookingAuthToken,
+    calIntentRetrySeq,
+  ]);
+
+  // Warn and clear an expired in-memory booking reference if Step 3 stays open past TTL
+  // (never silently rotates refs mid-checkout).
+  useEffect(() => {
+    if (!calBookingIntent || step !== 3 || bookingOption !== 'one_on_one') return;
+    const expiresMs = Date.parse(calBookingIntent.expiresAt);
+    if (!Number.isFinite(expiresMs)) return;
+    const delayMs = expiresMs - 60_000 - Date.now();
+    if (delayMs <= 0) {
+      setCalBookingIntent(null);
+      setCalIntentError(
+        'Your secure booking session expired. Please click Retry Secure Booking to generate a fresh link before confirming a slot.'
+      );
+      return;
+    }
+    const clampedMs = Math.min(delayMs, 2_147_483_647);
+    const timer = window.setTimeout(() => {
+      setCalBookingIntent(null);
+      setCalIntentError(
+        'Your secure booking session expired. Please click Retry Secure Booking to generate a fresh link before confirming a slot.'
+      );
+    }, clampedMs);
+    return () => window.clearTimeout(timer);
+  }, [calBookingIntent, step, bookingOption]);
 
   useEffect(() => {
     if (step !== 3) return;
@@ -423,6 +557,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     submitInFlightRef.current = true;
     setSubmitting(true);
     let createdLeadId: number | undefined;
+    let bookingAuthToken: string | undefined;
     let resolvedRef = urlContext.ref;
 
     try {
@@ -482,9 +617,13 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
         setFormError(serverError);
         return;
       } else {
-        let data: { lead_id?: unknown; ref?: unknown };
+        let data: { lead_id?: unknown; booking_auth_token?: unknown; ref?: unknown };
         try {
-          data = (await res.json()) as { lead_id?: unknown; ref?: unknown };
+          data = (await res.json()) as {
+            lead_id?: unknown;
+            booking_auth_token?: unknown;
+            ref?: unknown;
+          };
         } catch {
           setFormError(
             'Received an unexpected response while saving your registration. Your details are still here—please try again.'
@@ -499,6 +638,9 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
           return;
         }
         createdLeadId = rawLeadId;
+        if (typeof data.booking_auth_token === 'string' && data.booking_auth_token.trim()) {
+          bookingAuthToken = data.booking_auth_token.trim();
+        }
         if (typeof data.ref === 'string' && data.ref.trim()) {
           resolvedRef = data.ref.trim();
         }
@@ -513,8 +655,12 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
       setSubmitting(false);
     }
 
+    // Clear any stale booking intent before switching to the newly submitted lead.
+    setCalBookingIntent(null);
+    setCalIntentError('');
     setSubmittedLead({
       leadId: createdLeadId,
+      bookingAuthToken,
       name: cleanName,
       age: ageNum,
       sex: cleanSex,
@@ -602,16 +748,32 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
     return `Ref: ${submittedLead.ref} | Phone: ${submittedLead.phone} | ASL: ${submittedLead.age}/${submittedLead.sex}/${submittedLead.location}`;
   };
 
+  const normalizedCalPhone = submittedLead
+    ? validateAndNormalizeIndianMobile(submittedLead.phone).e164
+    : '';
+  const hasValidMapsUrl = isSafeGoogleMapsUrl(config.PHYSICAL_MEETING_MAPS_URL);
+  const physicalContactTel = config.PHYSICAL_MEETING_CONTACT_PHONE.replace(/[^\d+]/g, '');
+
+  const activeCalBookingRef =
+    submittedLead &&
+    calBookingIntent &&
+    calBookingIntent.leadId === submittedLead.leadId
+      ? calBookingIntent.bookingRef
+      : '';
+  const activeCalIdLink =
+    activeCalBookingRef && calBookingIntent ? calBookingIntent.calIdLink : calIdLink;
+  const activeCalIdPublicUrl =
+    activeCalBookingRef && calBookingIntent ? calBookingIntent.calIdUrl : calIdPublicUrl;
+
   const buildCalIdUrl = () => {
-    if (!submittedLead) return calIdPublicUrl;
-    const notes = buildCalNotes();
-    const sep = calIdPublicUrl.includes('?') ? '&' : '?';
-    const qs = new URLSearchParams({
+    if (!submittedLead || !activeCalBookingRef) return '';
+    return buildCalIdBookingUrl(activeCalIdPublicUrl, {
       name: submittedLead.name,
       email: submittedLead.email,
-      notes,
+      phone: submittedLead.phone,
+      notes: buildCalNotes(),
+      bookingRef: activeCalBookingRef,
     });
-    return `${calIdPublicUrl}${sep}${qs.toString()}`;
   };
 
   const handleBookingClick = () => {
@@ -755,7 +917,7 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
             </ol>
 
             <div className="pt-4 border-t border-[var(--color-border-hairline)] text-sm text-[var(--color-text-muted)] flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>Personal 1-on-1 meeting via Cal ID</span>
+              <span>In-person {config.PHYSICAL_MEETING_EVENT_NAME} (Mumbai)</span>
               <span aria-hidden="true" className="text-[var(--color-border-input)]">·</span>
               <span>Zero registration fee</span>
             </div>
@@ -1197,10 +1359,10 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                     Option 1 · I am in Mumbai
                   </p>
                   <p className="text-sm sm:text-base font-bold text-[var(--color-text-primary)]">
-                    Book a Personal 1-on-1 Call
+                    Book an In-Person {config.PHYSICAL_MEETING_EVENT_NAME}
                   </p>
                   <p className="mt-1 text-xs text-[var(--color-text-secondary)]">
-                    Meet 1-on-1 with Rajiv Mehta via Cal ID.
+                    {config.PHYSICAL_MEETING_FORMAT} · {config.PHYSICAL_MEETING_DURATION_MINUTES} min discussion with Rajiv Mehta in Andheri East, Mumbai.
                   </p>
                 </button>
 
@@ -1237,36 +1399,134 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <p className="text-xs font-bold uppercase tracking-[0.08em] text-[var(--color-accent-teal)]">
-                        Option 1 · Cal ID
+                        Option 1 · {config.PHYSICAL_MEETING_FORMAT} · Cal ID
                       </p>
                       <h3 className="text-base sm:text-lg font-bold text-[var(--color-text-primary)]">
-                        Book a Personal 1-on-1 Call
+                        {config.PHYSICAL_MEETING_EVENT_NAME}
                       </h3>
                     </div>
-                    <a
-                      href={buildCalIdUrl()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={handleBookingClick}
-                      className="inline-flex items-center gap-1 text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-text-primary)] hover:text-[var(--color-accent-teal)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
-                    >
-                      <span>Open Cal ID link</span>
-                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    </a>
+                    {hasValidPhysicalCalConfig && activeCalBookingRef && (
+                      <a
+                        href={buildCalIdUrl()}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        referrerPolicy="no-referrer"
+                        onClick={handleBookingClick}
+                        className="inline-flex items-center gap-1 text-xs font-bold uppercase tracking-[0.06em] text-[var(--color-text-primary)] hover:text-[var(--color-accent-teal)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
+                      >
+                        <span>Open Cal ID link</span>
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      </a>
+                    )}
                   </div>
 
-                  {config.CAL_EMBED_MODE === 'inline' ? (
+                  {/* In-person venue & directions details */}
+                  <div className="rounded-none border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] p-3.5 sm:p-4 space-y-2.5 text-xs text-[var(--color-text-secondary)]">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[var(--color-text-primary)] font-semibold">
+                      <span className="inline-flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-[var(--color-accent-teal)] shrink-0" />
+                        <span>{config.PHYSICAL_MEETING_FORMAT} business discussion</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-[var(--color-accent-teal)] shrink-0" />
+                        <span>
+                          {config.PHYSICAL_MEETING_DURATION_MINUTES} minutes · {config.PHYSICAL_MEETING_TIMEZONE} (IST)
+                        </span>
+                      </span>
+                    </div>
+                    {config.PHYSICAL_MEETING_VENUE && (
+                      <p className="leading-relaxed">
+                        <span className="font-semibold text-[var(--color-text-primary)]">Venue:</span>{' '}
+                        {config.PHYSICAL_MEETING_VENUE}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-0.5">
+                      {hasValidMapsUrl && (
+                        <a
+                          href={config.PHYSICAL_MEETING_MAPS_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          referrerPolicy="no-referrer"
+                          className="inline-flex items-center gap-1.5 font-bold uppercase tracking-[0.06em] text-[var(--color-accent-teal)] hover:text-[var(--color-brand-black)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2"
+                        >
+                          <MapPin className="w-3.5 h-3.5 shrink-0" />
+                          <span>Open Google Maps Directions</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      )}
+                      {config.PHYSICAL_MEETING_CONTACT_PHONE && physicalContactTel && (
+                        <a
+                          href={`tel:${physicalContactTel}`}
+                          className="inline-flex items-center gap-1.5 font-semibold text-[var(--color-text-primary)] hover:text-[var(--color-accent-teal)] focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2"
+                        >
+                          <Phone className="w-3.5 h-3.5 text-[var(--color-accent-teal)] shrink-0" />
+                          <span>Assistance: {config.PHYSICAL_MEETING_CONTACT_PHONE}</span>
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  {!hasValidPhysicalCalConfig ? (
+                    <div className="rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-canvas)] p-4 text-xs text-[var(--color-text-secondary)] space-y-1.5">
+                      <p className="font-semibold text-[var(--color-text-primary)]">
+                        In-person booking scheduler is temporarily unavailable
+                      </p>
+                      <p>
+                        Please call {config.PHYSICAL_MEETING_CONTACT_PHONE || 'our office'} for
+                        assistance scheduling your briefing at the venue.
+                      </p>
+                    </div>
+                  ) : calIntentLoading ? (
+                    <div
+                      className="rounded-none border border-[var(--color-border-hairline)] bg-[var(--color-bg-canvas)] p-6 flex items-center justify-center gap-2.5 text-xs text-[var(--color-text-secondary)]"
+                      aria-live="polite"
+                    >
+                      <Loader2 className="w-4 h-4 animate-spin text-[var(--color-brand-black)] shrink-0" />
+                      <span>Preparing your secure in-person booking link…</span>
+                    </div>
+                  ) : calIntentError || !activeCalBookingRef ? (
+                    <div
+                      role="alert"
+                      className="rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-canvas)] p-4 text-xs text-[var(--color-text-secondary)] space-y-3"
+                    >
+                      <div className="space-y-1">
+                        <p className="font-semibold text-[var(--color-text-primary)]">
+                          Could not prepare your secure booking scheduler
+                        </p>
+                        <p>
+                          {calIntentError ||
+                            'Secure booking verification is required before loading the calendar. Please try again.'}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-4">
+                        <button
+                          type="button"
+                          onClick={() => setCalIntentRetrySeq((n) => n + 1)}
+                          className="min-h-[38px] px-4 py-2 rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] text-xs font-bold uppercase tracking-[0.08em] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 cursor-pointer"
+                        >
+                          Retry Secure Booking
+                        </button>
+                        {config.PHYSICAL_MEETING_CONTACT_PHONE && (
+                          <span>
+                            Or call {config.PHYSICAL_MEETING_CONTACT_PHONE} for assistance.
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ) : config.CAL_EMBED_MODE === 'inline' ? (
                     <div className="space-y-2.5">
                       <div className="rounded-none border border-[var(--color-border-hairline)] bg-[var(--color-bg-surface)] p-1 sm:p-2 overflow-hidden">
                         <CalIdBooking
-                          key={calIdLink}
-                          calLink={calIdLink}
+                          key={`${activeCalIdLink}:${activeCalBookingRef}`}
+                          calLink={activeCalIdLink}
                           height={640}
                           theme="light"
                           brandColor="#111111"
                           name={submittedLead.name}
                           email={submittedLead.email}
+                          phone={normalizedCalPhone || undefined}
                           notes={buildCalNotes()}
+                          bookingRef={activeCalBookingRef}
                           onInteraction={handleBookingClick}
                         />
                       </div>
@@ -1277,10 +1537,11 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                             href={buildCalIdUrl()}
                             target="_blank"
                             rel="noopener noreferrer"
+                            referrerPolicy="no-referrer"
                             onClick={handleBookingClick}
                             className="font-mono text-[var(--color-accent-teal)] hover:underline break-all"
                           >
-                            {calIdPublicUrl}
+                            {activeCalIdPublicUrl}
                           </a>
                         </span>
                       </p>
@@ -1291,14 +1552,15 @@ export default function ProspectFunnel({ config, urlContext }: ProspectFunnelPro
                         href={buildCalIdUrl()}
                         target="_blank"
                         rel="noopener noreferrer"
+                        referrerPolicy="no-referrer"
                         onClick={handleBookingClick}
                         className="w-full min-h-[52px] px-6 py-[0.9375rem] rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] font-bold text-sm uppercase tracking-[0.1em] flex items-center justify-center gap-2 transition-[background-color,color,border-color] duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
                       >
-                        <span>Book Personal 1-on-1 Meeting</span>
+                        <span>Book In-Person Briefing</span>
                         <ArrowRight className="w-4 h-4 shrink-0" />
                       </a>
                       <p className="text-xs text-center text-[var(--color-text-muted)]">
-                        Opens the live Cal ID booking page ({calIdPublicUrl}) in a new tab.
+                        Opens the Cal ID in-person booking page ({activeCalIdPublicUrl}) in a new tab.
                       </p>
                     </div>
                   )}

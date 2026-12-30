@@ -404,6 +404,50 @@ export async function initDb(): Promise<void> {
         UNIQUE(provider, delivery_id)
       );
 
+      CREATE TABLE IF NOT EXISTS cal_id_booking_intents (
+        id SERIAL PRIMARY KEY,
+        ref_hash TEXT NOT NULL UNIQUE CHECK (ref_hash ~ '^[0-9a-f]{64}$'),
+        ref_hint TEXT NOT NULL,
+        lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        phone_key TEXT NOT NULL,
+        assigned_downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
+        sponsor_id TEXT DEFAULT NULL,
+        cal_event_link TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'consumed', 'revoked', 'expired')),
+        consumed_booking_uid TEXT DEFAULT NULL,
+        consumed_booking_id BIGINT DEFAULT NULL,
+        consumed_at TIMESTAMPTZ DEFAULT NULL,
+        revoked_at TIMESTAMPTZ DEFAULT NULL,
+        revoke_reason TEXT DEFAULT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS cal_id_bookings (
+        id SERIAL PRIMARY KEY,
+        booking_uid TEXT NOT NULL UNIQUE,
+        cal_booking_id BIGINT DEFAULT NULL,
+        lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+        intent_id INTEGER REFERENCES cal_id_booking_intents(id) ON DELETE SET NULL,
+        ref_hash TEXT DEFAULT NULL CHECK (ref_hash IS NULL OR ref_hash ~ '^[0-9a-f]{64}$'),
+        phone_key TEXT NOT NULL,
+        assigned_downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
+        sponsor_id TEXT DEFAULT NULL,
+        cal_event_link TEXT DEFAULT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'cancelled')),
+        root_booking_uid TEXT NOT NULL,
+        supersedes_booking_uid TEXT DEFAULT NULL,
+        superseded_by_booking_uid TEXT DEFAULT NULL,
+        appointment_start_at TIMESTAMPTZ DEFAULT NULL,
+        appointment_end_at TIMESTAMPTZ DEFAULT NULL,
+        cancelled_at TIMESTAMPTZ DEFAULT NULL,
+        superseded_at TIMESTAMPTZ DEFAULT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
 ${TELEGRAM_STAGE1_TABLES_SQL}
     `);
 
@@ -531,6 +575,15 @@ ${TELEGRAM_STAGE1_TABLES_SQL}
       CREATE INDEX IF NOT EXISTS idx_leads_nudge_eligible ON leads(booking_status, nudge_stage_sent, nudge_cancelled_at);
       CREATE INDEX IF NOT EXISTS idx_webinar_registrations_status_start ON webinar_registrations(status, webinar_start_utc);
       CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received ON webhook_events(status, received_at);
+      CREATE INDEX IF NOT EXISTS idx_cal_id_intents_lead_status ON cal_id_booking_intents(lead_id, status, expires_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_cal_id_intents_phone_key ON cal_id_booking_intents(phone_key);
+      CREATE INDEX IF NOT EXISTS idx_cal_id_intents_active_expires ON cal_id_booking_intents(expires_at) WHERE status = 'active';
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_cal_id_intents_consumed_uid ON cal_id_booking_intents(consumed_booking_uid) WHERE consumed_booking_uid IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_cal_id_bookings_lead_status ON cal_id_bookings(lead_id, status);
+      CREATE INDEX IF NOT EXISTS idx_cal_id_bookings_root_uid ON cal_id_bookings(root_booking_uid);
+      CREATE INDEX IF NOT EXISTS idx_cal_id_bookings_supersedes ON cal_id_bookings(supersedes_booking_uid) WHERE supersedes_booking_uid IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_cal_id_bookings_phone_key ON cal_id_bookings(phone_key);
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_cal_id_bookings_active_lead ON cal_id_bookings(lead_id) WHERE status = 'active';
 ${TELEGRAM_STAGE1_CONSTRAINTS_AND_TRIGGER_SQL}
     `);
 
@@ -553,7 +606,116 @@ ${TELEGRAM_STAGE1_CONSTRAINTS_AND_TRIGGER_SQL}
        VALUES ('assignment_mode', 'round_robin')
        ON CONFLICT (key) DO NOTHING`
     );
+
+    await verifyCalIdCorrelationSchema(client);
   });
+}
+
+/**
+ * Read-only startup verification ensuring Option C1 correlation tables,
+ * required columns, CHECK constraints, and critical partial unique indexes
+ * actually exist and are valid (CREATE ... IF NOT EXISTS alone does not catch
+ * drifted, invalid, or partially created schemas).
+ */
+export async function verifyCalIdCorrelationSchema(client: QueryRunner): Promise<void> {
+  const requiredColumns: Record<string, string[]> = {
+    cal_id_booking_intents: [
+      'ref_hash',
+      'ref_hint',
+      'lead_id',
+      'session_id',
+      'phone_key',
+      'cal_event_link',
+      'status',
+      'consumed_booking_uid',
+      'expires_at',
+    ],
+    cal_id_bookings: [
+      'booking_uid',
+      'cal_booking_id',
+      'lead_id',
+      'intent_id',
+      'ref_hash',
+      'phone_key',
+      'status',
+      'root_booking_uid',
+      'supersedes_booking_uid',
+      'superseded_by_booking_uid',
+      'appointment_start_at',
+      'appointment_end_at',
+      'cancelled_at',
+    ],
+  };
+
+  const colsRes = await client.query<{ table_name: string; column_name: string }>(
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = ANY($1::text[])`,
+    [Object.keys(requiredColumns)]
+  );
+  const foundCols = new Set(colsRes.rows.map((r) => `${r.table_name}.${r.column_name}`));
+  for (const [table, cols] of Object.entries(requiredColumns)) {
+    for (const col of cols) {
+      if (!foundCols.has(`${table}.${col}`)) {
+        throw new Error(
+          `[SchemaCheck] Option C1 schema incompatible: missing required column ${table}.${col}.`
+        );
+      }
+    }
+  }
+
+  const requiredIndexes = [
+    'uq_cal_id_intents_consumed_uid',
+    'uq_cal_id_bookings_active_lead',
+  ];
+  const idxRes = await client.query<{ indexname: string; indisvalid: boolean }>(
+    `SELECT c.relname AS indexname, i.indisvalid
+     FROM pg_index i
+     JOIN pg_class c ON c.oid = i.indexrelid
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = current_schema()
+       AND c.relname = ANY($1::text[])`,
+    [requiredIndexes]
+  );
+  const idxMap = new Map(idxRes.rows.map((r) => [r.indexname, r.indisvalid]));
+  for (const idxName of requiredIndexes) {
+    if (!idxMap.has(idxName)) {
+      throw new Error(
+        `[SchemaCheck] Option C1 schema incompatible: missing required unique index ${idxName}.`
+      );
+    }
+    if (idxMap.get(idxName) !== true) {
+      throw new Error(
+        `[SchemaCheck] Option C1 schema incompatible: required unique index ${idxName} is INVALID.`
+      );
+    }
+  }
+
+  const requiredChecks: Array<{ table: string; pattern: RegExp; label: string }> = [
+    { table: 'cal_id_booking_intents', pattern: /ref_hash/i, label: 'ref_hash CHECK' },
+    { table: 'cal_id_booking_intents', pattern: /status/i, label: 'status CHECK' },
+    { table: 'cal_id_bookings', pattern: /ref_hash/i, label: 'ref_hash CHECK' },
+    { table: 'cal_id_bookings', pattern: /status/i, label: 'status CHECK' },
+  ];
+  const chkRes = await client.query<{ table_name: string; def: string }>(
+    `SELECT rel.relname AS table_name, pg_get_constraintdef(con.oid) AS def
+     FROM pg_constraint con
+     JOIN pg_class rel ON rel.oid = con.conrelid
+     JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+     WHERE nsp.nspname = current_schema()
+       AND con.contype = 'c'
+       AND rel.relname = ANY($1::text[])`,
+    [['cal_id_booking_intents', 'cal_id_bookings']]
+  );
+  for (const req of requiredChecks) {
+    const ok = chkRes.rows.some((r) => r.table_name === req.table && req.pattern.test(r.def));
+    if (!ok) {
+      throw new Error(
+        `[SchemaCheck] Option C1 schema incompatible: missing ${req.label} constraint on ${req.table}.`
+      );
+    }
+  }
 }
 
 // --- Domain Validators & Classifiers ---

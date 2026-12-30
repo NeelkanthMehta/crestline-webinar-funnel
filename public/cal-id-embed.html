@@ -3,7 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Cal ID Personal Meeting Scheduler</title>
+    <meta name="referrer" content="no-referrer" />
+    <title>Cal ID Business Opportunity Briefing Scheduler</title>
     <style>
       html,
       body {
@@ -24,13 +25,14 @@
       (function () {
         var ORIGIN = 'https://cal.id';
         var SCRIPT = ORIGIN + '/embed.js';
-        var params = new URLSearchParams(window.location.search);
+        var rawHash = window.location.hash ? window.location.hash.slice(1) : '';
+        var params = new URLSearchParams(rawHash || window.location.search);
 
         var embedId = (params.get('embedId') || '').trim().slice(0, 64);
         var rawLink = (params.get('calLink') || '').trim().replace(/^\/+|\/+$/g, '');
         var calLink = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(rawLink)
           ? rawLink
-          : 'rajivmehta/bizopp-meeting';
+          : 'rajivmehta/bopp-meeting';
 
         var rawHeight = parseInt(params.get('height') || '640', 10);
         var height = Number.isFinite(rawHeight)
@@ -48,7 +50,10 @@
 
         var name = (params.get('name') || '').trim().slice(0, 120);
         var email = (params.get('email') || '').trim().slice(0, 180);
+        var phone = (params.get('phone') || '').trim().slice(0, 32);
         var notes = (params.get('notes') || '').trim().slice(0, 500);
+        var rawBookingRef = (params.get('cwf_booking_ref') || '').trim();
+        var bookingRef = /^cwf1_[0-9a-f]{32}$/.test(rawBookingRef) ? rawBookingRef : '';
 
         var host = document.getElementById('cal-id-host');
         if (host) {
@@ -102,11 +107,13 @@
               calLink: calLink,
               height: height,
             };
-            if (name || email || notes) {
+            if (name || email || phone || notes || bookingRef) {
               inlineOptions.config = {};
               if (name) inlineOptions.config.name = name;
               if (email) inlineOptions.config.email = email;
+              if (phone) inlineOptions.config.phone = phone;
               if (notes) inlineOptions.config.notes = notes;
+              if (bookingRef) inlineOptions.config.cwf_booking_ref = bookingRef;
             }
 
             Cal('inline', inlineOptions);

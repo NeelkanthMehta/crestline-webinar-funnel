@@ -1024,8 +1024,8 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     assert.equal(directLeadRes.status, 201);
     db.leads[1].created_at = new Date(startMs).toISOString();
 
-    // 3. Cal ID booking confirmation (Lead + DL) for 19 Dec 2026 9:30 PM IST (D = 1)
-    const calJoinUrl = 'https://cal.id/rajivmehta/bizopp-meeting?booking=cal_uid_reg_1';
+    // 3. Cal ID physical meeting booking confirmation (Lead + DL) for 19 Dec 2026 9:30 PM IST (D = 1)
+    const calJoinUrl = 'https://cal.id/rajivmehta/bopp-meeting?booking=cal_uid_reg_1';
     const calStartIso = '2026-12-19T16:00:00.000Z'; // 19 Dec 9:30 PM IST
     const calRes = await fetch(`${baseUrl}/api/webhooks/cal-id`, {
       method: 'POST',
@@ -1048,7 +1048,10 @@ describe('WANotifier End-to-End Business & Admin Regression Suite', () => {
     const calDlConfirm = telegramDispatches.find(
       (d) => d.workflow === 'crestline_booking_confirmation_dl'
     )!;
-    assert.equal((calLeadConfirm.body.variables as Record<string, string>).joinUrl, calJoinUrl);
+    assert.equal(
+      (calLeadConfirm.body.variables as Record<string, string>).joinUrl,
+      'https://maps.app.goo.gl/b7kVRnkPn9yf2oWq5'
+    );
     assert.equal(calDlConfirm.downlineId, 2);
     assert.equal(wanotifierDispatches.some((d) => d.body.workflow === 'crestline_booking_confirmation_dl'), false);
 

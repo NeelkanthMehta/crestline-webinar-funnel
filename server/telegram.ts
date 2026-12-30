@@ -28,6 +28,11 @@ import {
 } from './dlTelegramWorkflows.ts';
 import type { TelegramSendRequest } from './notificationJobs.ts';
 import {
+  PHYSICAL_MEETING_EVENT_NAME,
+  PHYSICAL_MEETING_FORMAT_LABEL,
+  sanitizeGoogleMapsDirectionsUrl,
+} from './physicalMeeting.ts';
+import {
   getTelegramServerSecrets,
   redactTelegramSecrets,
   validateTelegramConfig,
@@ -676,6 +681,46 @@ export function formatDownlineTelegramMessage<W extends DownlineTelegramWorkflow
       const sponsorLabel = String(v.sponsorName || '').trim() || 'Unassigned';
       const dateLabel = String(v.eventDate || '').trim() || 'Date to be confirmed';
       const timeLabel = String(v.eventTime || '').trim() || 'Time to be confirmed';
+      const formatLabel = String(v.meetingFormat || '').trim() || PHYSICAL_MEETING_FORMAT_LABEL;
+      const venueLabel = String(v.venueAddress || '').trim();
+      const safeMapsUrl = sanitizeGoogleMapsDirectionsUrl(v.directionsUrl);
+      const isPhysical = Boolean(venueLabel || safeMapsUrl || /^in-person$/i.test(formatLabel));
+      const eventLabel = String(v.eventName || '').trim() || PHYSICAL_MEETING_EVENT_NAME;
+
+      if (isPhysical) {
+        const lines = [
+          '📅 <b>New One-to-One Meeting Scheduled</b>',
+          '',
+          `👤 <b>Prospect:</b> ${escapeTelegramHtml(String(v.participantName).trim())}`,
+          `📱 <b>Contact:</b> ${escapeTelegramHtml(String(v.participantMobile).trim())}`,
+          `🤝 <b>Sponsor:</b> ${escapeTelegramHtml(sponsorLabel)}`,
+          `📆 <b>Date:</b> ${escapeTelegramHtml(dateLabel)}`,
+          `🕒 <b>Time:</b> ${escapeTelegramHtml(timeLabel)}`,
+          `📍 <b>Format:</b> ${escapeTelegramHtml(formatLabel)}`,
+        ];
+        if (venueLabel) {
+          lines.push(`🏢 <b>Venue:</b> ${escapeTelegramHtml(venueLabel)}`);
+        }
+        if (safeMapsUrl) {
+          lines.push(`🗺️ <b>Directions:</b> ${escapeTelegramHtml(safeMapsUrl)}`);
+        }
+        lines.push(
+          '',
+          `The prospect has successfully scheduled an in-person ${escapeTelegramHtml(eventLabel)}.`
+        );
+        return {
+          text: enforceTelegramMessageLimit(lines.join('\n')),
+          parseMode: 'HTML',
+          ...(safeMapsUrl
+            ? {
+                replyMarkup: {
+                  inline_keyboard: [[{ text: 'Open Google Maps', url: safeMapsUrl }]],
+                },
+              }
+            : {}),
+        };
+      }
+
       const platformLabel = String(v.meetingPlatform || '').trim() || 'To be confirmed';
       const text = [
         '📅 <b>New One-to-One Meeting Scheduled</b>',
@@ -736,6 +781,44 @@ export function formatDownlineTelegramMessage<W extends DownlineTelegramWorkflow
   }
 
   const v = variables as DownlineTelegramWorkflowVariablesMap['crestline_reminder_final_dl'];
+  const isPhysicalMeeting =
+    v.bookingType === 'cal_id' ||
+    /^in-person$/i.test(String(v.meetingFormat || '').trim()) ||
+    Boolean(String(v.venueAddress || '').trim());
+
+  if (isPhysicalMeeting) {
+    const safeMapsUrl = sanitizeGoogleMapsDirectionsUrl(v.joinUrl);
+    const formatLabel = String(v.meetingFormat || '').trim() || PHYSICAL_MEETING_FORMAT_LABEL;
+    const venueLabel = String(v.venueAddress || '').trim();
+    const lines = [
+      '<b>Upcoming In-Person Meeting Reminder (T-60 Min)</b>',
+      '',
+      `<b>Date:</b> ${escapeTelegramHtml(String(v.eventDate).trim())}`,
+      `<b>Time:</b> ${escapeTelegramHtml(String(v.eventTime).trim())}`,
+      `<b>Format:</b> ${escapeTelegramHtml(formatLabel)}`,
+    ];
+    if (venueLabel) {
+      lines.push(`<b>Venue:</b> ${escapeTelegramHtml(venueLabel)}`);
+    }
+    lines.push(`<b>Confirmed Participants:</b> ${escapeTelegramHtml(String(v.participantCount).trim())}`);
+    if (safeMapsUrl) {
+      lines.push(`<b>Directions:</b> ${escapeTelegramHtml(safeMapsUrl)}`);
+    }
+    lines.push('', 'Please be ready at the venue a few minutes early.');
+
+    return {
+      text: enforceTelegramMessageLimit(lines.join('\n')),
+      parseMode: 'HTML',
+      ...(safeMapsUrl
+        ? {
+            replyMarkup: {
+              inline_keyboard: [[{ text: 'Open Google Maps', url: safeMapsUrl }]],
+            },
+          }
+        : {}),
+    };
+  }
+
   const safeUrl = sanitizeSafeHttpLink(v.joinUrl);
   const lines = [
     '<b>Upcoming Session Reminder (T-60 Min)</b>',

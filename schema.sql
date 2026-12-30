@@ -261,6 +261,51 @@ CREATE TABLE IF NOT EXISTS webhook_events (
   UNIQUE(provider, delivery_id)
 );
 
+-- Secure Cal.id Option C1 Booking Correlation (Additive, Non-Destructive)
+CREATE TABLE IF NOT EXISTS cal_id_booking_intents (
+  id SERIAL PRIMARY KEY,
+  ref_hash TEXT NOT NULL UNIQUE CHECK (ref_hash ~ '^[0-9a-f]{64}$'),
+  ref_hint TEXT NOT NULL,
+  lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  phone_key TEXT NOT NULL,
+  assigned_downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
+  sponsor_id TEXT DEFAULT NULL,
+  cal_event_link TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'consumed', 'revoked', 'expired')),
+  consumed_booking_uid TEXT DEFAULT NULL,
+  consumed_booking_id BIGINT DEFAULT NULL,
+  consumed_at TIMESTAMPTZ DEFAULT NULL,
+  revoked_at TIMESTAMPTZ DEFAULT NULL,
+  revoke_reason TEXT DEFAULT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS cal_id_bookings (
+  id SERIAL PRIMARY KEY,
+  booking_uid TEXT NOT NULL UNIQUE,
+  cal_booking_id BIGINT DEFAULT NULL,
+  lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+  intent_id INTEGER REFERENCES cal_id_booking_intents(id) ON DELETE SET NULL,
+  ref_hash TEXT DEFAULT NULL CHECK (ref_hash IS NULL OR ref_hash ~ '^[0-9a-f]{64}$'),
+  phone_key TEXT NOT NULL,
+  assigned_downline_id INTEGER REFERENCES downlines(id) ON DELETE SET NULL,
+  sponsor_id TEXT DEFAULT NULL,
+  cal_event_link TEXT DEFAULT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'cancelled')),
+  root_booking_uid TEXT NOT NULL,
+  supersedes_booking_uid TEXT DEFAULT NULL,
+  superseded_by_booking_uid TEXT DEFAULT NULL,
+  appointment_start_at TIMESTAMPTZ DEFAULT NULL,
+  appointment_end_at TIMESTAMPTZ DEFAULT NULL,
+  cancelled_at TIMESTAMPTZ DEFAULT NULL,
+  superseded_at TIMESTAMPTZ DEFAULT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Downline Leader (DL) Telegram Bot Foundation (Phase 3 Stage 1)
 CREATE TABLE IF NOT EXISTS dl_telegram_verification_tokens (
   id SERIAL PRIMARY KEY,
@@ -374,6 +419,15 @@ CREATE INDEX IF NOT EXISTS idx_whatsapp_message_logs_phone_workflow_ist_date ON 
 CREATE INDEX IF NOT EXISTS idx_leads_nudge_eligible ON leads(booking_status, nudge_stage_sent, nudge_cancelled_at);
 CREATE INDEX IF NOT EXISTS idx_webinar_registrations_status_start ON webinar_registrations(status, webinar_start_utc);
 CREATE INDEX IF NOT EXISTS idx_webhook_events_status_received ON webhook_events(status, received_at);
+CREATE INDEX IF NOT EXISTS idx_cal_id_intents_lead_status ON cal_id_booking_intents(lead_id, status, expires_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cal_id_intents_phone_key ON cal_id_booking_intents(phone_key);
+CREATE INDEX IF NOT EXISTS idx_cal_id_intents_active_expires ON cal_id_booking_intents(expires_at) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cal_id_intents_consumed_uid ON cal_id_booking_intents(consumed_booking_uid) WHERE consumed_booking_uid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cal_id_bookings_lead_status ON cal_id_bookings(lead_id, status);
+CREATE INDEX IF NOT EXISTS idx_cal_id_bookings_root_uid ON cal_id_bookings(root_booking_uid);
+CREATE INDEX IF NOT EXISTS idx_cal_id_bookings_supersedes ON cal_id_bookings(supersedes_booking_uid) WHERE supersedes_booking_uid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cal_id_bookings_phone_key ON cal_id_bookings(phone_key);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cal_id_bookings_active_lead ON cal_id_bookings(lead_id) WHERE status = 'active';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_dl_telegram_accounts_active_downline ON dl_telegram_accounts(downline_id) WHERE status <> 'unbound';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_dl_telegram_accounts_active_user ON dl_telegram_accounts(telegram_user_id) WHERE status <> 'unbound';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_dl_telegram_accounts_active_chat ON dl_telegram_accounts(telegram_chat_id) WHERE status <> 'unbound';

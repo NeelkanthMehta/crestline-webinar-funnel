@@ -4,6 +4,10 @@ import express, { type NextFunction, type Request, type RequestHandler, type Res
 import fs from 'fs';
 import path from 'path';
 import { safeHttpUrl } from './server/webhookUtils.ts';
+import {
+  isValidCalIdBookingUrl,
+  resolvePhysicalMeetingConfig,
+} from './server/physicalMeeting.ts';
 import { createCronRunHandler } from './server/cronEndpoint.ts';
 import {
   deriveWhatsAppDeliveryStages,
@@ -15,6 +19,7 @@ import {
   createBookingReconciliationResolveHandler,
 } from './server/bookingAdmin.ts';
 import {
+  createCalIdBookingIntentHandler,
   createCalIdWebhookHandler,
   createLegacyWebinarRegisterHandler,
   formatBookingReminderTime as formatReminderTime,
@@ -111,16 +116,24 @@ async function getPublicFunnelConfig(runner?: QueryRunner) {
   const unlockAtPercent = Number.isFinite(unlockRaw)
     ? Math.max(1, Math.min(100, unlockRaw))
     : 90;
+  const physical = resolvePhysicalMeetingConfig(process.env, {
+    calIdUrl: saved.cal_id_url || process.env.FUNNEL_CAL_ID_URL,
+  });
 
   return {
     VIDEO_URL: safeHttpUrl(
       saved.video_url || process.env.FUNNEL_VIDEO_URL,
       'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz'
     ),
-    CAL_ID_URL: safeHttpUrl(
-      saved.cal_id_url || process.env.FUNNEL_CAL_ID_URL,
-      'https://cal.id/rajivmehta/bizopp-meeting'
-    ),
+    CAL_ID_URL: physical.calIdUrl,
+    PHYSICAL_MEETING_EVENT_NAME: physical.eventName,
+    PHYSICAL_MEETING_DURATION_MINUTES: physical.durationMinutes,
+    PHYSICAL_MEETING_FORMAT: physical.formatLabel,
+    PHYSICAL_MEETING_TIMEZONE: physical.timezone,
+    PHYSICAL_MEETING_CONTACT_PHONE: physical.contactPhone,
+    PHYSICAL_MEETING_VENUE: physical.venueAddress,
+    PHYSICAL_MEETING_MAPS_URL: physical.mapsDirectionsUrl,
+    PHYSICAL_MEETING_CONFIG_VALID: physical.valid,
     WEBINAR_GG_URL: safeHttpUrl(
       saved.webinar_gg_url || process.env.FUNNEL_WEBINAR_GG_URL,
       'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto'
@@ -426,6 +439,15 @@ async function startServer() {
 
   app.post('/api/lead', handleLeadCapture);
   app.post('/api/leads', handleLeadCapture);
+
+  app.post(
+    '/api/cal-id/booking-intent',
+    asyncHandler(
+      createCalIdBookingIntentHandler({
+        getPublicFunnelConfigFn: getPublicFunnelConfig,
+      })
+    )
+  );
 
   app.post(
     '/api/webhooks/cal-id',
@@ -736,15 +758,22 @@ async function startServer() {
           ) {
             res.status(400).json({
               error:
-                'Please enter a valid Cal ID event URL (e.g., https://cal.id/rajivmehta/bizopp-meeting).',
+                'Please enter a valid Cal ID event URL (e.g., https://cal.id/rajivmehta/bopp-meeting).',
             });
             return;
           }
           normalizedCalIdUrl = `https://cal.id/${cleanedPath}`;
+          if (!isValidCalIdBookingUrl(normalizedCalIdUrl)) {
+            res.status(400).json({
+              error:
+                'Please enter a valid Cal ID event URL (e.g., https://cal.id/rajivmehta/bopp-meeting).',
+            });
+            return;
+          }
         } catch {
           res.status(400).json({
             error:
-              'Please enter a valid Cal ID event URL (e.g., https://cal.id/rajivmehta/bizopp-meeting).',
+              'Please enter a valid Cal ID event URL (e.g., https://cal.id/rajivmehta/bopp-meeting).',
           });
           return;
         }

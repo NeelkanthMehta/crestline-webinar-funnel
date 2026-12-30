@@ -77,6 +77,8 @@ export interface ManualLeadErasureResult {
     deletedMessageLogs: number;
     deletedTerminalJobs: number;
     deletedWebinarRegistrations: number;
+    deletedCalIdBookings: number;
+    deletedCalIdIntents: number;
     unlinkedTelemetryEvents: number;
     scrubbedFunnelSessions: number;
     deletedReferrals: number;
@@ -93,6 +95,8 @@ function emptyCounts(): ManualLeadErasureResult['counts'] {
     deletedMessageLogs: 0,
     deletedTerminalJobs: 0,
     deletedWebinarRegistrations: 0,
+    deletedCalIdBookings: 0,
+    deletedCalIdIntents: 0,
     unlinkedTelemetryEvents: 0,
     scrubbedFunnelSessions: 0,
     deletedReferrals: 0,
@@ -481,6 +485,19 @@ export async function executeControlledManualLeadErasure(
   );
   counts.deletedWebinarRegistrations = delRegsRes.rowCount ?? 0;
 
+  // Lead-owned Option C1 Cal.id booking lineage & intent digests (shared-phone siblings unaffected).
+  const delCalBookingsRes = await client.query(
+    'DELETE FROM cal_id_bookings WHERE lead_id = $1',
+    [req.leadId]
+  );
+  counts.deletedCalIdBookings = delCalBookingsRes.rowCount ?? 0;
+
+  const delCalIntentsRes = await client.query(
+    'DELETE FROM cal_id_booking_intents WHERE lead_id = $1',
+    [req.leadId]
+  );
+  counts.deletedCalIdIntents = delCalIntentsRes.rowCount ?? 0;
+
   const unlinkTelRes = await client.query(
     'UPDATE telemetry_events SET lead_id = NULL WHERE lead_id = $1',
     [req.leadId]
@@ -740,6 +757,7 @@ export async function executeControlledManualLeadErasure(
 }
 
 export interface ResidualPiiScanTarget {
+  leadId?: number;
   name: string;
   email: string;
   emailHash?: string;
@@ -802,7 +820,42 @@ export async function scanResidualPiiForLead(
       sql: 'SELECT COUNT(*)::int AS cnt FROM telemetry_events WHERE session_id = $1 AND lead_id IS NOT NULL',
       params: [target.sessionId],
     },
+    {
+      source: 'cal_id_booking_intents_session',
+      sql: 'SELECT COUNT(*)::int AS cnt FROM cal_id_booking_intents WHERE session_id = $1 AND phone_key = $2',
+      params: [target.sessionId, target.phoneKey],
+    },
   ];
+
+  if (typeof target.leadId === 'number' && Number.isInteger(target.leadId) && target.leadId > 0) {
+    checks.push(
+      {
+        source: 'cal_id_bookings_lead',
+        sql: 'SELECT COUNT(*)::int AS cnt FROM cal_id_bookings WHERE lead_id = $1',
+        params: [target.leadId],
+      },
+      {
+        source: 'cal_id_booking_intents_lead',
+        sql: 'SELECT COUNT(*)::int AS cnt FROM cal_id_booking_intents WHERE lead_id = $1',
+        params: [target.leadId],
+      }
+    );
+  }
+
+  if (target.expectSharedPhoneRecordsRemoved) {
+    checks.push(
+      {
+        source: 'cal_id_bookings_phone',
+        sql: 'SELECT COUNT(*)::int AS cnt FROM cal_id_bookings WHERE phone_key = $1',
+        params: [target.phoneKey],
+      },
+      {
+        source: 'cal_id_booking_intents_phone',
+        sql: 'SELECT COUNT(*)::int AS cnt FROM cal_id_booking_intents WHERE phone_key = $1',
+        params: [target.phoneKey],
+      }
+    );
+  }
 
   if (target.expectSessionScrubbed) {
     checks.push({

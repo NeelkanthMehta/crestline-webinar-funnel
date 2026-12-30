@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type { Request, Response } from 'express';
+import { issueLeadBookingAuthToken } from './leadAuth.ts';
 import {
   dispatchPersistedOutboundJobById,
   enqueueAndDispatchWhatsAppJob,
@@ -98,7 +99,7 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
     const sessionId =
       typeof body.session_id === 'string' && body.session_id.trim().length > 0
         ? body.session_id.trim().slice(0, 80)
-        : `sess_${crypto.randomBytes(8).toString('hex')}`;
+        : `sess_${crypto.randomBytes(16).toString('hex')}`;
 
     const fullNameRaw = body.full_name ?? body.name;
     const genderRaw = body.gender ?? body.sex;
@@ -1227,9 +1228,54 @@ export function createLeadCaptureHandler(deps: LeadCaptureDeps = {}) {
       }
     }
 
+    // Bind optional HttpOnly cookie check against cross-session replay of reused leads.
+    // Never blocks cookieless in-app WebViews; refuses to re-mint a bearer capability
+    // token when the caller presents a conflicting sponsor or a session cookie belonging
+    // to a different funnel session.
+    const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
+    const existingSidCookie = cookieHeader
+      .split(';')
+      .map((part) => part.trim())
+      .find((part) => part.startsWith('cwf_lead_sid='))
+      ?.slice('cwf_lead_sid='.length)
+      .trim() || '';
+    const currentSidHash = crypto
+      .createHash('sha256')
+      .update(sessionId, 'utf8')
+      .digest('hex')
+      .slice(0, 32);
+    const hasMismatchedSidCookie =
+      Boolean(existingSidCookie) &&
+      /^[0-9a-f]{32}$/.test(existingSidCookie) &&
+      existingSidCookie !== currentSidHash;
+
+    if (!txOutcome.deduplicated && !existingSidCookie && typeof res.setHeader === 'function') {
+      const isProd = (deps.getEnv ?? (() => process.env))().NODE_ENV === 'production';
+      res.setHeader(
+        'Set-Cookie',
+        `cwf_lead_sid=${currentSidHash}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${isProd ? '; Secure' : ''}`
+      );
+    }
+
+    let bookingAuthToken: string | null = null;
+    const blockTokenOnReuse =
+      txOutcome.deduplicated &&
+      (txOutcome.sponsorConflict || txOutcome.hasActiveBooking || hasMismatchedSidCookie);
+    if (!blockTokenOnReuse) {
+      try {
+        bookingAuthToken = issueLeadBookingAuthToken(
+          { leadId, sessionId },
+          { env: (deps.getEnv ?? (() => process.env))() }
+        );
+      } catch (err) {
+        console.error('[LeadCapture] Unable to sign lead booking capability token:', (err as Error).message);
+      }
+    }
+
     res.status(txOutcome.deduplicated ? 200 : 201).json({
       ok: true,
       lead_id: leadId,
+      ...(bookingAuthToken ? { booking_auth_token: bookingAuthToken } : {}),
       deduplicated: txOutcome.deduplicated,
       ...(txOutcome.sponsorConflict ? { sponsor_conflict: true } : {}),
       ...(txOutcome.hasActiveBooking ? { active_booking_exists: true } : {}),

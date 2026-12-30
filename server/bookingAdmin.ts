@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { DEFAULT_CAL_ID_URL } from './physicalMeeting.ts';
 import type { Request, Response } from 'express';
 import {
   CAL_ID_PROVIDER,
@@ -11,6 +12,7 @@ import {
   markWebinarBookingOpLocalFinalizationPending,
   parseCalIdEventPayload,
   parseWebinarOpPayload,
+  PERMANENT_CAL_ID_FAILURE_CODES,
   releaseWebinarOpAdminClaim,
   sanitizeEvidenceRef,
   sha256Hex,
@@ -193,7 +195,7 @@ export function createBookingReconciliationResolveHandler(deps: BookingAdminDeps
   const queryFn = deps.queryFn ?? defaultQuery;
   const withTransactionFn = deps.withTransactionFn ?? defaultWithTransaction;
   const getCalIdFallbackUrl =
-    deps.getCalIdFallbackUrl ?? (async () => 'https://cal.id/rajivmehta/bizopp-meeting');
+    deps.getCalIdFallbackUrl ?? (async () => DEFAULT_CAL_ID_URL);
   const dispatchPostBookingJobsFn = deps.dispatchPostBookingJobsFn ?? dispatchPersistedPostBookingJobs;
   const getNowMs = deps.getNowMs ?? Date.now;
 
@@ -845,6 +847,19 @@ export function createBookingReconciliationResolveHandler(deps: BookingAdminDeps
           error: 'This Cal.id event cannot be requeued from its current state.',
           code: 'INVALID_STATE_TRANSITION',
           state: ev.eventState,
+        });
+        return;
+      }
+      if (
+        ev.eventState === 'manual_review' &&
+        ev.reasonCode &&
+        PERMANENT_CAL_ID_FAILURE_CODES.has(ev.reasonCode)
+      ) {
+        res.status(409).json({
+          error:
+            'This Cal.id event failed a permanent validation or correlation check and cannot be blindly requeued for automatic retry.',
+          code: 'PERMANENT_VALIDATION_FAILURE',
+          reasonCode: ev.reasonCode,
         });
         return;
       }

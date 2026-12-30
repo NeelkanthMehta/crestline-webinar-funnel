@@ -34,6 +34,8 @@ export const RETENTION_DAYS = {
   message_log: 90,
   notification_job: 90,
   webhook_event: 30,
+  cal_id_intent: 30,
+  cal_id_booking: 90,
 } as const;
 
 export type RetentionCategory = keyof typeof RETENTION_DAYS;
@@ -66,6 +68,8 @@ export type RetentionReasonCode =
   | 'MISSING_LOG_TIMESTAMP'
   | 'MISSING_JOB_TIMESTAMP'
   | 'MISSING_PROCESSED_AT'
+  | 'MISSING_INTENT_EXPIRY_OR_REVOCATION'
+  | 'MISSING_BOOKING_TERMINAL_TIMESTAMP'
   | 'AMBIGUOUS_TIMESTAMP'
   | 'MALFORMED_TIMESTAMP'
   | 'IMPLAUSIBLE_TIMESTAMP';
@@ -1098,7 +1102,13 @@ export interface ReadOnlyRetentionSummary {
   assessedAtIso: string;
   timezone: 'UTC';
   autoDeleteAuthorized: false;
-  categories: Record<RetentionCategory, RetentionCategoryCounts>;
+  categories: Record<
+    Exclude<RetentionCategory, 'cal_id_intent' | 'cal_id_booking'>,
+    RetentionCategoryCounts
+  > & {
+    cal_id_intent?: RetentionCategoryCounts;
+    cal_id_booking?: RetentionCategoryCounts;
+  };
 }
 
 function summarizeDecisions(decisions: readonly RetentionEligibilityDecision[]): RetentionCategoryCounts {
@@ -1142,4 +1152,127 @@ export async function buildReadOnlyRetentionSummary(
       webhook_event: summarizeDecisions(webhooks),
     },
   };
+}
+
+// --- Option C1 Cal.id Correlation Retention Evaluators (Pure Read-Only) ---
+
+export interface CalIdIntentRetentionInput {
+  id: number;
+  leadId: number;
+  status: 'active' | 'consumed' | 'revoked' | 'expired';
+  expiresAt: string | Date | null | undefined;
+  revokedAt?: string | Date | null;
+  hasActiveOrLineageBooking?: boolean;
+}
+
+/**
+ * Evaluates retention eligibility for `cal_id_booking_intents` (read-only):
+ * - `active` intents are always protected until expired or resolved.
+ * - `consumed` intents remain protected while required for replay protection
+ *   and booking ownership lineage.
+ * - `expired` / `revoked` intents become eligible for admin review 30 days
+ *   after expiry or revocation.
+ */
+export function evaluateCalIdIntentRetention(
+  record: CalIdIntentRetentionInput,
+  context: RetentionEvalContext = {}
+): RetentionEligibilityDecision {
+  const assessedAtMs = context.assessedAtMs ?? Date.now();
+  const protectionReasons: RetentionReasonCode[] = [];
+  if (record.status === 'active') {
+    protectionReasons.push('ACTIVE_OR_UNRESOLVED_BOOKING');
+  } else if (record.status === 'consumed' || record.hasActiveOrLineageBooking) {
+    protectionReasons.push('DEDUP_ANCHOR_REQUIRED');
+  }
+
+  const holdMatches = collectMatchingHolds(
+    context.holds,
+    assessedAtMs,
+    (h) => h.scopeType === 'lead' && h.leadId === record.leadId
+  );
+  const manualReviewReasons: RetentionReasonCode[] = [];
+  for (const r of holdMatches.reasons) {
+    if (r === 'HOLD_MANUAL_REVIEW') manualReviewReasons.push(r);
+    else protectionReasons.push(r);
+  }
+
+  const authoritativeField =
+    record.status === 'revoked'
+      ? 'cal_id_booking_intents.revoked_at'
+      : 'cal_id_booking_intents.expires_at';
+  const rawTimestamp = record.status === 'revoked' ? record.revokedAt : record.expiresAt;
+
+  return buildDecisionFromTimestamp({
+    category: 'cal_id_intent',
+    recordId: record.id,
+    authoritativeField,
+    rawTimestamp,
+    missingReason: 'MISSING_INTENT_EXPIRY_OR_REVOCATION',
+    assessedAtMs,
+    protectionReasons,
+    holdingRefs: holdMatches.holdingRefs,
+    manualReviewReasons,
+  });
+}
+
+export interface CalIdBookingRetentionInput {
+  id: number;
+  leadId: number;
+  status: 'active' | 'superseded' | 'cancelled';
+  cancelledAt?: string | Date | null;
+  supersededAt?: string | Date | null;
+  appointmentStartAt?: string | Date | null;
+  chainHasActiveBooking?: boolean;
+}
+
+/**
+ * Evaluates retention eligibility for `cal_id_bookings` (read-only):
+ * - `active` rows and `superseded` rows belonging to a chain with an active
+ *   booking remain protected for ownership/cancellation/reschedule safety.
+ * - Terminal `cancelled` (or fully ended `superseded`) lineage rows become
+ *   eligible for admin review 90 days after cancellation/supersession.
+ */
+export function evaluateCalIdBookingRetention(
+  record: CalIdBookingRetentionInput,
+  context: RetentionEvalContext = {}
+): RetentionEligibilityDecision {
+  const assessedAtMs = context.assessedAtMs ?? Date.now();
+  const protectionReasons: RetentionReasonCode[] = [];
+  if (record.status === 'active' || record.chainHasActiveBooking) {
+    protectionReasons.push('ACTIVE_OR_UNRESOLVED_BOOKING');
+  } else if (record.status === 'superseded') {
+    protectionReasons.push('DEDUP_ANCHOR_REQUIRED');
+  }
+
+  const holdMatches = collectMatchingHolds(
+    context.holds,
+    assessedAtMs,
+    (h) => h.scopeType === 'lead' && h.leadId === record.leadId
+  );
+  const manualReviewReasons: RetentionReasonCode[] = [];
+  for (const r of holdMatches.reasons) {
+    if (r === 'HOLD_MANUAL_REVIEW') manualReviewReasons.push(r);
+    else protectionReasons.push(r);
+  }
+
+  const authoritativeField =
+    record.status === 'cancelled'
+      ? 'cal_id_bookings.cancelled_at'
+      : 'cal_id_bookings.superseded_at';
+  const rawTimestamp =
+    record.status === 'cancelled'
+      ? record.cancelledAt ?? record.appointmentStartAt
+      : record.supersededAt ?? record.appointmentStartAt;
+
+  return buildDecisionFromTimestamp({
+    category: 'cal_id_booking',
+    recordId: record.id,
+    authoritativeField,
+    rawTimestamp,
+    missingReason: 'MISSING_BOOKING_TERMINAL_TIMESTAMP',
+    assessedAtMs,
+    protectionReasons,
+    holdingRefs: holdMatches.holdingRefs,
+    manualReviewReasons,
+  });
 }

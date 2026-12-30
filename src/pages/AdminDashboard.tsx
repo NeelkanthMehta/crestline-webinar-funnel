@@ -2627,7 +2627,7 @@ export default function AdminDashboard({
                         Cal ID & Webinar.gg Event Links · Step 3 Scheduling
                       </h2>
                       <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
-                        Configure the personal one-to-one meeting link (Cal ID) and the webinar
+                        Configure the in-person Business Opportunity Briefing link (Cal ID) and the webinar
                         registration link (Webinar.gg) used by Step 3.
                       </p>
                     </div>
@@ -2663,7 +2663,7 @@ export default function AdminDashboard({
                         htmlFor="setting-cal-id-url"
                         className="block text-xs font-semibold text-[var(--color-text-primary)]"
                       >
-                        Cal ID Personal 1-on-1 Meeting URL
+                        Cal ID In-Person Briefing URL
                       </label>
                       <input
                         id="setting-cal-id-url"
@@ -2671,12 +2671,12 @@ export default function AdminDashboard({
                         required
                         value={calIdUrl}
                         onChange={(e) => setCalIdUrl(e.target.value)}
-                        placeholder="https://cal.id/rajivmehta/bizopp-meeting"
+                        placeholder="https://cal.id/rajivmehta/bopp-meeting"
                         className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-mono bg-[var(--color-bg-surface)] border border-[var(--color-border-input)] rounded-none text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-border-strong)] focus:shadow-[var(--shadow-focus)] transition-[border-color,box-shadow] duration-150"
                       />
                       <p className="text-xs text-[var(--color-text-muted)]">
-                        Public Cal ID link for personal one-to-one meetings (e.g.
-                        https://cal.id/rajivmehta/bizopp-meeting).
+                        Public Cal ID link for in-person Business Opportunity Briefing meetings (e.g.
+                        https://cal.id/rajivmehta/bopp-meeting).
                       </p>
                     </div>
                     <div className="space-y-1.5">
@@ -2842,10 +2842,10 @@ export default function AdminDashboard({
                   <div className="bg-[var(--color-bg-canvas)] border border-[var(--color-border-hairline)] rounded-none p-4 space-y-2">
                     <div>
                       <p className="text-xs font-semibold text-[var(--color-text-primary)]">
-                        Live Cal ID Personal 1-on-1 Link
+                        Live Cal ID In-Person Briefing Link
                       </p>
                       <p className="text-xs font-mono text-[var(--color-text-secondary)] break-all leading-relaxed mt-0.5">
-                        {(calIdUrl.trim() || 'https://cal.id/rajivmehta/bizopp-meeting').replace(
+                        {(calIdUrl.trim() || 'https://cal.id/rajivmehta/bopp-meeting').replace(
                           /\/+$/,
                           ''
                         )}

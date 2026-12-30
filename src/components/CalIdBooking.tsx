@@ -8,24 +8,30 @@ export interface CalIdBookingProps {
   brandColor?: string;
   name?: string;
   email?: string;
+  phone?: string;
   notes?: string;
+  bookingRef?: string;
   title?: string;
   onInteraction?: () => void;
 }
+
+const CAL_ID_BOOKING_REF_RE = /^cwf1_[0-9a-f]{32}$/;
 
 /**
  * Renders the Cal ID scheduler inside an isolated same-origin embed document so
  * its `window.Cal` global stays isolated from the parent page.
  */
 export default function CalIdBooking({
-  calLink = 'rajivmehta/bizopp-meeting',
+  calLink = 'rajivmehta/bopp-meeting',
   height = 640,
   theme = 'light',
   brandColor = '#111111',
   name,
   email,
+  phone,
   notes,
-  title = 'Personal 1-on-1 Meeting Scheduler (Cal ID)',
+  bookingRef,
+  title = 'In-Person Business Opportunity Briefing Scheduler (Cal ID)',
   onInteraction,
 }: CalIdBookingProps) {
   const embedId = useId();
@@ -39,16 +45,21 @@ export default function CalIdBooking({
     onInteractionRef.current = onInteraction;
   }, [onInteraction]);
 
-  const cleanCalLink = calLink.trim().replace(/^\/+|\/+$/g, '') || 'rajivmehta/bizopp-meeting';
+  const validBookingRef =
+    bookingRef && CAL_ID_BOOKING_REF_RE.test(bookingRef.trim()) ? bookingRef.trim() : '';
+
+  const cleanCalLink = calLink.trim().replace(/^\/+|\/+$/g, '') || 'rajivmehta/bopp-meeting';
   const publicUrl = useMemo(() => {
     const base = `https://cal.id/${cleanCalLink}`;
     const qs = new URLSearchParams();
     if (name?.trim()) qs.set('name', name.trim());
     if (email?.trim()) qs.set('email', email.trim());
+    if (phone?.trim()) qs.set('phone', phone.trim());
     if (notes?.trim()) qs.set('notes', notes.trim());
+    if (validBookingRef) qs.set('cwf_booking_ref', validBookingRef);
     const queryStr = qs.toString();
     return queryStr ? `${base}?${queryStr}` : base;
-  }, [cleanCalLink, name, email, notes]);
+  }, [cleanCalLink, name, email, phone, notes, validBookingRef]);
 
   const iframeSrc = useMemo(() => {
     const qs = new URLSearchParams({
@@ -60,9 +71,11 @@ export default function CalIdBooking({
     });
     if (name?.trim()) qs.set('name', name.trim());
     if (email?.trim()) qs.set('email', email.trim());
+    if (phone?.trim()) qs.set('phone', phone.trim());
     if (notes?.trim()) qs.set('notes', notes.trim());
-    return `/cal-id-embed.html?${qs.toString()}`;
-  }, [embedId, cleanCalLink, height, brandColor, theme, name, email, notes]);
+    if (validBookingRef) qs.set('cwf_booking_ref', validBookingRef);
+    return `/cal-id-embed.html#${qs.toString()}`;
+  }, [embedId, cleanCalLink, height, brandColor, theme, name, email, phone, notes, validBookingRef]);
 
   useEffect(() => {
     setFrameHeight(height);
@@ -111,15 +124,16 @@ export default function CalIdBooking({
   if (loadError) {
     return (
       <div className="rounded-none border border-[var(--color-border-strong)] bg-[var(--color-bg-canvas)] p-4 sm:p-5 space-y-3 text-sm text-[var(--color-text-primary)] shadow-none">
-        <p className="font-semibold">Open the Personal 1-on-1 Scheduler</p>
+        <p className="font-semibold">Open the In-Person Briefing Scheduler</p>
         <p className="text-xs text-[var(--color-text-secondary)] leading-relaxed">
           The embedded Cal ID calendar could not be loaded on your current connection. You can book
-          your personal one-to-one meeting directly using the link below.
+          your in-person Business Opportunity Briefing directly using the link below.
         </p>
         <a
           href={publicUrl}
           target="_blank"
           rel="noopener noreferrer"
+          referrerPolicy="no-referrer"
           onClick={onInteraction}
           className="inline-flex items-center gap-2 min-h-[42px] px-4 py-2 rounded-none border-2 border-[var(--color-brand-black)] bg-[var(--color-brand-black)] hover:bg-[var(--color-brand-gold)] hover:border-[var(--color-brand-gold)] hover:text-[var(--color-brand-black)] text-[var(--color-text-inverse)] text-xs font-bold uppercase tracking-[0.1em] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[var(--color-focus-ring)] focus-visible:outline-offset-2 whitespace-nowrap"
         >
@@ -138,13 +152,14 @@ export default function CalIdBooking({
           aria-live="polite"
         >
           <Loader2 className="w-5 h-5 animate-spin text-[var(--color-brand-black)]" />
-          <span>Loading personal 1-on-1 calendar…</span>
+          <span>Loading in-person briefing calendar…</span>
         </div>
       )}
       <iframe
         ref={iframeRef}
         src={iframeSrc}
         title={title}
+        referrerPolicy="no-referrer"
         style={{ width: '100%', height: `${frameHeight}px`, minHeight: `${height}px`, border: 0 }}
         className="w-full rounded-none bg-[var(--color-bg-surface)]"
         allow="clipboard-write"

@@ -3,6 +3,10 @@ import crypto from 'node:crypto';
 import { describe, it } from 'node:test';
 import type { Request, Response } from 'express';
 import { createCalIdWebhookHandler } from '../bookingEndpoints.ts';
+import {
+  generateCalIdBookingRef,
+  type CalIdBookingIntentRow,
+} from '../calIdCorrelation.ts';
 import type { DownlineRecord, QueryRunner } from '../db.ts';
 import type { DownlineTelegramWorkflowId } from '../dlTelegramWorkflows.ts';
 import type { LeadWhatsAppWorkflowId } from '../leadWhatsAppWorkflows.ts';
@@ -89,6 +93,7 @@ function createMockDb(initialNowIso = '2026-12-26T06:00:00.000Z') {
   const downlines: DownlineRecord[] = [];
   const jobs: WhatsAppOutboundJobRow[] = [];
   const webhookEvents: MockWebhookEvent[] = [];
+  const intents: CalIdBookingIntentRow[] = [];
 
   const runner: QueryRunner = {
     async query<T extends Record<string, unknown>>(
@@ -98,6 +103,25 @@ function createMockDb(initialNowIso = '2026-12-26T06:00:00.000Z') {
       // Advisory lock / transaction control no-ops
       if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL|SELECT pg_advisory_xact_lock)/i.test(text.trim())) {
         return { rows: [], rowCount: 0 };
+      }
+
+      // Option C1 booking intents
+      if (/FROM cal_id_booking_intents[\s\S]*WHERE ref_hash = \$1/i.test(text)) {
+        const found = intents.find((i) => i.ref_hash === String(params[0]));
+        return { rows: found ? ([{ ...found }] as unknown as T[]) : [], rowCount: found ? 1 : 0 };
+      }
+      if (/UPDATE cal_id_booking_intents[\s\S]*SET status = 'consumed'/i.test(text)) {
+        const row = intents.find((i) => i.id === Number(params[0]) && i.status === 'active');
+        if (!row) return { rows: [], rowCount: 0 };
+        row.status = 'consumed';
+        row.consumed_booking_uid = String(params[1]);
+        return { rows: [{ id: row.id }] as unknown as T[], rowCount: 1 };
+      }
+      if (/FROM cal_id_bookings/i.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/INSERT INTO cal_id_bookings/i.test(text)) {
+        return { rows: [{ id: 1 }] as unknown as T[], rowCount: 1 };
       }
 
       // Persist Cal.id webhook event
@@ -369,6 +393,7 @@ function createMockDb(initialNowIso = '2026-12-26T06:00:00.000Z') {
     downlines,
     jobs,
     webhookEvents,
+    intents,
     getNowMs: () => nowMs,
   };
 }
@@ -535,8 +560,12 @@ describe('P1.1 helpers: proprietor config and safe platform derivation', () => {
       'Microsoft Teams'
     );
     assert.equal(
-      deriveCalIdMeetingPlatform('https://cal.id/rajivmehta/bizopp-meeting?token=abc'),
-      'Cal.id (Online 1-on-1)'
+      deriveCalIdMeetingPlatform('https://maps.app.goo.gl/b7kVRnkPn9yf2oWq5'),
+      'In-person (Google Maps directions)'
+    );
+    assert.equal(
+      deriveCalIdMeetingPlatform('https://cal.id/rajivmehta/bopp-meeting?token=abc'),
+      'Cal.id Booking Link (Not Directions)'
     );
     assert.equal(
       deriveCalIdMeetingPlatform('https://video.example.org/room/1?token=SUPERSECRET'),
@@ -582,15 +611,46 @@ describe('P1.1 Cal.id One-to-One Appointment Communications', () => {
       getEnv: () => env,
     });
 
+    const genRef = generateCalIdBookingRef();
+    db.intents.push({
+      id: 1,
+      ref_hash: genRef.refHash,
+      ref_hint: genRef.refHint,
+      lead_id: 101,
+      session_id: 'sess-101',
+      phone_key: '9876543210',
+      assigned_downline_id: 2,
+      sponsor_id: 'DL02',
+      cal_event_link: 'rajivmehta/bopp-meeting',
+      status: 'active',
+      consumed_booking_uid: null,
+      consumed_booking_id: null,
+      consumed_at: null,
+      revoked_at: null,
+      revoke_reason: null,
+      expires_at: '2026-12-26T12:00:00.000Z',
+      created_at: '2026-12-26T06:00:00.000Z',
+      updated_at: '2026-12-26T06:00:00.000Z',
+    });
+
     const payload = {
       triggerEvent: 'BOOKING_CREATED',
-      uid: 'cal-uid-p11-001',
-      title: 'Personal 1-on-1 Call',
-      startTime: '2026-12-28T13:30:00.000Z', // 7:00 PM IST
-      attendeeName: 'Aarav Sharma',
-      phone: '+919876543210',
-      email: 'aarav@example.com',
-      meetingUrl: 'https://meet.google.com/xyz-abcd-efg?token=PRIVATE_TOKEN_123',
+      payload: {
+        uid: 'cal-uid-p11-001',
+        bookingId: 11001,
+        title: 'Personal 1-on-1 Call',
+        startTime: '2026-12-28T13:30:00.000Z', // 7:00 PM IST
+        responses: {
+          name: { value: 'Aarav Sharma', isHidden: false },
+          email: { value: 'aarav@example.com', isHidden: false },
+          attendeePhoneNumber: { value: '+919876543210', isHidden: false },
+          cwf_booking_ref: { value: genRef.rawRef, isHidden: true },
+        },
+        userFieldsResponses: {
+          cwf_booking_ref: { value: genRef.rawRef, isHidden: true },
+        },
+        meetingUrl: 'https://meet.google.com/xyz-abcd-efg?token=PRIVATE_TOKEN_123',
+      },
     };
 
     const res1 = await invokeWebhook(handler, payload, secret);
@@ -604,8 +664,12 @@ describe('P1.1 Cal.id One-to-One Appointment Communications', () => {
     assert.equal(senders.waSent[0].variables.leadName, 'Aarav Sharma');
     assert.equal(senders.waSent[0].variables.eventTime, '7:00 PM IST');
     assert.equal(
+      senders.waSent[0].variables.venueOrMode,
+      'In-person — Unit 103, Ackruti Star, MIDC Central Road, Andheri East, Mumbai 400093'
+    );
+    assert.equal(
       senders.waSent[0].variables.joinUrl,
-      'https://meet.google.com/xyz-abcd-efg?token=PRIVATE_TOKEN_123'
+      'https://maps.app.goo.gl/b7kVRnkPn9yf2oWq5'
     );
 
     assert.equal(senders.tgSent.length, 2);
@@ -619,15 +683,18 @@ describe('P1.1 Cal.id One-to-One Appointment Communications', () => {
       'Unrelated downline must never be notified'
     );
 
-    // Scenario 2: identical Telegram content, clean P1.1 format, zero leaked tokens
+    // Scenario 2: identical Telegram content, clean physical meeting format, zero leaked tokens or video links
     assert.equal(sponsorMsg.formattedText, propMsg.formattedText);
     assert.deepEqual(sponsorMsg.variables, propMsg.variables);
     assert.ok(sponsorMsg.formattedText.includes('New One-to-One Meeting Scheduled'));
     assert.ok(sponsorMsg.formattedText.includes('Aarav Sharma'));
     assert.ok(sponsorMsg.formattedText.includes('+919876543210'));
     assert.ok(sponsorMsg.formattedText.includes('7:00 PM IST'));
-    assert.ok(sponsorMsg.formattedText.includes('Google Meet'));
+    assert.ok(sponsorMsg.formattedText.includes('In-person'));
+    assert.ok(sponsorMsg.formattedText.includes('Ackruti Star'));
+    assert.ok(sponsorMsg.formattedText.includes('https://maps.app.goo.gl/b7kVRnkPn9yf2oWq5'));
     assert.equal(sponsorMsg.formattedText.includes('PRIVATE_TOKEN_123'), false);
+    assert.equal(sponsorMsg.formattedText.includes('meet.google.com'), false);
 
     // Scenario 3: correct sponsor attribution preserved
     assert.ok(sponsorMsg.formattedText.includes('Priya Deshmukh'));
@@ -684,7 +751,9 @@ describe('P1.1 Cal.id One-to-One Appointment Communications', () => {
     assert.equal(out.proprietorConfirmed, false);
     assert.equal(senders.tgSent.length, 1);
     assert.equal(senders.tgSent[0].downlineId, 1);
-    assert.ok(senders.tgSent[0].formattedText.includes('Zoom'));
+    assert.ok(senders.tgSent[0].formattedText.includes('In-person'));
+    assert.ok(senders.tgSent[0].formattedText.includes('https://maps.app.goo.gl/b7kVRnkPn9yf2oWq5'));
+    assert.equal(senders.tgSent[0].formattedText.includes('zoom.us'), false);
     assert.equal(senders.tgSent[0].formattedText.includes('SECRET'), false);
   });
 

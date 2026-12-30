@@ -1867,11 +1867,11 @@ describe('Phase 1 Section B: Booking confirmation, DL isolation, Cal ID vs Webin
     assert.equal((leadCall.body.recipient as Record<string, unknown>).whatsapp_number, '+919812345678');
     assert.equal(
       (leadCall.body.variables as Record<string, unknown>).venueOrMode,
-      'Personal 1-on-1 Call (Cal ID)'
+      'In-person — Unit 103, Ackruti Star, MIDC Central Road, Andheri East, Mumbai 400093'
     );
     assert.equal(
       (leadCall.body.variables as Record<string, unknown>).joinUrl,
-      'https://cal.id/priya/session-abc'
+      'https://maps.app.goo.gl/b7kVRnkPn9yf2oWq5'
     );
     assert.equal(dlCall.downlineId, dl1.id);
     assert.equal(dlCall.variables.participantEmail, 'meera@example.com');

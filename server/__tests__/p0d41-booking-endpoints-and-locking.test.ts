@@ -8,6 +8,7 @@ import {
   createCalIdWebhookHandler,
   createLegacyWebinarRegisterHandler,
 } from '../bookingEndpoints.ts';
+import { generateCalIdBookingRef } from '../calIdCorrelation.ts';
 import type { MatchedLeadBookingRow } from '../db.ts';
 import { createLeadCaptureHandler } from '../leadCapture.ts';
 import { createWebinarWebhookHandler } from '../webinar.ts';
@@ -64,6 +65,27 @@ describe('P0-D.4.1 booking endpoint DI seams & HTTP middleware wiring', () => {
     const secret = 'cal_synth_secret_123456';
     const lead = makeLead();
     const calls: string[] = [];
+    const genRef = generateCalIdBookingRef();
+    const mockIntent = {
+      id: 1,
+      ref_hash: genRef.refHash,
+      ref_hint: genRef.refHint,
+      lead_id: lead.id,
+      session_id: lead.session_id,
+      phone_key: '9876543210',
+      assigned_downline_id: null,
+      sponsor_id: null,
+      cal_event_link: 'rajivmehta/bopp-meeting',
+      status: 'active',
+      consumed_booking_uid: null,
+      consumed_booking_id: null,
+      consumed_at: null,
+      revoked_at: null,
+      revoke_reason: null,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
 
     const app = express();
     app.use(
@@ -102,6 +124,11 @@ describe('P0-D.4.1 booking endpoint DI seams & HTTP middleware wiring', () => {
                   startRaw: null,
                   joinUrl: 'https://cal.id/room/1',
                   phoneKey: '9876543210',
+                  refHash: genRef.refHash,
+                  refHint: genRef.refHint,
+                  refStatus: 'valid',
+                  refBothLocationsPresent: true,
+                  refReasonCode: null,
                   attendeeNameHint: 'Synth Lead',
                   attendeeEmailHash: null,
                   providerCreatedAt: null,
@@ -135,6 +162,13 @@ describe('P0-D.4.1 booking endpoint DI seams & HTTP middleware wiring', () => {
             query: async (sql: string) => {
               if (/SET LOCAL lock_timeout/i.test(sql)) calls.push('lock_timeout');
               else if (/pg_advisory_xact_lock/i.test(sql)) calls.push('advisory_lock');
+              else if (/FROM cal_id_booking_intents/i.test(sql)) return { rows: [{ ...mockIntent }], rowCount: 1 };
+              else if (/UPDATE cal_id_booking_intents/i.test(sql)) {
+                mockIntent.status = 'consumed';
+                return { rows: [{ id: 1 }], rowCount: 1 };
+              }
+              else if (/FROM cal_id_bookings/i.test(sql)) return { rows: [], rowCount: 0 };
+              else if (/INSERT INTO cal_id_bookings/i.test(sql)) return { rows: [{ id: 1 }], rowCount: 1 };
               else if (/SELECT id, session_id/i.test(sql)) return { rows: [lead], rowCount: 1 };
               else if (/UPDATE leads/i.test(sql) && /booking_status/i.test(sql)) calls.push('update_lead_booked');
               else if (/UPDATE webhook_events/i.test(sql)) return { rows: [{ id: 701 }], rowCount: 1 };
@@ -195,7 +229,15 @@ describe('P0-D.4.1 booking endpoint DI seams & HTTP middleware wiring', () => {
         triggerEvent: 'BOOKING_CREATED',
         payload: {
           uid: 'cal_uid_1',
+          bookingId: 5001,
           startTime: new Date(Date.now() + 86_400_000).toISOString(),
+          responses: {
+            attendeePhoneNumber: { value: '919876543210', isHidden: false },
+            cwf_booking_ref: { value: genRef.rawRef, isHidden: true },
+          },
+          userFieldsResponses: {
+            cwf_booking_ref: { value: genRef.rawRef, isHidden: true },
+          },
           attendees: [{ name: 'Synth Lead', phone: '919876543210', email: 'synth@example.com' }],
           meetingUrl: 'https://cal.id/room/1',
         },

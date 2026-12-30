@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { DEFAULT_CAL_ID_URL } from './physicalMeeting.ts';
 import type { Request, Response } from 'express';
 import type { PoolClient, QueryResultRow } from 'pg';
 import {
@@ -147,7 +148,7 @@ export function createCronRunHandler(deps: CronEndpointDeps = {}) {
   const getPublicFunnelConfig =
     deps.getPublicFunnelConfig ??
     (async () => ({
-      CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
+      CAL_ID_URL: DEFAULT_CAL_ID_URL,
       WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
     }));
   const formatReminderTime = deps.formatReminderTime ?? defaultFormatReminderTime;

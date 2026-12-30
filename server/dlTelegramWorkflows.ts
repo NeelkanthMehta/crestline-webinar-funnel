@@ -47,12 +47,19 @@ export interface DownlineTelegramWorkflowVariablesMap {
     eventDate?: string;
     eventTime?: string;
     meetingPlatform?: string;
+    meetingFormat?: string;
+    venueAddress?: string;
+    directionsUrl?: string;
   };
   crestline_reminder_final_dl: {
     eventDate: string;
     eventTime: string;
     participantCount: number | string;
     joinUrl: string;
+    /** Optional physical meeting metadata (not required for webinar/legacy callers). */
+    bookingType?: 'cal_id' | 'webinar_gg';
+    meetingFormat?: string;
+    venueAddress?: string;
   };
   conversion_sponsor_discussion_dl: {
     prospectName: string;

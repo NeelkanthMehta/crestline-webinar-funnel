@@ -5,6 +5,13 @@ import {
   normalizePhoneKey,
   type QueryRunner,
 } from './db.ts';
+import {
+  INVALID_PHYSICAL_MEETING_CONFIG_CODE,
+  isGoogleMapsDirectionsUrl,
+  PHYSICAL_MEETING_EVENT_NAME,
+  resolvePhysicalEventDisplayName,
+  resolvePhysicalMeetingConfig,
+} from './physicalMeeting.ts';
 import { isDownlineTelegramAccountEligible } from './telegram.ts';
 import { parseProprietorDownlineId } from './telegramConfig.ts';
 import { normalizeWhatsAppRecipient, sendWhatsAppNotification } from './whatsapp.ts';
@@ -1349,12 +1356,17 @@ export async function validateTransactionalJobEligibility(
 }
 
 /**
- * Derives a safe, token-free display label for a Cal.id meeting platform from a URL.
+ * Derives a safe, token-free display label for a Cal.id meeting location/platform.
  * Never exposes query strings, paths, fragments, or private meeting tokens.
+ * Never classifies Google Maps as an online video meeting platform, and never
+ * treats the Cal.id booking page as meeting venue directions.
  */
 export function deriveCalIdMeetingPlatform(rawUrl: string | null | undefined): string {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return 'To be confirmed';
+  if (isGoogleMapsDirectionsUrl(trimmed)) {
+    return 'In-person (Google Maps directions)';
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
@@ -1367,7 +1379,7 @@ export function deriveCalIdMeetingPlatform(rawUrl: string | null | undefined): s
       return 'Microsoft Teams';
     }
     if (host === 'cal.id' || host.endsWith('.cal.id') || host === 'cal.com' || host.endsWith('.cal.com')) {
-      return 'Cal.id (Online 1-on-1)';
+      return 'Cal.id Booking Link (Not Directions)';
     }
     return host ? `Online Video (${host})` : 'To be confirmed';
   } catch {
@@ -1385,6 +1397,8 @@ export interface PostBookingNotificationInput {
   fallbackTimeLabel?: string;
   leadJoinUrl: string;
   dlJoinUrl?: string;
+  /** Optional effective Cal.id URL override (e.g., from app_meta) validated with physical config. */
+  calIdUrl?: string;
   meetingPlatform?: string;
   bookingRef: string;
   bookingKeySuffix: string;
@@ -1437,15 +1451,40 @@ export async function prepareAndPersistPostBookingJobs(
     { lockAlreadyHeld: options.lockAlreadyHeld ?? true }
   );
 
+  const env = getEnv();
+  const isCalId = input.bookingType === 'cal_id';
+  const physicalConfig = isCalId
+    ? resolvePhysicalMeetingConfig(env, { calIdUrl: input.calIdUrl })
+    : null;
+  if (isCalId && physicalConfig && !physicalConfig.valid) {
+    console.error(
+      `[BookingConfirmation] ${INVALID_PHYSICAL_MEETING_CONFIG_CODE} for lead=${input.lead.id} (${input.bookingKeySuffix}): ${physicalConfig.errors.join(' | ')}`
+    );
+  }
+
   const { hasTimestamp, eventDate, eventTime, eventDateTime } = resolveBookingDateTimeLabels({
     eventStartUtc: input.eventStartUtc,
     fallbackDateLabel: input.fallbackDateLabel,
     fallbackTimeLabel: input.fallbackTimeLabel,
   });
-  const venueOrMode =
-    input.bookingType === 'cal_id'
-      ? 'Personal 1-on-1 Call (Cal ID)'
-      : 'Live Online Webinar (Webinar.gg)';
+  const effectiveEventName = isCalId
+    ? resolvePhysicalEventDisplayName(input.eventName)
+    : input.eventName;
+  const venueOrMode = isCalId
+    ? physicalConfig && physicalConfig.valid
+      ? physicalConfig.venueOrMode
+      : ''
+    : 'Live Online Webinar (Webinar.gg)';
+  const effectiveLeadJoinUrl = isCalId
+    ? physicalConfig && physicalConfig.valid
+      ? physicalConfig.mapsDirectionsUrl
+      : ''
+    : input.leadJoinUrl;
+  const effectiveDlJoinUrl = isCalId
+    ? physicalConfig && physicalConfig.valid
+      ? physicalConfig.mapsDirectionsUrl
+      : ''
+    : input.dlJoinUrl || input.leadJoinUrl;
 
   let leadConfirmJob: WhatsAppOutboundJobRow | null = null;
   let dlConfirmJob: WhatsAppOutboundJobRow | null = null;
@@ -1472,15 +1511,28 @@ export async function prepareAndPersistPostBookingJobs(
         leadName: input.lead.name,
         eventDate,
         eventTime,
-        venueOrMode,
-        joinUrl: input.leadJoinUrl,
+        venueOrMode: venueOrMode || 'Invalid physical meeting configuration',
+        joinUrl: effectiveLeadJoinUrl || 'Invalid physical meeting configuration',
       },
       metadata: {
         bookingType: input.bookingType,
         bookingRef: input.bookingRef,
+        ...(isCalId ? { meetingFormat: physicalConfig?.formatLabel || 'In-person' } : {}),
       },
     };
-    if (!whatsappEnabled) {
+    if (isCalId && physicalConfig && !physicalConfig.valid) {
+      leadConfirmJob = await recordBlockedOutboundJob(
+        {
+          ...leadConfirmInput,
+          channel: 'whatsapp',
+          recipientRole: 'lead',
+          provider: 'wanotifier',
+          reasonCode: INVALID_PHYSICAL_MEETING_CONFIG_CODE,
+          reasonMessage: `Physical meeting configuration is invalid; notification blocked to prevent misleading details (${physicalConfig.errors.join('; ')}).`,
+        },
+        txRunner
+      );
+    } else if (!whatsappEnabled) {
       leadConfirmJob = await recordBlockedOutboundJob(
         {
           ...leadConfirmInput,
@@ -1527,9 +1579,11 @@ export async function prepareAndPersistPostBookingJobs(
       eventDate?: string;
       eventTime?: string;
       meetingPlatform?: string;
+      meetingFormat?: string;
+      venueAddress?: string;
+      directionsUrl?: string;
     }
   ): Promise<WhatsAppOutboundJobRow | null> => {
-    const dlEligibility = await checkDlTelegram(targetDl, txRunner);
     const dlJobInput = {
       jobKey: `crestline_booking_confirmation_dl:dl:${targetDl.id}:lead:${input.lead.id}:${input.bookingKeySuffix}`,
       channel: 'telegram' as const,
@@ -1548,6 +1602,17 @@ export async function prepareAndPersistPostBookingJobs(
         recipientKind,
       },
     };
+    if (isCalId && physicalConfig && !physicalConfig.valid) {
+      return recordBlockedOutboundJob(
+        {
+          ...dlJobInput,
+          reasonCode: INVALID_PHYSICAL_MEETING_CONFIG_CODE,
+          reasonMessage: `Physical meeting configuration is invalid; notification blocked to prevent misleading details (${physicalConfig.errors.join('; ')}).`,
+        },
+        txRunner
+      );
+    }
+    const dlEligibility = await checkDlTelegram(targetDl, txRunner);
     if (!dlEligibility.allowed) {
       if (isTelegramUnavailableReason(dlEligibility.reasonCode)) {
         const blocked = await recordBlockedOutboundJob(
@@ -1598,25 +1663,30 @@ export async function prepareAndPersistPostBookingJobs(
 
   const sponsorName =
     dl ? dl.member_name?.trim() || dl.sponsor_code?.trim() || 'Assigned Partner' : 'Unassigned';
-  const meetingPlatform =
-    input.meetingPlatform !== undefined
+  const meetingPlatform = isCalId
+    ? physicalConfig?.formatLabel || 'In-person'
+    : input.meetingPlatform !== undefined
       ? (input.meetingPlatform.trim() || 'To be confirmed')
-      : deriveCalIdMeetingPlatform(input.dlJoinUrl || input.leadJoinUrl);
+      : deriveCalIdMeetingPlatform(effectiveDlJoinUrl);
 
   const sharedDlVariables = {
     participantName: input.lead.name,
     participantMobile: leadPhoneCheck.ok ? leadPhoneCheck.recipient.e164 : input.lead.phone,
     participantEmail,
-    eventName: input.eventName,
+    eventName: effectiveEventName,
     eventDateTime,
     bookingRef: input.bookingRef,
-    ...(input.bookingType === 'cal_id'
+    ...(isCalId
       ? {
           bookingType: 'cal_id' as const,
           sponsorName,
           eventDate,
           eventTime,
           meetingPlatform,
+          meetingFormat: physicalConfig?.formatLabel || 'In-person',
+          venueAddress: physicalConfig && physicalConfig.valid ? physicalConfig.venueAddress : '',
+          directionsUrl:
+            physicalConfig && physicalConfig.valid ? physicalConfig.mapsDirectionsUrl : '',
         }
       : {}),
   };
@@ -1639,7 +1709,7 @@ export async function prepareAndPersistPostBookingJobs(
 
   // 4. Schedule next-day, alternate-day, event-day morning, and final 60-min reminders
   let remindersScheduled = 0;
-  if (hasTimestamp) {
+  if (hasTimestamp && (!isCalId || physicalConfig?.valid)) {
     remindersScheduled = await scheduleBookingReminders(
       {
         bookingType: input.bookingType,
@@ -1647,8 +1717,9 @@ export async function prepareAndPersistPostBookingJobs(
         downline: dl,
         eventStartUtc: input.eventStartUtc!,
         bookedAtUtc: bookedAtIso,
-        leadJoinUrl: input.leadJoinUrl,
-        dlJoinUrl: input.dlJoinUrl || input.leadJoinUrl,
+        leadJoinUrl: effectiveLeadJoinUrl,
+        dlJoinUrl: effectiveDlJoinUrl,
+        calIdUrl: input.calIdUrl,
         webinarRegistrationId: input.webinarRegistrationId ?? null,
         webinarId: input.webinarId ?? null,
       },
@@ -1798,6 +1869,7 @@ export async function scheduleBookingReminders(
     bookedAtUtc: string | Date;
     leadJoinUrl: string;
     dlJoinUrl?: string;
+    calIdUrl?: string;
     webinarRegistrationId?: number | null;
     webinarId?: string | null;
   },
@@ -1809,6 +1881,21 @@ export async function scheduleBookingReminders(
 ): Promise<number> {
   const env = (options.getEnv ?? (() => process.env))();
   const whatsappEnabled = isWhatsAppLeadNotificationsEnabled(env);
+  const isCalId = input.bookingType === 'cal_id';
+  const physicalConfig = isCalId
+    ? resolvePhysicalMeetingConfig(env, { calIdUrl: input.calIdUrl })
+    : null;
+  if (isCalId && physicalConfig && !physicalConfig.valid) {
+    console.error(
+      `[ReminderSchedule] ${INVALID_PHYSICAL_MEETING_CONFIG_CODE} for lead=${input.lead.id}; skipping physical meeting reminder scheduling: ${physicalConfig.errors.join(' | ')}`
+    );
+    return 0;
+  }
+  const effectiveLeadJoinUrl = isCalId && physicalConfig ? physicalConfig.mapsDirectionsUrl : input.leadJoinUrl;
+  const effectiveDlJoinUrl = isCalId && physicalConfig
+    ? physicalConfig.mapsDirectionsUrl
+    : input.dlJoinUrl || input.leadJoinUrl;
+
   const eventIso =
     input.eventStartUtc instanceof Date
       ? input.eventStartUtc.toISOString()
@@ -1826,7 +1913,7 @@ export async function scheduleBookingReminders(
   const eventDate = formatIstEventDate(eventIso);
   const eventTime = formatIstEventTime(eventIso);
   const scopePrefix =
-    input.bookingType === 'cal_id'
+    isCalId
       ? `lead:${input.lead.id}:cal:${startEpochSec}`
       : `webinar:${input.webinarRegistrationId ?? input.lead.id}:${input.webinarId || 'occ'}:${startEpochSec}`;
 
@@ -1860,7 +1947,7 @@ export async function scheduleBookingReminders(
           leadName: input.lead.name,
           eventDate,
           eventTime,
-          joinUrl: input.leadJoinUrl,
+          joinUrl: effectiveLeadJoinUrl,
         },
         flagSync: {
           table: targetTable,
@@ -1873,6 +1960,7 @@ export async function scheduleBookingReminders(
           webinarId: input.webinarId ?? null,
           eventStartUtc: eventIso,
           istDateKey: rem.istDateKey,
+          ...(isCalId ? { meetingFormat: physicalConfig?.formatLabel || 'In-person' } : {}),
         },
       };
       const inserted = whatsappEnabled
@@ -1911,7 +1999,7 @@ export async function scheduleBookingReminders(
           leadName: input.lead.name,
           eventDate,
           eventTime,
-          joinUrl: input.leadJoinUrl,
+          joinUrl: effectiveLeadJoinUrl,
         },
         flagSync: {
           table: targetTable,
@@ -1922,6 +2010,7 @@ export async function scheduleBookingReminders(
           bookingType: input.bookingType,
           webinarId: input.webinarId ?? null,
           eventStartUtc: eventIso,
+          ...(isCalId ? { meetingFormat: physicalConfig?.formatLabel || 'In-person' } : {}),
         },
       };
       const inserted = whatsappEnabled
@@ -1942,17 +2031,32 @@ export async function scheduleBookingReminders(
   }
 
   // Schedule final 60-minute DL reminder strictly on Telegram (NO WhatsApp fallback)
-  const checkDlTelegram = options.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
+  const checkDlTelegram =
+    options.checkDownlineTelegramEligible ??
+    ((dl: DownlineRecord, r: QueryRunner) => isDownlineTelegramEligible(dl, r, env));
   if (plan.final60m && input.downline && input.downline.is_active) {
     const dlEligibility = await checkDlTelegram(input.downline, runner);
     const dlJobKey =
-      input.bookingType === 'cal_id'
+      isCalId
         ? `crestline_reminder_final_dl:dl:${input.downline.id}:lead:${input.lead.id}:cal:${startEpochSec}`
         : `crestline_reminder_final_dl:dl:${input.downline.id}:webinar:${input.webinarId || 'occ'}:${startEpochSec}`;
     const dlJoinUrl =
       input.bookingType === 'webinar_gg'
-        ? sanitizeDlWebinarJoinUrl(input.dlJoinUrl || input.leadJoinUrl)
-        : input.dlJoinUrl || input.leadJoinUrl;
+        ? sanitizeDlWebinarJoinUrl(effectiveDlJoinUrl)
+        : effectiveDlJoinUrl;
+    const dlReminderVariables = {
+      eventDate,
+      eventTime,
+      participantCount: String(1),
+      joinUrl: dlJoinUrl,
+      ...(isCalId && physicalConfig
+        ? {
+            bookingType: 'cal_id' as const,
+            meetingFormat: physicalConfig.formatLabel,
+            venueAddress: physicalConfig.venueAddress,
+          }
+        : {}),
+    };
 
     let participantCount = 1;
     let shouldScheduleDl = true;
@@ -1967,6 +2071,7 @@ export async function scheduleBookingReminders(
         shouldScheduleDl = false;
       }
     }
+    dlReminderVariables.participantCount = String(participantCount);
 
     if (!shouldScheduleDl) {
       console.info(
@@ -1982,18 +2087,13 @@ export async function scheduleBookingReminders(
             workflow: 'crestline_reminder_final_dl',
             destinationPhone: '',
             recipientName: input.downline.member_name || input.downline.sponsor_code || 'Partner',
-            leadId: input.bookingType === 'cal_id' ? input.lead.id : null,
+            leadId: isCalId ? input.lead.id : null,
             webinarRegistrationId:
               input.bookingType === 'webinar_gg' ? (input.webinarRegistrationId ?? null) : null,
             downlineId: input.downline.id,
             scheduledFor: plan.final60m.scheduledForUtc,
             expiresAt: plan.final60m.expiresAtUtc,
-            variables: {
-              eventDate,
-              eventTime,
-              participantCount: String(participantCount),
-              joinUrl: dlJoinUrl,
-            },
+            variables: dlReminderVariables,
             metadata: {
               bookingType: input.bookingType,
               webinarId: input.webinarId ?? null,
@@ -2025,18 +2125,13 @@ export async function scheduleBookingReminders(
           workflow: 'crestline_reminder_final_dl',
           destinationPhone: '',
           recipientName: input.downline.member_name || input.downline.sponsor_code || 'Partner',
-          leadId: input.bookingType === 'cal_id' ? input.lead.id : null,
+          leadId: isCalId ? input.lead.id : null,
           webinarRegistrationId:
             input.bookingType === 'webinar_gg' ? (input.webinarRegistrationId ?? null) : null,
           downlineId: input.downline.id,
           scheduledFor: plan.final60m.scheduledForUtc,
           expiresAt: plan.final60m.expiresAtUtc,
-          variables: {
-            eventDate,
-            eventTime,
-            participantCount: String(participantCount),
-            joinUrl: dlJoinUrl,
-          },
+          variables: dlReminderVariables,
           metadata: {
             bookingType: input.bookingType,
             webinarId: input.webinarId ?? null,
@@ -2301,6 +2396,7 @@ export async function applyCalIdRescheduleInTx(
     calBookingUid: string | null;
     newStartUtc: string;
     newJoinUrl: string;
+    calIdUrl?: string;
     meetingPlatform?: string;
     eventName?: string;
     skipLeadRowUpdate?: boolean;
@@ -2322,6 +2418,12 @@ export async function applyCalIdRescheduleInTx(
     runner: txRunner,
   });
 
+  const physicalConfig = resolvePhysicalMeetingConfig((options.getEnv ?? (() => process.env))(), {
+    calIdUrl: input.calIdUrl,
+  });
+  const resolvedEventName = resolvePhysicalEventDisplayName(input.eventName);
+  const resolvedJoinUrl = physicalConfig.valid ? physicalConfig.mapsDirectionsUrl : '';
+
   if (!input.skipLeadRowUpdate) {
     await txRunner.query(
       `UPDATE leads
@@ -2337,8 +2439,8 @@ export async function applyCalIdRescheduleInTx(
       [
         input.calBookingUid || '',
         input.newStartUtc,
-        input.newJoinUrl,
-        input.eventName || 'Personal 1-on-1 Call',
+        resolvedJoinUrl,
+        resolvedEventName,
         input.lead.id,
       ]
     );
@@ -2350,11 +2452,12 @@ export async function applyCalIdRescheduleInTx(
       bookingType: 'cal_id',
       lead: input.lead,
       downlineId: input.downlineId,
-      eventName: input.eventName || 'Personal 1-on-1 Call',
+      eventName: resolvedEventName || PHYSICAL_MEETING_EVENT_NAME,
       eventStartUtc: input.newStartUtc,
-      leadJoinUrl: input.newJoinUrl,
-      dlJoinUrl: input.newJoinUrl,
-      meetingPlatform: input.meetingPlatform,
+      leadJoinUrl: resolvedJoinUrl,
+      dlJoinUrl: resolvedJoinUrl,
+      calIdUrl: input.calIdUrl,
+      meetingPlatform: physicalConfig.formatLabel,
       bookingRef: `CAL-${input.calBookingUid || input.lead.id}`,
       bookingKeySuffix: `cal:${input.calBookingUid || 'default'}:resched:${epochSec || nowIso}`,
       isReschedule: true,

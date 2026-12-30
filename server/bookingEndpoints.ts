@@ -1,6 +1,24 @@
 import crypto from 'crypto';
 import type { Request, Response } from 'express';
 import {
+  createAdminAuthRateLimiter,
+  resolveTrustedClientIp,
+} from './auth.ts';
+import {
+  extractCalIdBookingRef,
+  extractCalIdEventTypeId,
+  extractCalIdVerifiedLifecycleFields,
+  findActiveCalIdBookingForLead,
+  generateCalIdBookingRef,
+  normalizeCalEventLink,
+  resolveCalIdIntentTtlMs,
+  revokeActiveIntentsForLead,
+} from './calIdCorrelation.ts';
+import {
+  extractLeadBookingAuthToken,
+  verifyLeadBookingAuthToken,
+} from './leadAuth.ts';
+import {
   buildWebinarOperationKey,
   canonicalizeCalIdEventType,
   claimWebinarBookingOpForDispatch,
@@ -32,6 +50,7 @@ import {
   query,
   type QueryRunner,
   resolveLeadBookingRouting,
+  validateAndNormalizeIndianMobile,
   withTransaction,
 } from './db.ts';
 import {
@@ -49,8 +68,14 @@ import {
 } from './notificationScheduler.ts';
 import { updateLeadLastMeaningfulInteraction } from './privacyInteraction.ts';
 import {
+  DEFAULT_CAL_ID_URL,
+  INVALID_PHYSICAL_MEETING_CONFIG_CODE,
+  PHYSICAL_MEETING_EVENT_NAME,
+  resolvePhysicalMeetingConfig,
+} from './physicalMeeting.ts';
+import {
   collectWebhookRecords,
-  safeHttpUrl,
+  webhookScalar,
   webhookText,
 } from './webhookUtils.ts';
 import {
@@ -205,6 +230,198 @@ export interface CalIdWebhookDeps {
  * phone-locked transaction as the booking update, then dispatches persisted jobs
  * post-commit via their durable job IDs.
  */
+const CAL_ID_EXCLUDED_IDENTITY_BRANCHES = new Set([
+  'organizer',
+  'organiser',
+  'host',
+  'hosts',
+  'owner',
+  'user',
+  'users',
+  'team',
+  'calendar',
+  'account',
+  'business',
+  'profile',
+  'previous_contact',
+  'notes',
+  'additionalnotes',
+  'additional_notes',
+  'description',
+  'metadata',
+  'location',
+  'destination',
+  'custominputs',
+]);
+
+const CAL_ID_CONTAINER_KEYS = ['payload', 'data', 'booking'] as const;
+const CAL_ID_ATTENDEE_PHONE_KEYS = [
+  'attendeePhoneNumber',
+  'attendee_phone_number',
+  'attendeePhone',
+  'attendee_phone',
+  'phoneNumber',
+  'phone_number',
+  'phone',
+  'whatsappPhone',
+  'whatsapp_phone',
+  'waId',
+] as const;
+
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Extracts attendee identity strictly from appropriate attendee and booking-response
+ * fields while explicitly excluding organizer/host/owner/user/notes/metadata branches.
+ *
+ * Detects conflicting or malformed attendee phone values rather than silently
+ * picking the first matching phone or falling back to an organizer phone.
+ */
+export function extractCalIdAttendeeIdentity(root: unknown): {
+  phoneKey: string | null;
+  phoneConflict: boolean;
+  phoneInvalid: boolean;
+  identityReasonCode: 'CONFLICTING_ATTENDEE_PHONE' | 'INVALID_ATTENDEE_PHONE' | null;
+  attendeeNameHint: string | null;
+  attendeeEmail: string;
+} {
+  const validPhoneKeys = new Set<string>();
+  const invalidRawValues: string[] = [];
+  const attendeeRecords: Array<Record<string, unknown>> = [];
+  const seenObjects = new WeakSet<object>();
+
+  const pushAttendeeRecord = (obj: Record<string, unknown> | null) => {
+    if (!obj || seenObjects.has(obj)) return;
+    seenObjects.add(obj);
+    attendeeRecords.push(obj);
+  };
+
+  const addPhoneCandidate = (rawValue: unknown) => {
+    const scalar = webhookScalar(rawValue);
+    if (!scalar) return;
+    const normalized = normalizePhoneKey(scalar);
+    if (normalized) {
+      validPhoneKeys.add(normalized);
+    } else {
+      invalidRawValues.push(scalar.slice(0, 40));
+    }
+  };
+
+  // Walk booking containers (root, payload, data, booking) without descending into
+  // excluded branches like organizer/host/notes/metadata.
+  const bookingRoots: Array<Record<string, unknown>> = [];
+  const rootObj = asPlainObject(root);
+  if (rootObj) {
+    const queue: Array<{ obj: Record<string, unknown>; depth: number }> = [{ obj: rootObj, depth: 0 }];
+    const visitedRoots = new WeakSet<object>();
+    while (queue.length > 0 && bookingRoots.length < 16) {
+      const { obj, depth } = queue.shift()!;
+      if (visitedRoots.has(obj) || depth > 4) continue;
+      visitedRoots.add(obj);
+      bookingRoots.push(obj);
+      for (const key of CAL_ID_CONTAINER_KEYS) {
+        const nested = asPlainObject(obj[key]);
+        if (nested) queue.push({ obj: nested, depth: depth + 1 });
+      }
+    }
+  }
+
+  // 1. Booking-response fields (e.g. `responses.attendeePhoneNumber` or `{ value: ... }`)
+  for (const container of bookingRoots) {
+    const responses = asPlainObject(container.responses);
+    if (responses) {
+      for (const key of CAL_ID_ATTENDEE_PHONE_KEYS) {
+        if (responses[key] !== undefined) {
+          addPhoneCandidate(responses[key]);
+        }
+      }
+      pushAttendeeRecord(responses);
+    }
+
+    // 2. Explicit `attendees` array entries
+    if (Array.isArray(container.attendees)) {
+      for (const entry of container.attendees) {
+        const attObj = asPlainObject(entry);
+        if (!attObj) continue;
+        pushAttendeeRecord(attObj);
+        for (const key of CAL_ID_ATTENDEE_PHONE_KEYS) {
+          if (attObj[key] !== undefined) {
+            addPhoneCandidate(attObj[key]);
+          }
+        }
+      }
+    }
+
+    // 3. Explicit attendee/customer/lead single objects
+    for (const subKey of ['attendee', 'customer', 'lead'] as const) {
+      const subObj = asPlainObject(container[subKey]);
+      if (!subObj) continue;
+      pushAttendeeRecord(subObj);
+      for (const key of CAL_ID_ATTENDEE_PHONE_KEYS) {
+        if (subObj[key] !== undefined) {
+          addPhoneCandidate(subObj[key]);
+        }
+      }
+    }
+
+    // 4. Direct attendee/phone scalar properties on the booking root itself
+    for (const key of CAL_ID_ATTENDEE_PHONE_KEYS) {
+      if (CAL_ID_EXCLUDED_IDENTITY_BRANCHES.has(key.toLowerCase())) continue;
+      if (container[key] !== undefined) {
+        addPhoneCandidate(container[key]);
+      }
+    }
+  }
+
+  // Extract attendee name and email ONLY from attendee/response objects or
+  // explicit booking-root fields (never from organizer/host/owner/notes).
+  const safeNameSources = [...attendeeRecords, ...bookingRoots];
+  const attendeeName = webhookText(safeNameSources, [
+    'attendeeName',
+    'attendee_name',
+    'fullName',
+    'full_name',
+    'name',
+  ]);
+  const firstName = webhookText(safeNameSources, ['firstName', 'first_name']);
+  const lastName = webhookText(safeNameSources, ['lastName', 'last_name']);
+  const attendeeNameHint =
+    (attendeeName || [firstName, lastName].filter(Boolean).join(' ')).slice(0, 80) || null;
+  const attendeeEmail = webhookText(safeNameSources, [
+    'attendeeEmail',
+    'attendee_email',
+    'email',
+  ]).toLowerCase();
+
+  let phoneKey: string | null = null;
+  let phoneConflict = false;
+  let phoneInvalid = false;
+  let identityReasonCode: 'CONFLICTING_ATTENDEE_PHONE' | 'INVALID_ATTENDEE_PHONE' | null = null;
+
+  if (validPhoneKeys.size > 1 || (validPhoneKeys.size === 1 && invalidRawValues.length > 0)) {
+    phoneConflict = true;
+    identityReasonCode = 'CONFLICTING_ATTENDEE_PHONE';
+  } else if (validPhoneKeys.size === 1) {
+    phoneKey = Array.from(validPhoneKeys)[0];
+  } else if (invalidRawValues.length > 0) {
+    phoneInvalid = true;
+    identityReasonCode = 'INVALID_ATTENDEE_PHONE';
+  }
+
+  return {
+    phoneKey,
+    phoneConflict,
+    phoneInvalid,
+    identityReasonCode,
+    attendeeNameHint,
+    attendeeEmail,
+  };
+}
+
 export function createCalIdWebhookHandler(deps: CalIdWebhookDeps = {}) {
   const getWebhookSecret = deps.getWebhookSecret ?? (() => process.env.CAL_ID_WEBHOOK_SECRET);
   const isProduction = deps.isProduction ?? (() => process.env.NODE_ENV === 'production');
@@ -213,7 +430,7 @@ export function createCalIdWebhookHandler(deps: CalIdWebhookDeps = {}) {
   const getConfigFn =
     deps.getPublicFunnelConfigFn ??
     (async () => ({
-      CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
+      CAL_ID_URL: DEFAULT_CAL_ID_URL,
       WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
       WEBINAR_GG_SERIES_ID: '',
       WEBINAR_GG_SLOT_1_ID: '',
@@ -291,32 +508,16 @@ export function createCalIdWebhookHandler(deps: CalIdWebhookDeps = {}) {
       return;
     }
 
-    const phoneRaw = webhookText(records, [
-      'phone',
-      'phoneNumber',
-      'phone_number',
-      'whatsappPhone',
-      'whatsapp_phone',
-      'waId',
-      'attendeePhone',
-      'attendee_phone',
-    ]);
-    const phoneKey = normalizePhoneKey(phoneRaw);
-    const attendeeName = webhookText(records, [
-      'attendeeName',
-      'attendee_name',
-      'fullName',
-      'full_name',
-      'name',
-    ]);
-    const firstName = webhookText(records, ['firstName', 'first_name']);
-    const lastName = webhookText(records, ['lastName', 'last_name']);
-    const attendeeNameHint = (attendeeName || [firstName, lastName].filter(Boolean).join(' ')).slice(0, 80) || null;
-    const attendeeEmail = webhookText(records, ['email', 'attendeeEmail', 'attendee_email']).toLowerCase();
+    const attendeeIdentity = extractCalIdAttendeeIdentity(req.body);
+    const phoneKey = attendeeIdentity.phoneKey;
+    const attendeeNameHint = attendeeIdentity.attendeeNameHint;
+    const attendeeEmail = attendeeIdentity.attendeeEmail;
+    const verifiedFields = extractCalIdVerifiedLifecycleFields(req.body);
+    const refInfo = extractCalIdBookingRef(req.body);
     const eventTitle =
       webhookText(records, ['title', 'eventTitle', 'event_title', 'eventType']) ||
-      'Personal 1-on-1 Call';
-    const startRaw = webhookText(records, [
+      PHYSICAL_MEETING_EVENT_NAME;
+    const startRaw = verifiedFields.startTimeRaw || webhookText(records, [
       'startTime',
       'start_time',
       'startAt',
@@ -328,30 +529,25 @@ export function createCalIdWebhookHandler(deps: CalIdWebhookDeps = {}) {
     ]);
     const parsedStart = startRaw ? new Date(startRaw) : null;
     const appointmentStart =
-      parsedStart && Number.isFinite(parsedStart.getTime()) ? parsedStart.toISOString() : null;
-    const joinCandidate = webhookText(records, [
-      'meetingUrl',
-      'meeting_url',
-      'joinUrl',
-      'join_url',
-      'videoCallUrl',
-      'video_call_url',
-    ]);
-    const joinUrl = safeHttpUrl(joinCandidate, '');
-    const bookingUid = webhookText(records, [
-      'uid',
-      'bookingUid',
-      'booking_uid',
-      'bookingId',
-      'booking_id',
-    ]) || null;
-    const rescheduleUid = webhookText(records, [
-      'rescheduleUid',
-      'rescheduledFromUid',
-      'reschedule_uid',
-    ]) || null;
+      verifiedFields.startTimeIso ||
+      (parsedStart && Number.isFinite(parsedStart.getTime()) ? parsedStart.toISOString() : null);
+    const appointmentEnd = verifiedFields.endTimeIso;
+    // Physical Cal.id meetings must never accept arbitrary webhook URLs as venue directions
+    // or substitute online meeting links. Directions come exclusively from validated config.
+    const joinUrl = '';
+    const bookingUid =
+      verifiedFields.bookingUid ||
+      webhookText(records, ['uid', 'bookingUid', 'booking_uid']) ||
+      null;
+    const calBookingId = verifiedFields.calBookingId;
+    const calEventTypeId = extractCalIdEventTypeId(req.body);
+    const rescheduleUid =
+      verifiedFields.rescheduleUid ||
+      webhookText(records, ['rescheduleUid', 'rescheduledFromUid', 'reschedule_uid']) ||
+      null;
     const providerCreatedAt = webhookText(records.slice(0, 3), ['createdAt', 'created_at']) || null;
-    // Only read documented event IDs (NEVER retry delivery headers like x-cal-delivery-id).
+    // Only read documented event IDs (note: diagnostics confirmed x-cal-event-id and
+    // x-cal-delivery-id are absent on Cal.id deliveries; never depend on delivery headers).
     const providerEventId =
       webhookText(records.slice(0, 3), ['eventId', 'event_id', 'webhookEventId']) ||
       firstHeaderOrQueryValue(req.headers['x-cal-event-id']) ||
@@ -376,25 +572,55 @@ export function createCalIdWebhookHandler(deps: CalIdWebhookDeps = {}) {
       statusRaw,
     });
 
+    const hasRefConflictOrMalformed =
+      refInfo.status === 'conflict' || refInfo.status === 'malformed';
+    const hasIdentityIssue =
+      identityAmbiguous ||
+      attendeeIdentity.phoneConflict ||
+      attendeeIdentity.phoneInvalid ||
+      hasRefConflictOrMalformed;
+    const initialReasonCode = identityAmbiguous
+      ? 'MISSING_EVENT_IDENTITY'
+      : attendeeIdentity.identityReasonCode || refInfo.reasonCode;
+    const initialEventState = identityAmbiguous
+      ? 'ambiguous'
+      : attendeeIdentity.phoneConflict ||
+          attendeeIdentity.phoneInvalid ||
+          hasRefConflictOrMalformed
+        ? 'conflict'
+        : 'pending';
+
     const eventPayload: CalIdEventPayload = {
       kind: 'cal_id_event',
-      eventState: identityAmbiguous ? 'ambiguous' : 'pending',
+      eventState: initialEventState,
       normalizedEvent: effectiveNormEvent,
       bookingUid,
+      calBookingId,
+      calEventTypeId,
       rescheduleUid,
       eventTitle: eventTitle.slice(0, 200),
       appointmentStart,
+      appointmentEnd,
       startRaw: startRaw ? startRaw.slice(0, 80) : null,
       joinUrl: joinUrl || null,
       phoneKey,
+      phoneConflict: attendeeIdentity.phoneConflict,
+      phoneInvalid: attendeeIdentity.phoneInvalid,
+      identityReasonCode: attendeeIdentity.identityReasonCode,
+      refHash: refInfo.refHash,
+      refHint: refInfo.refHint,
+      refStatus: refInfo.status,
+      refBothLocationsPresent: refInfo.bothLocationsPresent,
+      refReasonCode: refInfo.reasonCode,
+      receivedAtIso: nowIso,
       attendeeNameHint,
       attendeeEmailHash: attendeeEmail ? sha256Hex(attendeeEmail, 16) : null,
       providerCreatedAt,
       providerEventId,
       identityAmbiguous,
       matchedLeadId: null,
-      manualReconciliation: identityAmbiguous,
-      reasonCode: identityAmbiguous ? 'MISSING_EVENT_IDENTITY' : null,
+      manualReconciliation: hasIdentityIssue,
+      reasonCode: initialReasonCode,
       updatedAtIso: nowIso,
     };
 
@@ -497,6 +723,282 @@ export function createCalIdWebhookHandler(deps: CalIdWebhookDeps = {}) {
   };
 }
 
+export const calIdBookingIntentIpRateLimiter = createAdminAuthRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxPerIp: 30,
+  maxGlobal: 300,
+});
+
+export const calIdBookingIntentLeadRateLimiter = createAdminAuthRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxPerIp: 10,
+  maxGlobal: 300,
+});
+
+export interface CalIdBookingIntentDeps {
+  withTransactionFn?: typeof withTransaction;
+  getPublicFunnelConfigFn?: () => Promise<FunnelConfigForBooking>;
+  getNowMs?: () => number;
+  getEnv?: () => Record<string, string | undefined>;
+  ipRateLimiter?: ReturnType<typeof createAdminAuthRateLimiter>;
+  leadRateLimiter?: ReturnType<typeof createAdminAuthRateLimiter>;
+}
+
+/**
+ * Issues a server-authorised, opaque, high-entropy Cal.id booking reference
+ * (`cwf1_<32-hex>`) bound to the authenticated lead, funnel session, assigned
+ * sponsor, intended Cal.id event link, and expiry.
+ *
+ * Security invariants:
+ * - Requires a valid server-signed `booking_auth_token` issued by `POST /api/lead`.
+ * - Never trusts a client-supplied `lead_id` without matching token claims.
+ * - Verifies DB `leads.session_id` equals the authorised session ID.
+ * - Stores only `sha256(rawRef)` (`ref_hash`) and a non-bearer `ref_hint` in DB.
+ * - Revokes any prior active intent for the same lead so active intents stay capped at 1.
+ * - Refuses to mint a new intent if the lead already holds an active Cal.id booking.
+ */
+export function createCalIdBookingIntentHandler(deps: CalIdBookingIntentDeps = {}) {
+  const withTransactionFn = deps.withTransactionFn ?? withTransaction;
+  const getConfigFn =
+    deps.getPublicFunnelConfigFn ??
+    (async () => ({
+      CAL_ID_URL: DEFAULT_CAL_ID_URL,
+      WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
+      WEBINAR_GG_SERIES_ID: '',
+      WEBINAR_GG_SLOT_1_ID: '',
+      WEBINAR_GG_SLOT_1_LABEL: 'Today at 7:00 PM IST',
+      WEBINAR_GG_SLOT_2_ID: '',
+      WEBINAR_GG_SLOT_2_LABEL: 'Tomorrow at 11:00 AM IST',
+    }));
+  const getNowMs = deps.getNowMs ?? Date.now;
+  const getEnv = deps.getEnv ?? (() => process.env);
+  const ipLimiter = deps.ipRateLimiter ?? calIdBookingIntentIpRateLimiter;
+  const leadLimiter = deps.leadRateLimiter ?? calIdBookingIntentLeadRateLimiter;
+
+  return async function handleCreateCalIdBookingIntent(
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Vary', 'Authorization');
+
+    const clientIp = resolveTrustedClientIp(req);
+    const ipReservation = ipLimiter.reserve(clientIp);
+    if (!ipReservation.allowed) {
+      res.setHeader('Retry-After', String(ipReservation.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: 'Too many booking preparation requests. Please wait a moment and try again.',
+        code: 'RATE_LIMITED',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const sessionId =
+      typeof body.session_id === 'string'
+        ? body.session_id.trim().slice(0, 80)
+        : typeof body.sessionId === 'string'
+          ? body.sessionId.trim().slice(0, 80)
+          : '';
+    if (!sessionId || sessionId.length < 8) {
+      res.status(400).json({
+        ok: false,
+        error: 'A valid funnel session is required to prepare your booking.',
+        code: 'MISSING_SESSION_ID',
+      });
+      return;
+    }
+
+    const rawLeadIdInput = body.lead_id ?? body.leadId;
+    let suppliedLeadId: number | null = null;
+    if (rawLeadIdInput !== undefined && rawLeadIdInput !== null && rawLeadIdInput !== '') {
+      const parsed =
+        typeof rawLeadIdInput === 'number'
+          ? rawLeadIdInput
+          : typeof rawLeadIdInput === 'string' && /^\d+$/.test(rawLeadIdInput.trim())
+            ? Number.parseInt(rawLeadIdInput.trim(), 10)
+            : NaN;
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        res.status(400).json({
+          ok: false,
+          error: 'Invalid lead identifier.',
+          code: 'INVALID_LEAD_ID',
+        });
+        return;
+      }
+      suppliedLeadId = parsed;
+    }
+
+    const env = getEnv();
+    const token = extractLeadBookingAuthToken(req);
+    const auth = verifyLeadBookingAuthToken(token, {
+      expectedSessionId: sessionId,
+      env,
+      nowMs: getNowMs(),
+    });
+    if (!auth.ok) {
+      res.status(auth.code === 'AUTH_CONFIG_UNAVAILABLE' ? 503 : 401).json({
+        ok: false,
+        error:
+          auth.code === 'EXPIRED_LEAD_AUTH_TOKEN'
+            ? 'Your registration session has expired. Please re-enter your details to continue booking.'
+            : 'Authorised registration session required to prepare your booking.',
+        code: auth.code,
+      });
+      return;
+    }
+
+    if (suppliedLeadId !== null && suppliedLeadId !== auth.claims.lid) {
+      res.status(403).json({
+        ok: false,
+        error: 'Session is not authorised for the requested lead.',
+        code: 'FORBIDDEN_LEAD_MISMATCH',
+      });
+      return;
+    }
+
+    const leadReservation = leadLimiter.reserve(`lead:${auth.claims.lid}`);
+    if (!leadReservation.allowed) {
+      res.setHeader('Retry-After', String(leadReservation.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: 'Too many booking preparation attempts for this session. Please wait a moment.',
+        code: 'RATE_LIMITED',
+      });
+      return;
+    }
+
+    const config = await getConfigFn();
+    const physical = resolvePhysicalMeetingConfig(env, { calIdUrl: config.CAL_ID_URL });
+    const calEventLink = normalizeCalEventLink(physical.calIdUrl);
+    if (!physical.valid || !calEventLink) {
+      res.status(503).json({
+        ok: false,
+        error: 'In-person booking scheduler is temporarily unavailable. Please try again later.',
+        code: INVALID_PHYSICAL_MEETING_CONFIG_CODE,
+      });
+      return;
+    }
+
+    const nowMs = getNowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAtIso = new Date(nowMs + resolveCalIdIntentTtlMs(env)).toISOString();
+    const generated = generateCalIdBookingRef();
+
+    try {
+      const txOut = await withTransactionFn(async (client) => {
+        const leadRes = await client.query<{
+          id: number;
+          session_id: string;
+          phone: string;
+          sponsor_id: string | null;
+          assigned_downline_id: number | null;
+          booking_status: string | null;
+          cal_booking_uid: string | null;
+          booking_cancelled_at: string | Date | null;
+        }>(
+          `SELECT id, session_id, phone, sponsor_id, assigned_downline_id,
+                  booking_status, cal_booking_uid, booking_cancelled_at
+           FROM leads
+           WHERE id = $1
+           LIMIT 1`,
+          [auth.claims.lid]
+        );
+        const lead = leadRes.rows[0];
+        if (!lead) {
+          return { status: 404 as const, code: 'LEAD_NOT_FOUND', error: 'Registration record not found.' };
+        }
+        if (lead.session_id !== sessionId) {
+          return {
+            status: 403 as const,
+            code: 'SESSION_MISMATCH',
+            error: 'Session is not authorised for this registration record.',
+          };
+        }
+
+        const phoneCheck = validateAndNormalizeIndianMobile(lead.phone);
+        if (!phoneCheck.valid) {
+          return {
+            status: 400 as const,
+            code: 'INVALID_LEAD_PHONE',
+            error: 'A valid Indian mobile number is required before booking.',
+          };
+        }
+
+        await acquirePhoneLifecycleLock(client, phoneCheck.phoneKey);
+
+        const activeBooking = await findActiveCalIdBookingForLead(lead.id, client, false);
+        const hasLegacyActiveCal =
+          Boolean(lead.cal_booking_uid) &&
+          !lead.booking_cancelled_at &&
+          lead.booking_status === 'booked';
+        if (activeBooking || hasLegacyActiveCal) {
+          return {
+            status: 409 as const,
+            code: 'ACTIVE_BOOKING_EXISTS',
+            error:
+              'You already have an active in-person briefing booked. Use your Cal ID confirmation email to reschedule or cancel.',
+          };
+        }
+
+        // Cap active intents per lead at 1 by revoking any prior unconsumed intent.
+        await revokeActiveIntentsForLead(lead.id, 'superseded_by_new_intent', nowIso, client);
+
+        await client.query(
+          `INSERT INTO cal_id_booking_intents (
+            ref_hash, ref_hint, lead_id, session_id, phone_key,
+            assigned_downline_id, sponsor_id, cal_event_link,
+            status, expires_at, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9::timestamptz, $10::timestamptz, $10::timestamptz)`,
+          [
+            generated.refHash,
+            generated.refHint,
+            lead.id,
+            sessionId,
+            phoneCheck.phoneKey,
+            lead.assigned_downline_id,
+            lead.sponsor_id,
+            calEventLink,
+            expiresAtIso,
+            nowIso,
+          ]
+        );
+
+        return { status: 201 as const };
+      });
+
+      if (txOut.status !== 201) {
+        res.status(txOut.status).json({
+          ok: false,
+          code: txOut.code,
+          error: txOut.error,
+        });
+        return;
+      }
+
+      res.status(201).json({
+        ok: true,
+        booking_ref: generated.rawRef,
+        ref_hint: generated.refHint,
+        expires_at: expiresAtIso,
+        cal_id_url: physical.calIdUrl,
+        cal_id_link: calEventLink,
+      });
+    } catch (err) {
+      console.error('[CalID BookingIntent] Failed to issue booking intent:', (err as Error).message);
+      res.status(503).json({
+        ok: false,
+        code: 'BOOKING_INTENT_UNAVAILABLE',
+        error: 'Could not securely prepare your booking link right now. Please try again.',
+      });
+    }
+  };
+}
+
 export interface LegacyWebinarRegisterDeps {
   queryFn?: typeof query;
   withTransactionFn?: typeof withTransaction;
@@ -533,7 +1035,7 @@ export function createLegacyWebinarRegisterHandler(deps: LegacyWebinarRegisterDe
   const getConfigFn =
     deps.getPublicFunnelConfigFn ??
     (async () => ({
-      CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
+      CAL_ID_URL: DEFAULT_CAL_ID_URL,
       WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
       WEBINAR_GG_SERIES_ID: '',
       WEBINAR_GG_SLOT_1_ID: '',

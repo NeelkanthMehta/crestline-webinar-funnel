@@ -74,6 +74,14 @@ export function validateAndNormalizeIndianMobile(raw: string): IndianMobileValid
 export interface PublicFunnelConfig {
   VIDEO_URL: string;
   CAL_ID_URL: string;
+  PHYSICAL_MEETING_EVENT_NAME: string;
+  PHYSICAL_MEETING_DURATION_MINUTES: number;
+  PHYSICAL_MEETING_FORMAT: string;
+  PHYSICAL_MEETING_TIMEZONE: string;
+  PHYSICAL_MEETING_CONTACT_PHONE: string;
+  PHYSICAL_MEETING_VENUE: string;
+  PHYSICAL_MEETING_MAPS_URL: string;
+  PHYSICAL_MEETING_CONFIG_VALID: boolean;
   WEBINAR_GG_URL: string;
   WEBINAR_GG_SERIES_ID: string;
   WEBINAR_GG_SLOT_1_ID: string;
@@ -110,7 +118,15 @@ export interface UpcomingWebinarItem {
 
 export const DEFAULT_FUNNEL_CONFIG: PublicFunnelConfig = {
   VIDEO_URL: 'https://youtu.be/0GB0EbShhc8?si=8kwzCzMvgnyk0vLz',
-  CAL_ID_URL: 'https://cal.id/rajivmehta/bizopp-meeting',
+  CAL_ID_URL: 'https://cal.id/rajivmehta/bopp-meeting',
+  PHYSICAL_MEETING_EVENT_NAME: 'Business Opportunity Briefing',
+  PHYSICAL_MEETING_DURATION_MINUTES: 45,
+  PHYSICAL_MEETING_FORMAT: 'In-person',
+  PHYSICAL_MEETING_TIMEZONE: 'Asia/Kolkata',
+  PHYSICAL_MEETING_CONTACT_PHONE: '+91 98190 84927',
+  PHYSICAL_MEETING_VENUE: 'Unit 103, Ackruti Star, MIDC Central Road, Andheri East, Mumbai 400093',
+  PHYSICAL_MEETING_MAPS_URL: 'https://maps.app.goo.gl/b7kVRnkPn9yf2oWq5',
+  PHYSICAL_MEETING_CONFIG_VALID: true,
   WEBINAR_GG_URL: 'https://webinar.gg/embed/cmxehyzgn00svs60yw3xnlrto',
   WEBINAR_GG_SERIES_ID: '',
   WEBINAR_GG_SLOT_1_ID: '',
@@ -130,8 +146,8 @@ export function extractCalIdParams(calIdUrl: string): {
 } {
   const fallback = {
     origin: 'https://cal.id',
-    calLink: 'rajivmehta/bizopp-meeting',
-    publicUrl: 'https://cal.id/rajivmehta/bizopp-meeting',
+    calLink: 'rajivmehta/bopp-meeting',
+    publicUrl: 'https://cal.id/rajivmehta/bopp-meeting',
   };
   try {
     const parsed = new URL(calIdUrl.trim());
@@ -157,6 +173,61 @@ export function extractCalIdParams(calIdUrl: string): {
       publicUrl: `https://cal.id/${cleaned}`,
     };
   }
+}
+
+export function isSafeGoogleMapsUrl(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname || '/';
+    if (host === 'maps.app.goo.gl') return path.length > 1 && !path.includes('..');
+    if (host === 'goo.gl') return /^\/maps\/.+/.test(path) && !path.includes('..');
+    if (host === 'maps.google.com' || host === 'maps.google.co.in') return true;
+    if (['google.com', 'www.google.com', 'google.co.in', 'www.google.co.in'].includes(host)) {
+      return path === '/maps' || path.startsWith('/maps/');
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export const CAL_ID_BOOKING_REF_RE = /^cwf1_[0-9a-f]{32}$/;
+
+export function isValidCalIdBookingRef(raw: string | null | undefined): boolean {
+  return typeof raw === 'string' && CAL_ID_BOOKING_REF_RE.test(raw.trim());
+}
+
+export function buildCalIdBookingUrl(
+  baseUrl: string,
+  params: {
+    name?: string;
+    email?: string;
+    phone?: string;
+    notes?: string;
+    bookingRef?: string;
+  }
+): string {
+  const { publicUrl } = extractCalIdParams(baseUrl);
+  const qs = new URLSearchParams();
+  if (params.name?.trim()) qs.set('name', params.name.trim());
+  if (params.email?.trim()) qs.set('email', params.email.trim());
+  if (params.phone?.trim()) {
+    const checked = validateAndNormalizeIndianMobile(params.phone);
+    if (checked.valid) {
+      qs.set('phone', checked.e164);
+    }
+  }
+  if (params.notes?.trim()) qs.set('notes', params.notes.trim());
+  if (params.bookingRef && isValidCalIdBookingRef(params.bookingRef)) {
+    qs.set('cwf_booking_ref', params.bookingRef.trim());
+  }
+  const queryStr = qs.toString();
+  return queryStr ? `${publicUrl}?${queryStr}` : publicUrl;
 }
 
 export function getYouTubeVideoId(rawUrl: string): string | null {
@@ -353,10 +424,16 @@ export function getOrCreateSessionId(): string {
   } catch {
     // sessionStorage unavailable in restricted WebViews
   }
-  const randomPart =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
-      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  let randomPart: string;
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    randomPart = crypto.randomUUID().replace(/-/g, '');
+  } else if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    randomPart = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  } else {
+    randomPart = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  }
   const sid = `fs_${randomPart}`;
   cachedSessionId = sid;
   try {
@@ -374,7 +451,44 @@ export async function fetchPublicConfig(): Promise<PublicFunnelConfig> {
     const data = (await res.json()) as Partial<PublicFunnelConfig>;
     return {
       VIDEO_URL: data.VIDEO_URL || DEFAULT_FUNNEL_CONFIG.VIDEO_URL,
-      CAL_ID_URL: data.CAL_ID_URL || DEFAULT_FUNNEL_CONFIG.CAL_ID_URL,
+      CAL_ID_URL:
+        typeof data.CAL_ID_URL === 'string'
+          ? data.CAL_ID_URL
+          : DEFAULT_FUNNEL_CONFIG.CAL_ID_URL,
+      PHYSICAL_MEETING_EVENT_NAME:
+        typeof data.PHYSICAL_MEETING_EVENT_NAME === 'string' && data.PHYSICAL_MEETING_EVENT_NAME
+          ? data.PHYSICAL_MEETING_EVENT_NAME
+          : DEFAULT_FUNNEL_CONFIG.PHYSICAL_MEETING_EVENT_NAME,
+      PHYSICAL_MEETING_DURATION_MINUTES:
+        typeof data.PHYSICAL_MEETING_DURATION_MINUTES === 'number' &&
+        Number.isFinite(data.PHYSICAL_MEETING_DURATION_MINUTES)
+          ? data.PHYSICAL_MEETING_DURATION_MINUTES
+          : DEFAULT_FUNNEL_CONFIG.PHYSICAL_MEETING_DURATION_MINUTES,
+      PHYSICAL_MEETING_FORMAT:
+        typeof data.PHYSICAL_MEETING_FORMAT === 'string' && data.PHYSICAL_MEETING_FORMAT
+          ? data.PHYSICAL_MEETING_FORMAT
+          : DEFAULT_FUNNEL_CONFIG.PHYSICAL_MEETING_FORMAT,
+      PHYSICAL_MEETING_TIMEZONE:
+        typeof data.PHYSICAL_MEETING_TIMEZONE === 'string' && data.PHYSICAL_MEETING_TIMEZONE
+          ? data.PHYSICAL_MEETING_TIMEZONE
+          : DEFAULT_FUNNEL_CONFIG.PHYSICAL_MEETING_TIMEZONE,
+      PHYSICAL_MEETING_CONTACT_PHONE:
+        typeof data.PHYSICAL_MEETING_CONTACT_PHONE === 'string' &&
+        data.PHYSICAL_MEETING_CONTACT_PHONE
+          ? data.PHYSICAL_MEETING_CONTACT_PHONE
+          : DEFAULT_FUNNEL_CONFIG.PHYSICAL_MEETING_CONTACT_PHONE,
+      PHYSICAL_MEETING_VENUE:
+        typeof data.PHYSICAL_MEETING_VENUE === 'string'
+          ? data.PHYSICAL_MEETING_VENUE
+          : DEFAULT_FUNNEL_CONFIG.PHYSICAL_MEETING_VENUE,
+      PHYSICAL_MEETING_MAPS_URL:
+        typeof data.PHYSICAL_MEETING_MAPS_URL === 'string'
+          ? data.PHYSICAL_MEETING_MAPS_URL
+          : DEFAULT_FUNNEL_CONFIG.PHYSICAL_MEETING_MAPS_URL,
+      PHYSICAL_MEETING_CONFIG_VALID:
+        typeof data.PHYSICAL_MEETING_CONFIG_VALID === 'boolean'
+          ? data.PHYSICAL_MEETING_CONFIG_VALID
+          : DEFAULT_FUNNEL_CONFIG.PHYSICAL_MEETING_CONFIG_VALID,
       WEBINAR_GG_URL: data.WEBINAR_GG_URL || DEFAULT_FUNNEL_CONFIG.WEBINAR_GG_URL,
       WEBINAR_GG_SERIES_ID:
         typeof data.WEBINAR_GG_SERIES_ID === 'string'

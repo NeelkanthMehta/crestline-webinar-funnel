@@ -30,6 +30,32 @@ export const CAL_ID_PROVIDER = 'cal_id' as const;
 export const MAX_BOOKING_EVENT_ATTEMPTS = 5;
 export const STALE_PROCESSING_THRESHOLD_SQL = `INTERVAL '2 minutes'`;
 
+/**
+ * Permanent Option C1 Cal.id validation / ownership failure codes that must
+ * never be blindly requeued for automatic retry.
+ */
+export const PERMANENT_CAL_ID_FAILURE_CODES = new Set<string>([
+  'MISSING_BOOKING_REF',
+  'MALFORMED_BOOKING_REF',
+  'CONFLICTING_BOOKING_REF',
+  'UNKNOWN_BOOKING_REF',
+  'EXPIRED_BOOKING_REF',
+  'REVOKED_BOOKING_REF',
+  'PHONE_INTENT_MISMATCH',
+  'CONFLICTING_ATTENDEE_PHONE',
+  'INVALID_ATTENDEE_PHONE',
+  'MISSING_ATTENDEE_PHONE',
+  'MISSING_EVENT_IDENTITY',
+  'CONSUMED_REF_UID_CONFLICT',
+  'BOOKING_UID_OWNERSHIP_CONFLICT',
+  'ACTIVE_BOOKING_UID_CONFLICT',
+  'MULTI_HOP_RESCHEDULE_REVIEW',
+  'REF_OWNERSHIP_MISMATCH',
+  'UID_PHONE_CONFLICT',
+  'UID_OWNERSHIP_AMBIGUOUS',
+  'EVENT_TYPE_MISMATCH',
+]);
+
 export type WebinarOpState =
   | 'prepared'
   | 'dispatching'
@@ -129,12 +155,26 @@ export interface CalIdEventPayload {
   eventState: CalIdEventState;
   normalizedEvent: string;
   bookingUid: string | null;
+  calBookingId?: number | null;
+  calEventTypeId?: number | null;
   rescheduleUid: string | null;
   eventTitle: string;
   appointmentStart: string | null;
+  appointmentEnd?: string | null;
   startRaw: string | null;
   joinUrl: string | null;
   phoneKey: string | null;
+  phoneConflict?: boolean;
+  phoneInvalid?: boolean;
+  identityReasonCode?: string | null;
+  /** Option C1 reference metadata (SHA-256 digest & non-bearer hint only; NEVER raw ref). */
+  refHash?: string | null;
+  refHint?: string | null;
+  refStatus?: 'valid' | 'missing' | 'malformed' | 'conflict';
+  refBothLocationsPresent?: boolean;
+  refReasonCode?: string | null;
+  /** Durable receipt timestamp used for delayed-recovery expiry evaluation. */
+  receivedAtIso?: string | null;
   /** Supporting label only for authorized admin review; NEVER used for matching. */
   attendeeNameHint: string | null;
   attendeeEmailHash: string | null;
@@ -1305,8 +1345,14 @@ export async function updateCalIdEventOutcome(
                'eventState', $4::text,
                'normalizedEvent', COALESCE(recovery_payload->>'normalizedEvent', event_type),
                'bookingUid', recovery_payload->'bookingUid',
+               'calBookingId', recovery_payload->'calBookingId',
+               'calEventTypeId', recovery_payload->'calEventTypeId',
                'rescheduleUid', recovery_payload->'rescheduleUid',
+               'refHash', recovery_payload->'refHash',
+               'refHint', recovery_payload->'refHint',
+               'receivedAtIso', recovery_payload->'receivedAtIso',
                'appointmentStart', recovery_payload->'appointmentStart',
+               'appointmentEnd', recovery_payload->'appointmentEnd',
                'matchedLeadId', to_jsonb($5::int),
                'processingOwner', NULL,
                'manualReconciliation', false,
