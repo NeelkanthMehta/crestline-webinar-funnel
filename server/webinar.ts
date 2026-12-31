@@ -2603,11 +2603,14 @@ export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
         }
       }
 
-      const updatedCount = await withTransactionFn(async (client) => {
+      const attendanceResult = await withTransactionFn(async (client) => {
         if (phonesToLock.length > 0) {
           await acquireOrderedPhoneLifecycleLocks(client, phonesToLock);
         }
-        let count = 0;
+        let updatedRegistrations = 0;
+        let updatedLeads = 0;
+        let protectedOrHistoricalLeads = 0;
+
         for (const attendee of attendeesRaw) {
           const rec = attendee as Record<string, unknown>;
           const nestedAttendee =
@@ -2631,12 +2634,16 @@ export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
             0;
           const watchSeconds = Math.max(0, Math.round(Number(rawDuration) || 0));
 
-          const updateRes = await client.query<{ lead_id: number | null }>(
+          const updateRes = await client.query<{
+            id: number;
+            lead_id: number | null;
+            webinar_id?: string;
+          }>(
             `UPDATE webinar_registrations
              SET attended = TRUE,
                  watch_duration_seconds = GREATEST(COALESCE(watch_duration_seconds, 0), $1)
              WHERE webinar_id = $2 AND lower(email) = $3
-             RETURNING lead_id`,
+             RETURNING id, lead_id, webinar_id`,
             [watchSeconds, cleanWebinarId, email]
           );
 
@@ -2646,37 +2653,128 @@ export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
             rec.joinedAt ??
             rec.joined_at ??
             nestedAttendee.attendedAt ??
-            nestedAttendee.joinedAt;
-          const validatedAttendanceTime = validateAuthoritativeTimestamp(rawAttendanceTime);
-          const attendanceInteractionIso = validatedAttendanceTime.ok
+            nestedAttendee.attended_at ??
+            nestedAttendee.joinedAt ??
+            nestedAttendee.joined_at;
+          const validatedAttendanceTime = validateAuthoritativeTimestamp(rawAttendanceTime, nowMs);
+          const authoritativeAttendanceIso = validatedAttendanceTime.ok
             ? validatedAttendanceTime.iso
-            : now;
+            : null;
 
           for (const row of updateRes.rows) {
-            count += 1;
-            if (row.lead_id !== null) {
-              await client.query(
-                `UPDATE leads
-                 SET booking_status = CASE
-                       WHEN booking_status IN ('lead', 'booked') THEN 'attended'
-                       ELSE booking_status
-                     END,
-                     attended_at = COALESCE(attended_at, $1::text)
-                 WHERE id = $2`,
-                [now, row.lead_id]
-              );
+            if (row.webinar_id !== undefined && row.webinar_id !== cleanWebinarId) {
+              continue;
+            }
+            updatedRegistrations += 1;
+            if (row.lead_id === null) continue;
+
+            // Lock and verify the lead's current state inside the transaction before
+            // deciding whether this webinar attendance owns the lead's booking journey.
+            const leadLockRes = await client.query<{
+              id: number;
+              booking_status: string;
+              webinar_id: string | null;
+              closed_at: string | Date | null;
+              attended_at: string | null;
+            }>(
+              `SELECT id, booking_status, webinar_id, closed_at, attended_at
+               FROM leads
+               WHERE id = $1
+               FOR UPDATE`,
+              [row.lead_id]
+            );
+            const leadRow = leadLockRes.rows[0];
+            if (!leadRow) continue;
+
+            // Never downgrade or modify a closed lead from historical attendance.
+            if (leadRow.booking_status === 'closed' || Boolean(leadRow.closed_at)) {
+              protectedOrHistoricalLeads += 1;
+              continue;
+            }
+
+            const leadUpdateRes = await client.query<{ id: number }>(
+              `UPDATE leads l
+               SET booking_status = CASE
+                     WHEN l.booking_status IN ('lead', 'booked') THEN 'attended'
+                     ELSE l.booking_status
+                   END,
+                   attended_at = CASE
+                     WHEN $1::text IS NOT NULL AND l.attended_at IS NULL THEN $1::text
+                     ELSE l.attended_at
+                   END
+               WHERE l.id = $2
+                 AND l.booking_status IN ('lead', 'booked', 'attended')
+                 AND l.closed_at IS NULL
+                 AND l.booking_cancelled_at IS NULL
+                 AND EXISTS (
+                   SELECT 1 FROM webinar_registrations wr_own
+                   WHERE wr_own.id = $3
+                     AND wr_own.webinar_id = $4
+                     AND wr_own.lead_id = l.id
+                     AND COALESCE(wr_own.status, 'confirmed') <> 'cancelled'
+                     AND wr_own.cancelled_at IS NULL
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM cal_id_bookings cb
+                   WHERE cb.lead_id = l.id
+                     AND cb.status = 'active'
+                 )
+                 AND (
+                   (l.webinar_id = $4 AND l.appointment_start_at IS NULL)
+                   OR (
+                     l.webinar_id IS NULL
+                     AND l.booking_status = 'lead'
+                     AND l.appointment_start_at IS NULL
+                     AND NULLIF(BTRIM(COALESCE(l.cal_booking_uid, '')), '') IS NULL
+                     AND NULLIF(BTRIM(COALESCE(l.booked_at, '')), '') IS NULL
+                     AND NOT EXISTS (
+                       SELECT 1 FROM webinar_registrations wr_other
+                       WHERE wr_other.lead_id = l.id
+                         AND wr_other.webinar_id <> $4
+                         AND COALESCE(wr_other.status, 'confirmed') IN ('confirmed', 'pending_schedule')
+                         AND wr_other.cancelled_at IS NULL
+                         AND (
+                           (wr_other.webinar_start_utc IS NOT NULL AND wr_other.webinar_start_utc > $5::timestamptz)
+                           OR (
+                             wr_other.id <> $3
+                             AND wr_other.created_at > (
+                               SELECT wr_cur.created_at FROM webinar_registrations wr_cur WHERE wr_cur.id = $3
+                             )
+                           )
+                         )
+                     )
+                   )
+                 )
+               RETURNING l.id`,
+              [authoritativeAttendanceIso, row.lead_id, row.id, cleanWebinarId, now]
+            );
+
+            if ((leadUpdateRes.rowCount ?? leadUpdateRes.rows.length) > 0) {
+              updatedLeads += 1;
+            } else {
+              protectedOrHistoricalLeads += 1;
+            }
+
+            // Only advance last_meaningful_interaction_at when the provider supplies a
+            // trustworthy attendance occurrence timestamp; never fabricate from receipt/now.
+            if (authoritativeAttendanceIso !== null) {
               await updateLeadLastMeaningfulInteraction(
                 {
                   leadId: row.lead_id,
-                  eventAt: attendanceInteractionIso,
+                  eventAt: authoritativeAttendanceIso,
                   source: 'webinar_attended',
+                  nowMs,
                 },
                 client
               );
             }
           }
         }
-        return count;
+        return {
+          updatedRegistrations,
+          updatedLeads,
+          protectedOrHistoricalLeads,
+        };
       });
 
       if (eventRowId !== null) {
@@ -2692,7 +2790,9 @@ export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
               outcome: 'processed',
               summary: {
                 attendeesProcessed: attendeesRaw.length,
-                updatedRegistrations: updatedCount,
+                updatedRegistrations: attendanceResult.updatedRegistrations,
+                updatedLeads: attendanceResult.updatedLeads,
+                protectedOrHistoricalLeads: attendanceResult.protectedOrHistoricalLeads,
               },
             },
           },
@@ -2705,7 +2805,9 @@ export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
         event: eventType,
         webinarId: cleanWebinarId,
         attendeesProcessed: attendeesRaw.length,
-        updatedRegistrations: updatedCount,
+        updatedRegistrations: attendanceResult.updatedRegistrations,
+        updatedLeads: attendanceResult.updatedLeads,
+        protectedOrHistoricalLeads: attendanceResult.protectedOrHistoricalLeads,
       });
     } catch (err) {
       console.error('[Webinar.gg Webhook] Processing failed:', (err as Error).message);

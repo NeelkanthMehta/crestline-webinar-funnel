@@ -357,19 +357,61 @@ function createWebhookSafetyMockDb(initialNowIso: string) {
           r.watch_duration_seconds = Math.max(r.watch_duration_seconds, watchSeconds);
         }
         return {
-          rows: matches.map((r) => ({ lead_id: r.lead_id })) as unknown as T[],
+          rows: matches.map((r) => ({ id: r.id, lead_id: r.lead_id, webinar_id: r.webinar_id })) as unknown as T[],
           rowCount: matches.length,
         };
       }
 
-      // Attendance UPDATE leads
-      if (/UPDATE leads\s+SET booking_status = CASE\s+WHEN booking_status IN \('lead', 'booked'\)/i.test(text)) {
+      // Attendance SELECT lead FOR UPDATE
+      if (/SELECT id, booking_status, webinar_id, closed_at, attended_at\s+FROM leads\s+WHERE id = \$1\s+FOR UPDATE/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        return {
+          rows: lead
+            ? ([
+                {
+                  id: lead.id,
+                  booking_status: lead.booking_status,
+                  webinar_id: lead.webinar_id,
+                  closed_at: lead.closed_at,
+                  attended_at: lead.attended_at,
+                },
+              ] as unknown as T[])
+            : [],
+          rowCount: lead ? 1 : 0,
+        };
+      }
+
+      // Attendance guarded UPDATE leads l
+      if (/UPDATE leads l\s+SET booking_status = CASE/i.test(text)) {
+        const attendanceIso = params[0] === null ? null : String(params[0]);
         const lead = leads.find((l) => l.id === Number(params[1]));
-        if (lead && (lead.booking_status === 'lead' || lead.booking_status === 'booked')) {
-          lead.booking_status = 'attended';
-          lead.attended_at = lead.attended_at || String(params[0]);
+        const regId = Number(params[2]);
+        const webinarId = String(params[3]);
+        if (
+          lead &&
+          lead.booking_status !== 'closed' &&
+          !lead.closed_at &&
+          !lead.booking_cancelled_at
+        ) {
+          const ownReg = regs.find(
+            (r) =>
+              r.id === regId &&
+              r.webinar_id === webinarId &&
+              r.lead_id === lead.id &&
+              r.status !== 'cancelled' &&
+              !r.cancelled_at
+          );
+          if (ownReg && lead.webinar_id === webinarId) {
+            if (lead.booking_status === 'lead' || lead.booking_status === 'booked') {
+              lead.booking_status = 'attended';
+            }
+            if (attendanceIso && !lead.attended_at) {
+              lead.attended_at = attendanceIso;
+            }
+            return { rows: [{ id: lead.id }] as unknown as T[], rowCount: 1 };
+          }
         }
-        return { rows: [], rowCount: lead ? 1 : 0 };
+        return { rows: [], rowCount: 0 };
       }
 
       if (/UPDATE leads\s+SET last_meaningful_interaction_at/i.test(text)) {
