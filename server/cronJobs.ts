@@ -217,6 +217,7 @@ async function checkCandidateBeforeDispatch(
     return validateTransactionalJobEligibility(candidate, runner, {
       checkDownlineTelegramEligible: checkDlTelegram,
       whatsappEnabled,
+      nowMs,
     });
   }
 

@@ -1425,6 +1425,400 @@ function verifyWebinarWebhookSignature(req: Request, rawBody: Buffer, secret: st
   return false;
 }
 
+export const WEBINAR_WEBHOOK_PROVIDER = 'webinar_gg_webhook' as const;
+const MAX_WEBINAR_WEBHOOK_ATTEMPTS = 5;
+const MIN_PLAUSIBLE_EVENT_MS = Date.parse('2020-01-01T00:00:00.000Z');
+const MAX_FUTURE_EVENT_SKEW_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+
+const WEBINAR_EVENT_ID_KEYS = [
+  'eventId',
+  'event_id',
+  'webhookEventId',
+  'webhook_event_id',
+  'deliveryId',
+  'delivery_id',
+] as const;
+
+const WEBINAR_LIFECYCLE_TIME_KEYS = [
+  'occurredAt',
+  'occurred_at',
+  'eventTime',
+  'event_time',
+  'eventTimestamp',
+  'event_timestamp',
+] as const;
+
+const WEBINAR_UPDATE_TIME_KEYS = [
+  'rescheduledAt',
+  'rescheduled_at',
+  'updatedAt',
+  'updated_at',
+  'modifiedAt',
+  'modified_at',
+] as const;
+
+const WEBINAR_CANCEL_TIME_KEYS = [
+  'cancelledAt',
+  'cancelled_at',
+  'canceledAt',
+  'canceled_at',
+  'deletedAt',
+  'deleted_at',
+  'updatedAt',
+  'updated_at',
+] as const;
+
+const WEBINAR_GENERIC_TIME_KEYS = ['createdAt', 'created_at', 'timestamp'] as const;
+
+function parsePlausibleTimestampMs(raw: unknown, nowMs: number): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    if (ms >= MIN_PLAUSIBLE_EVENT_MS && ms <= nowMs + MAX_FUTURE_EVENT_SKEW_MS) {
+      return ms;
+    }
+    return null;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim();
+    const numeric = /^\d{10,13}$/.test(trimmed) ? Number(trimmed) : NaN;
+    if (Number.isFinite(numeric)) {
+      const ms = numeric < 1e12 ? numeric * 1000 : numeric;
+      if (ms >= MIN_PLAUSIBLE_EVENT_MS && ms <= nowMs + MAX_FUTURE_EVENT_SKEW_MS) {
+        return ms;
+      }
+      return null;
+    }
+    const parsed = Date.parse(trimmed);
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= MIN_PLAUSIBLE_EVENT_MS &&
+      parsed <= nowMs + MAX_FUTURE_EVENT_SKEW_MS
+    ) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const sortedKeys = Object.keys(obj).sort();
+  return `{${sortedKeys
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(obj[key])}`)
+    .join(',')}}`;
+}
+
+/**
+ * Extracts an authenticated event timestamp ONLY from the HMAC-verified JSON payload.
+ * Never reads `x-webinar-timestamp` or other HTTP headers (providers may regenerate them on retry).
+ * Never reads webinar start time fields (`dateTime`/`startTime`/`scheduledAt`).
+ */
+export function extractAuthenticatedWebhookEventTime(
+  payload: Record<string, unknown>,
+  eventType: string,
+  nowMs = Date.now()
+): { eventAtIso: string | null; eventAtMs: number | null; source: string } {
+  const dataObj =
+    payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      ? (payload.data as Record<string, unknown>)
+      : {};
+  const nestedWebinar =
+    dataObj.webinar && typeof dataObj.webinar === 'object' && !Array.isArray(dataObj.webinar)
+      ? (dataObj.webinar as Record<string, unknown>)
+      : payload.webinar && typeof payload.webinar === 'object' && !Array.isArray(payload.webinar)
+        ? (payload.webinar as Record<string, unknown>)
+        : {};
+
+  const actionKeys =
+    eventType === 'webinar.cancelled' || eventType === 'webinar.canceled'
+      ? WEBINAR_CANCEL_TIME_KEYS
+      : WEBINAR_UPDATE_TIME_KEYS;
+
+  const searchGroups: Array<{ label: string; obj: Record<string, unknown>; keys: readonly string[] }> = [
+    { label: 'payload', obj: payload, keys: WEBINAR_LIFECYCLE_TIME_KEYS },
+    { label: 'data', obj: dataObj, keys: WEBINAR_LIFECYCLE_TIME_KEYS },
+    { label: 'payload', obj: payload, keys: actionKeys },
+    { label: 'data', obj: dataObj, keys: actionKeys },
+    { label: 'webinar', obj: nestedWebinar, keys: actionKeys },
+    { label: 'payload', obj: payload, keys: WEBINAR_GENERIC_TIME_KEYS },
+  ];
+
+  for (const group of searchGroups) {
+    for (const key of group.keys) {
+      const ms = parsePlausibleTimestampMs(group.obj[key], nowMs);
+      if (ms !== null) {
+        return {
+          eventAtIso: new Date(ms).toISOString(),
+          eventAtMs: ms,
+          source: `${group.label}.${key}`,
+        };
+      }
+    }
+  }
+
+  return { eventAtIso: null, eventAtMs: null, source: 'none' };
+}
+
+/**
+ * Derives a deterministic event identity strictly from HMAC-verified payload content.
+ * Never relies exclusively on unsigned delivery/event-id headers.
+ */
+export function deriveWebinarWebhookDeliveryId(input: {
+  payload: Record<string, unknown>;
+  eventType: string;
+  webinarId: string;
+}): {
+  deliveryId: string;
+  source: 'payload_event_id' | 'payload_semantic_hash';
+} {
+  const { payload, eventType, webinarId } = input;
+  const dataObj =
+    payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      ? (payload.data as Record<string, unknown>)
+      : {};
+
+  let payloadEventId = '';
+  for (const sourceObj of [payload, dataObj]) {
+    for (const key of WEBINAR_EVENT_ID_KEYS) {
+      const val = sourceObj[key];
+      if ((typeof val === 'string' || typeof val === 'number') && String(val).trim()) {
+        payloadEventId = String(val).trim();
+        break;
+      }
+    }
+    if (payloadEventId) break;
+  }
+
+  if (!payloadEventId && (typeof payload.id === 'string' || typeof payload.id === 'number')) {
+    const candidateId = String(payload.id).trim();
+    const explicitWebinarId =
+      getStringField(payload, ['webinarId']) || getStringField(dataObj, ['webinarId']);
+    if (candidateId && explicitWebinarId && candidateId !== explicitWebinarId && candidateId !== webinarId) {
+      payloadEventId = candidateId;
+    }
+  }
+
+  const shortEvent = eventType.replace(/[^a-z0-9._-]/gi, '_').slice(0, 28) || 'event';
+  const shortWebinar = webinarId.replace(/[^a-z0-9._-]/gi, '').slice(0, 28) || 'webinar';
+
+  if (payloadEventId) {
+    const digest = sha256Hex(`${eventType}|${webinarId}|${payloadEventId}`, 28);
+    return {
+      deliveryId: `wgg:${shortEvent}:${shortWebinar}:ev:${digest}`.slice(0, 128),
+      source: 'payload_event_id',
+    };
+  }
+
+  const canonical = stableStringify({
+    event: eventType,
+    webinarId,
+    payload,
+  });
+  const digest = sha256Hex(canonical, 28);
+  return {
+    deliveryId: `wgg:${shortEvent}:${shortWebinar}:p:${digest}`.slice(0, 128),
+    source: 'payload_semantic_hash',
+  };
+}
+
+interface WebinarWebhookAuditPayload {
+  kind: 'webinar_gg_webhook';
+  eventType: string;
+  webinarId: string;
+  deliveryIdSource: 'payload_event_id' | 'payload_semantic_hash';
+  payloadEventAt: string | null;
+  payloadEventAtSource: string;
+  headerDeliveryTimestamp: string | null;
+  headerEventIdPresent: boolean;
+  webinarStartUtc: string | null;
+  receivedAtIso: string;
+  claimedAtIso: string;
+  restoreCutoffIso: string | null;
+  inFlight: boolean;
+  retryable: boolean;
+  isolated: boolean;
+  outcome: 'processing' | 'processed' | 'ignored' | 'isolated' | 'failed_retryable';
+  reasonCode: string | null;
+  reconciliationRequired: boolean;
+  reconciliationPath: string | null;
+  summary?: Record<string, number>;
+}
+
+async function claimWebinarWebhookEvent(
+  input: {
+    deliveryId: string;
+    eventType: string;
+    webinarId: string;
+    auditPayload: WebinarWebhookAuditPayload;
+  },
+  queryFn: typeof query
+): Promise<{ claimed: true; id: number; reclaimed: boolean } | { claimed: false; existingStatus: string; existingOutcome: string | null }> {
+  const insertRes = await queryFn<{ id: number }>(
+    `INSERT INTO webhook_events (
+      provider, delivery_id, event_type, phone_key, ref_id, recovery_payload, status, attempts
+    ) VALUES ($1, $2, $3, NULL, $4, $5::jsonb, 'processing', 1)
+    ON CONFLICT (provider, delivery_id) DO NOTHING
+    RETURNING id`,
+    [
+      WEBINAR_WEBHOOK_PROVIDER,
+      input.deliveryId.slice(0, 128),
+      input.eventType.slice(0, 64),
+      input.webinarId.slice(0, 32),
+      JSON.stringify(input.auditPayload),
+    ]
+  );
+
+  if (insertRes.rows[0]?.id !== undefined) {
+    return { claimed: true, id: insertRes.rows[0].id, reclaimed: false };
+  }
+
+  const existingRes = await queryFn<{
+    id: number;
+    status: string;
+    attempts: number;
+    recovery_payload: unknown;
+  }>(
+    `SELECT id, status, attempts, recovery_payload
+     FROM webhook_events
+     WHERE provider = $1 AND delivery_id = $2
+     LIMIT 1`,
+    [WEBINAR_WEBHOOK_PROVIDER, input.deliveryId.slice(0, 128)]
+  );
+  const existing = existingRes.rows[0];
+  if (!existing) {
+    return { claimed: false, existingStatus: 'unknown', existingOutcome: null };
+  }
+
+  const existingMeta =
+    existing.recovery_payload && typeof existing.recovery_payload === 'object'
+      ? (existing.recovery_payload as Record<string, unknown>)
+      : {};
+  const existingOutcome =
+    typeof existingMeta.outcome === 'string' ? existingMeta.outcome : null;
+
+  const canRetryFailed =
+    existing.status === 'failed' &&
+    existingMeta.retryable === true &&
+    Number(existing.attempts ?? 0) < MAX_WEBINAR_WEBHOOK_ATTEMPTS;
+
+  const canReclaimStale =
+    existing.status === 'processing' &&
+    existingMeta.inFlight === true &&
+    Number(existing.attempts ?? 0) < MAX_WEBINAR_WEBHOOK_ATTEMPTS;
+
+  if (canRetryFailed || canReclaimStale) {
+    const reclaimRes = await queryFn<{ id: number }>(
+      `UPDATE webhook_events
+       SET status = 'processing',
+           attempts = attempts + 1,
+           error_details = NULL,
+           recovery_payload = COALESCE(recovery_payload, '{}'::jsonb) || jsonb_build_object(
+             'inFlight', true,
+             'outcome', 'processing',
+             'claimedAtIso', $2::text
+           )
+       WHERE id = $1
+         AND provider = $3
+         AND attempts < $4
+         AND (
+           (status = 'failed' AND recovery_payload->>'retryable' = 'true')
+           OR (
+             status = 'processing'
+             AND recovery_payload->>'inFlight' = 'true'
+             AND COALESCE(
+               NULLIF(recovery_payload->>'claimedAtIso', '')::timestamptz,
+               received_at
+             ) <= NOW() - INTERVAL '2 minutes'
+           )
+         )
+       RETURNING id`,
+      [
+        existing.id,
+        input.auditPayload.claimedAtIso,
+        WEBINAR_WEBHOOK_PROVIDER,
+        MAX_WEBINAR_WEBHOOK_ATTEMPTS,
+      ]
+    );
+    if (reclaimRes.rows[0]?.id !== undefined) {
+      return { claimed: true, id: reclaimRes.rows[0].id, reclaimed: true };
+    }
+  }
+
+  return {
+    claimed: false,
+    existingStatus: existing.status,
+    existingOutcome,
+  };
+}
+
+async function finalizeWebinarWebhookEvent(
+  id: number,
+  updates: {
+    status: 'processed' | 'ignored' | 'failed';
+    errorDetails?: string | null;
+    auditPayload: WebinarWebhookAuditPayload;
+  },
+  queryFn: typeof query
+): Promise<void> {
+  const isTerminal = updates.status === 'processed' || updates.status === 'ignored';
+  await queryFn(
+    `UPDATE webhook_events
+     SET status = $2,
+         error_details = $3,
+         recovery_payload = $4::jsonb,
+         processed_at = CASE WHEN $5::boolean THEN NOW() ELSE processed_at END
+     WHERE id = $1 AND provider = $6`,
+    [
+      id,
+      updates.status,
+      updates.errorDetails ? updates.errorDetails.slice(0, 300) : null,
+      JSON.stringify(updates.auditPayload),
+      isTerminal,
+      WEBINAR_WEBHOOK_PROVIDER,
+    ]
+  );
+}
+
+async function getLatestAppliedWebinarEventAtMs(
+  webinarId: string,
+  excludeEventId: number | null,
+  queryFn: typeof query
+): Promise<number | null> {
+  const res = await queryFn<{ id: number; recovery_payload: unknown }>(
+    `SELECT id, recovery_payload
+     FROM webhook_events
+     WHERE provider = $1
+       AND ref_id = $2
+       AND status = 'processed'
+       AND event_type IN ('webinar.rescheduled', 'webinar.updated', 'webinar.cancelled', 'webinar.canceled')
+       AND ($3::int IS NULL OR id <> $3::int)
+     ORDER BY processed_at DESC NULLS LAST, id DESC
+     LIMIT 20`,
+    [WEBINAR_WEBHOOK_PROVIDER, webinarId.slice(0, 32), excludeEventId]
+  );
+
+  let latestMs: number | null = null;
+  for (const row of res.rows) {
+    const meta =
+      row.recovery_payload && typeof row.recovery_payload === 'object'
+        ? (row.recovery_payload as Record<string, unknown>)
+        : null;
+    if (!meta || meta.webinarId !== webinarId || meta.outcome !== 'processed') continue;
+    const rawEventAt = typeof meta.payloadEventAt === 'string' ? meta.payloadEventAt : '';
+    const parsed = rawEventAt ? Date.parse(rawEventAt) : NaN;
+    if (Number.isFinite(parsed) && (latestMs === null || parsed > latestMs)) {
+      latestMs = parsed;
+    }
+  }
+  return latestMs;
+}
+
 export interface WebinarWebhookDeps {
   getWebhookSecret?: () => string | undefined;
   isProduction?: () => boolean;
@@ -1434,6 +1828,10 @@ export interface WebinarWebhookDeps {
   rescheduleWebinar?: typeof rescheduleWebinarRegistrationAndReminders;
   fetchImpl?: typeof fetch;
   getToken?: typeof getWebinarGgToken;
+  getEnv?: () => Record<string, string | undefined>;
+  getNowMs?: () => number;
+  /** Set false only in isolated unit tests whose mock `queryFn` ignores SQL statements. */
+  useDurableWebhookEvents?: boolean;
 }
 
 export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
@@ -1445,6 +1843,9 @@ export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
   const rescheduleWebinar = deps.rescheduleWebinar ?? rescheduleWebinarRegistrationAndReminders;
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
   const getToken = deps.getToken ?? getWebinarGgToken;
+  const getEnv = deps.getEnv ?? (() => process.env);
+  const getNowMs = deps.getNowMs ?? (() => Date.now());
+  const useDurableWebhookEvents = deps.useDurableWebhookEvents !== false;
 
   return async function handleWebinarWebhookRequest(req: Request, res: Response): Promise<void> {
     const rawBody = Buffer.isBuffer(req.body)
@@ -1527,267 +1928,794 @@ export function createWebinarWebhookHandler(deps: WebinarWebhookDeps = {}) {
       return;
     }
 
-    if (isCancelled) {
-      const regs = await queryFn<{ id: number }>(
-        `SELECT id FROM webinar_registrations
-         WHERE webinar_id = $1 AND COALESCE(status, 'confirmed') IN ('confirmed', 'pending_schedule') AND cancelled_at IS NULL`,
-        [cleanWebinarId]
-      );
-      let totalCancelledJobs = 0;
-      for (const reg of regs.rows) {
-        const outcome = await cancelWebinar({
-          registrationId: reg.id,
-          reason: eventType,
-        });
-        totalCancelledJobs += outcome.cancelledJobs;
-      }
-      res.json({
-        ok: true,
-        event: eventType,
-        webinarId: cleanWebinarId,
-        cancelledRegistrations: regs.rows.length,
-        cancelledJobs: totalCancelledJobs,
-      });
-      return;
-    }
+    const nowMs = getNowMs();
+    const receivedAtIso = new Date(nowMs).toISOString();
+    const env = getEnv();
 
-    if (isRescheduled) {
-      const newStartRaw =
-        getStringField(nestedWebinar, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
-        getStringField(dataObj, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
-        getStringField(payload, ['dateTime', 'startTime', 'start_time', 'scheduledAt']);
-      const parsedStart = newStartRaw ? Date.parse(newStartRaw) : NaN;
-      if (!Number.isFinite(parsedStart)) {
-        res.json({ ok: true, event: eventType, webinarId: cleanWebinarId, ignored: true });
+    const holdMode = (env.WEBINAR_GG_WEBHOOK_HOLD_MODE || '').trim().toLowerCase() === 'true';
+    const isolateAmbiguous =
+      (env.WEBINAR_GG_WEBHOOK_ISOLATE_AMBIGUOUS || '').trim().toLowerCase() === 'true';
+    const rawCutoff = (env.WEBINAR_GG_WEBHOOK_MIN_EVENT_AT || '').trim();
+    let restoreCutoffMs: number | null = null;
+    let restoreCutoffIso: string | null = null;
+    if (rawCutoff) {
+      const parsedCutoff = Date.parse(rawCutoff);
+      if (!Number.isFinite(parsedCutoff)) {
+        console.error(
+          '[Webinar.gg Webhook] WEBINAR_GG_WEBHOOK_MIN_EVENT_AT is invalid ISO-8601; failing closed.'
+        );
+        res.status(503).json({
+          error: 'WEBINAR_GG_WEBHOOK_MIN_EVENT_AT configuration is invalid.',
+          code: 'INVALID_RESTORE_CUTOFF_CONFIG',
+        });
         return;
       }
-      const newStartUtc = new Date(parsedStart).toISOString();
-      const regs = await queryFn<{
-        id: number;
-        lead_id: number | null;
-        webinar_title: string;
-        webinar_start_utc: string | Date | null;
-        webinar_url: string;
-        email: string;
-        phone: string;
-        full_name: string;
-        assigned_downline_id: number | null;
-        whatsapp_opt_in: boolean | null;
-        whatsapp_opt_out: boolean | null;
-        whatsapp_suppressed: boolean | null;
-      }>(
-        `SELECT wr.id, wr.lead_id, wr.webinar_title, wr.webinar_start_utc, wr.webinar_url,
-                wr.email, wr.phone, wr.full_name,
-                l.assigned_downline_id, l.whatsapp_opt_in, l.whatsapp_opt_out,
-                COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed
-         FROM webinar_registrations wr
-         LEFT JOIN leads l ON l.id = wr.lead_id
-         WHERE wr.webinar_id = $1 AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule') AND wr.cancelled_at IS NULL`,
-        [cleanWebinarId]
-      );
-      let reconciled = 0;
-      let unchanged = 0;
-      for (const reg of regs.rows) {
-        if (!reg.lead_id) continue;
-        const previousStartIso = reg.webinar_start_utc
-          ? new Date(reg.webinar_start_utc).toISOString()
-          : null;
-        if (previousStartIso && previousStartIso === newStartUtc) {
-          unchanged += 1;
-          continue;
-        }
-        const outcome = await rescheduleWebinar({
-          registrationId: reg.id,
-          lead: {
-            id: reg.lead_id,
-            name: reg.full_name,
-            phone: reg.phone,
-            email: reg.email,
-            whatsapp_opt_in: reg.whatsapp_opt_in,
-            whatsapp_opt_out: Boolean(reg.whatsapp_opt_out),
-            whatsapp_suppressed: Boolean(reg.whatsapp_suppressed),
-          },
-          downlineId: reg.assigned_downline_id,
+      restoreCutoffMs = parsedCutoff;
+      restoreCutoffIso = new Date(parsedCutoff).toISOString();
+    }
+
+    // Strictly distinguish:
+    // 1. event occurrence time (authenticated JSON body only)
+    // 2. delivery timestamp (x-webinar-timestamp header + receivedAtIso — NEVER event creation time)
+    // 3. scheduled webinar start time (dateTime/startTime/scheduledAt inside JSON body)
+    const eventChronology = extractAuthenticatedWebhookEventTime(payload, eventType, nowMs);
+    const headerDeliveryTimestamp =
+      String(req.headers['x-webinar-timestamp'] || '').trim().slice(0, 80) || null;
+    const headerEventIdPresent = Boolean(
+      String(
+        req.headers['x-webinar-event-id'] ||
+          req.headers['x-webhook-id'] ||
+          req.headers['x-delivery-id'] ||
+          ''
+      ).trim()
+    );
+
+    const newStartRaw =
+      getStringField(nestedWebinar, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
+      getStringField(dataObj, ['dateTime', 'startTime', 'start_time', 'scheduledAt']) ||
+      getStringField(payload, ['dateTime', 'startTime', 'start_time', 'scheduledAt']);
+    const parsedStart = newStartRaw ? Date.parse(newStartRaw) : NaN;
+    const payloadWebinarStartUtc = Number.isFinite(parsedStart)
+      ? new Date(parsedStart).toISOString()
+      : null;
+
+    const identity = deriveWebinarWebhookDeliveryId({
+      payload,
+      eventType,
+      webinarId: cleanWebinarId,
+    });
+
+    const baseAuditPayload: WebinarWebhookAuditPayload = {
+      kind: 'webinar_gg_webhook',
+      eventType,
+      webinarId: cleanWebinarId,
+      deliveryIdSource: identity.source,
+      payloadEventAt: eventChronology.eventAtIso,
+      payloadEventAtSource: eventChronology.source,
+      headerDeliveryTimestamp,
+      headerEventIdPresent,
+      webinarStartUtc: payloadWebinarStartUtc,
+      receivedAtIso,
+      claimedAtIso: receivedAtIso,
+      restoreCutoffIso,
+      inFlight: true,
+      retryable: false,
+      isolated: false,
+      outcome: 'processing',
+      reasonCode: null,
+      reconciliationRequired: false,
+      reconciliationPath: null,
+    };
+
+    let eventRowId: number | null = null;
+    if (useDurableWebhookEvents) {
+      const claim = await claimWebinarWebhookEvent(
+        {
+          deliveryId: identity.deliveryId,
+          eventType,
           webinarId: cleanWebinarId,
-          webinarTitle: reg.webinar_title,
-          newStartUtc,
-          newLeadJoinUrl: reg.webinar_url,
-          previousStartIso,
-          bookingRef: `WEB-${cleanWebinarId}-${reg.id}`,
+          auditPayload: baseAuditPayload,
+        },
+        queryFn
+      );
+      if (!claim.claimed) {
+        res.json({
+          ok: true,
+          event: eventType,
+          webinarId: cleanWebinarId,
+          deduplicated: true,
+          existingStatus: claim.existingStatus,
+          ...(claim.existingOutcome ? { existingOutcome: claim.existingOutcome } : {}),
         });
-        if (outcome.skipped) {
-          unchanged += 1;
-        } else {
-          reconciled += 1;
-        }
+        return;
+      }
+      eventRowId = claim.id;
+    }
+
+    const isolateEvent = async (
+      reasonCode: string,
+      detail: string,
+      reconciliationPath: string,
+      summary?: Record<string, number>
+    ): Promise<void> => {
+      if (eventRowId !== null) {
+        await finalizeWebinarWebhookEvent(
+          eventRowId,
+          {
+            status: 'ignored',
+            errorDetails: `${reasonCode}: ${detail}`,
+            auditPayload: {
+              ...baseAuditPayload,
+              inFlight: false,
+              retryable: false,
+              isolated: true,
+              outcome: 'isolated',
+              reasonCode,
+              reconciliationRequired: true,
+              reconciliationPath,
+              ...(summary ? { summary } : {}),
+            },
+          },
+          queryFn
+        );
       }
       res.json({
         ok: true,
         event: eventType,
         webinarId: cleanWebinarId,
-        reconciledRegistrations: reconciled,
-        unchangedRegistrations: unchanged,
+        isolated: true,
+        reasonCode,
+        reconciliationRequired: true,
+        ...(summary ? summary : {}),
       });
-      return;
-    }
+    };
 
-    const token = getToken();
-    if (!token) {
-      res.status(503).json({ error: 'WEBINAR_GG_TOKEN is not configured on the server.' });
-      return;
-    }
+    const failRetryable = async (
+      httpStatus: number,
+      reasonCode: string,
+      detail: string,
+      clientError: string
+    ): Promise<void> => {
+      if (eventRowId !== null) {
+        await finalizeWebinarWebhookEvent(
+          eventRowId,
+          {
+            status: 'failed',
+            errorDetails: `${reasonCode}: ${detail}`,
+            auditPayload: {
+              ...baseAuditPayload,
+              inFlight: false,
+              retryable: true,
+              isolated: false,
+              outcome: 'failed_retryable',
+              reasonCode,
+              reconciliationRequired: false,
+              reconciliationPath: 'provider_retry',
+            },
+          },
+          queryFn
+        ).catch(() => {});
+      }
+      res.status(httpStatus).json({ error: clientError, code: reasonCode });
+    };
 
-    let attendeesPayload: unknown = null;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
     try {
-      const attRes = await fetchImpl(
-        `${WEBINAR_API_BASE}/webinar/${encodeURIComponent(cleanWebinarId)}/attendees`,
-        {
-          headers: buildHeaders(token),
-          signal: controller.signal,
+      // Historical backlog protection applies to actionable lifecycle events.
+      // Attendance (`webinar.attendance.ready`) is monotonic and retains its existing workflow.
+      if (isCancelled || isRescheduled) {
+        if (holdMode) {
+          await isolateEvent(
+            'BACKLOG_HOLD_MODE_ACTIVE',
+            'Lifecycle event quarantined while WEBINAR_GG_WEBHOOK_HOLD_MODE=true; no booking mutation or notification performed.',
+            'Inspect webhook_events (provider=webinar_gg_webhook) and verify current state via GET /webinar/:id before manual reconciliation.'
+          );
+          return;
         }
-      );
-      const rawText = await attRes.text();
-      try {
-        attendeesPayload = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        attendeesPayload = null;
-      }
-      if (!attRes.ok) {
-        throw new Error(`Webinar.gg attendees fetch failed (HTTP ${attRes.status}).`);
-      }
-    } catch (err) {
-      console.warn('[Webinar.gg Webhook] Attendees fetch failed:', (err as Error).message);
-      res.status(502).json({ error: 'Could not retrieve webinar attendees from Webinar.gg.' });
-      return;
-    } finally {
-      clearTimeout(timer);
-    }
 
-    const attendeesRaw = extractAttendeesList(attendeesPayload);
-    const now = new Date().toISOString();
-
-    // Collect distinct normalized phones for matching webinar registrations BEFORE
-    // starting the transaction so we can acquire advisory locks in deterministic
-    // sorted ascending order (zero AB-BA deadlocks across concurrent lifecycle writers).
-    const attendeeEmails = Array.from(
-      new Set(
-        attendeesRaw
-          .map((attendee) => {
-            const rec = attendee as Record<string, unknown>;
-            const nested =
-              rec.attendee && typeof rec.attendee === 'object'
-                ? (rec.attendee as Record<string, unknown>)
-                : rec.user && typeof rec.user === 'object'
-                  ? (rec.user as Record<string, unknown>)
-                  : {};
-            return (
-              getStringField(rec, ['email']) || getStringField(nested, ['email'])
-            ).toLowerCase();
-          })
-          .filter(Boolean)
-      )
-    );
-
-    const phonesToLock: string[] = [];
-    if (attendeeEmails.length > 0) {
-      const phoneLookup = await queryFn<{ reg_phone: string | null; lead_phone: string | null }>(
-        `SELECT wr.phone AS reg_phone, l.phone AS lead_phone
-         FROM webinar_registrations wr
-         LEFT JOIN leads l ON l.id = wr.lead_id
-         WHERE wr.webinar_id = $1 AND lower(wr.email) = ANY($2::text[])`,
-        [cleanWebinarId, attendeeEmails]
-      );
-      for (const row of phoneLookup.rows) {
-        if (row.reg_phone) phonesToLock.push(row.reg_phone);
-        if (row.lead_phone) phonesToLock.push(row.lead_phone);
-      }
-    }
-
-    const updatedCount = await withTransactionFn(async (client) => {
-      if (phonesToLock.length > 0) {
-        await acquireOrderedPhoneLifecycleLocks(client, phonesToLock);
-      }
-      let count = 0;
-      for (const attendee of attendeesRaw) {
-        const rec = attendee as Record<string, unknown>;
-        const nestedAttendee =
-          rec.attendee && typeof rec.attendee === 'object'
-            ? (rec.attendee as Record<string, unknown>)
-            : rec.user && typeof rec.user === 'object'
-              ? (rec.user as Record<string, unknown>)
-              : {};
-        const email = (
-          getStringField(rec, ['email']) || getStringField(nestedAttendee, ['email'])
-        ).toLowerCase();
-        if (!email) continue;
-
-        const rawDuration =
-          rec.watchDurationSeconds ??
-          rec.watch_duration_seconds ??
-          rec.watchDuration ??
-          rec.durationSeconds ??
-          rec.duration ??
-          rec.watchTimeSeconds ??
-          0;
-        const watchSeconds = Math.max(0, Math.round(Number(rawDuration) || 0));
-
-        const updateRes = await client.query<{ lead_id: number | null }>(
-          `UPDATE webinar_registrations
-           SET attended = TRUE,
-               watch_duration_seconds = GREATEST(COALESCE(watch_duration_seconds, 0), $1)
-           WHERE webinar_id = $2 AND lower(email) = $3
-           RETURNING lead_id`,
-          [watchSeconds, cleanWebinarId, email]
-        );
-
-        const rawAttendanceTime =
-          rec.attendedAt ??
-          rec.attended_at ??
-          rec.joinedAt ??
-          rec.joined_at ??
-          nestedAttendee.attendedAt ??
-          nestedAttendee.joinedAt;
-        const validatedAttendanceTime = validateAuthoritativeTimestamp(rawAttendanceTime);
-        const attendanceInteractionIso = validatedAttendanceTime.ok
-          ? validatedAttendanceTime.iso
-          : now;
-
-        for (const row of updateRes.rows) {
-          count += 1;
-          if (row.lead_id !== null) {
-            await client.query(
-              `UPDATE leads
-               SET booking_status = CASE
-                     WHEN booking_status IN ('lead', 'booked') THEN 'attended'
-                     ELSE booking_status
-                   END,
-                   attended_at = COALESCE(attended_at, $1::text)
-               WHERE id = $2`,
-              [now, row.lead_id]
+        if (restoreCutoffMs !== null) {
+          if (eventChronology.eventAtMs === null) {
+            await isolateEvent(
+              'AMBIGUOUS_MISSING_EVENT_TIMESTAMP',
+              'Authenticated payload lacks reliable event occurrence time while WEBINAR_GG_WEBHOOK_MIN_EVENT_AT cutoff is active; header delivery time cannot prove chronology.',
+              'Inspect webhook_events and verify occurrence status/start time via Webinar.gg GET /webinar/:id before manually applying.'
             );
-            await updateLeadLastMeaningfulInteraction(
-              {
-                leadId: row.lead_id,
-                eventAt: attendanceInteractionIso,
-                source: 'webinar_attended',
-              },
-              client
+            return;
+          }
+          if (eventChronology.eventAtMs < restoreCutoffMs) {
+            await isolateEvent(
+              'HISTORICAL_EVENT_BEFORE_CUTOFF',
+              `Authenticated event timestamp (${eventChronology.eventAtIso}) precedes restoration cutoff (${restoreCutoffIso}).`,
+              'Historical backlog event quarantined for audit; do not replay unless verified current.'
             );
+            return;
+          }
+        } else if (isolateAmbiguous && eventChronology.eventAtMs === null) {
+          await isolateEvent(
+            'AMBIGUOUS_MISSING_EVENT_TIMESTAMP',
+            'Authenticated payload lacks reliable event occurrence time while WEBINAR_GG_WEBHOOK_ISOLATE_AMBIGUOUS=true.',
+            'Verify occurrence status/start time via Webinar.gg GET /webinar/:id before manually applying.'
+          );
+          return;
+        }
+
+        if (eventChronology.eventAtMs !== null && useDurableWebhookEvents) {
+          const latestAppliedMs = await getLatestAppliedWebinarEventAtMs(
+            cleanWebinarId,
+            eventRowId,
+            queryFn
+          );
+          if (latestAppliedMs !== null && eventChronology.eventAtMs < latestAppliedMs) {
+            await isolateEvent(
+              'STALE_EVENT_OUT_OF_ORDER',
+              `Authenticated event timestamp (${eventChronology.eventAtIso}) is older than a previously applied event (${new Date(latestAppliedMs).toISOString()}).`,
+              'Out-of-order stale lifecycle event quarantined to protect newer booking state.'
+            );
+            return;
           }
         }
       }
-      return count;
-    });
 
-    res.json({
-      ok: true,
-      event: eventType,
-      webinarId: cleanWebinarId,
-      attendeesProcessed: attendeesRaw.length,
-      updatedRegistrations: updatedCount,
-    });
+      if (isCancelled) {
+        const regs = await queryFn<{
+          id: number;
+          lead_id?: number | null;
+          webinar_id?: string | null;
+          webinar_start_utc?: string | Date | null;
+          status?: string | null;
+          cancelled_at?: string | Date | null;
+          attended?: boolean | null;
+          created_at?: string | Date | null;
+          lead_booking_status?: string | null;
+          lead_webinar_id?: string | null;
+          lead_attended_at?: string | Date | null;
+          lead_closed_at?: string | Date | null;
+        }>(
+          `SELECT wr.id, wr.lead_id, wr.webinar_id, wr.webinar_start_utc, wr.status, wr.cancelled_at,
+                  COALESCE(wr.attended, FALSE) AS attended, wr.created_at,
+                  l.booking_status AS lead_booking_status,
+                  l.webinar_id AS lead_webinar_id,
+                  l.attended_at AS lead_attended_at,
+                  l.closed_at AS lead_closed_at
+           FROM webinar_registrations wr
+           LEFT JOIN leads l ON l.id = wr.lead_id
+           WHERE wr.webinar_id = $1`,
+          [cleanWebinarId]
+        );
+
+        let cancelledRegistrations = 0;
+        let totalCancelledJobs = 0;
+        let alreadyCancelled = 0;
+        let protectedAttendedOrClosed = 0;
+        let isolatedPast = 0;
+        let isolatedStale = 0;
+
+        for (const reg of regs.rows) {
+          if (reg.status === 'cancelled' || reg.cancelled_at) {
+            alreadyCancelled += 1;
+            continue;
+          }
+          if (
+            reg.attended === true ||
+            reg.lead_booking_status === 'attended' ||
+            reg.lead_booking_status === 'closed' ||
+            Boolean(reg.lead_attended_at) ||
+            Boolean(reg.lead_closed_at)
+          ) {
+            protectedAttendedOrClosed += 1;
+            continue;
+          }
+          if (reg.webinar_start_utc) {
+            const regStartMs = new Date(reg.webinar_start_utc).getTime();
+            if (Number.isFinite(regStartMs) && regStartMs <= nowMs) {
+              isolatedPast += 1;
+              continue;
+            }
+          }
+          if (eventChronology.eventAtMs !== null && reg.created_at) {
+            const regCreatedMs = new Date(reg.created_at).getTime();
+            if (Number.isFinite(regCreatedMs) && eventChronology.eventAtMs < regCreatedMs) {
+              isolatedStale += 1;
+              continue;
+            }
+          }
+
+          const outcome = await cancelWebinar({
+            registrationId: reg.id,
+            expectedWebinarId: cleanWebinarId,
+            expectedLeadId: reg.lead_id ?? null,
+            reason: eventType,
+          });
+          if (outcome.skipped) {
+            protectedAttendedOrClosed += 1;
+          } else {
+            cancelledRegistrations += 1;
+            totalCancelledJobs += outcome.cancelledJobs;
+          }
+        }
+
+        const cancelSummary = {
+          cancelledRegistrations,
+          cancelledJobs: totalCancelledJobs,
+          alreadyCancelled,
+          protectedAttendedOrClosed,
+          isolatedPast,
+          isolatedStale,
+        };
+
+        if (
+          cancelledRegistrations === 0 &&
+          (isolatedPast > 0 || isolatedStale > 0 || protectedAttendedOrClosed > 0)
+        ) {
+          const reasonCode =
+            isolatedStale > 0
+              ? 'STALE_EVENT_BEFORE_REGISTRATION'
+              : isolatedPast > 0
+                ? 'HISTORICAL_WEBINAR_START_PAST'
+                : 'LEAD_OR_REG_ALREADY_ATTENDED_OR_CLOSED';
+          await isolateEvent(
+            reasonCode,
+            'Cancellation event did not mutate attended/closed/past/newer registrations.',
+            'Audit registration state in webinar_registrations and leads before manual cancellation.',
+            cancelSummary
+          );
+          return;
+        }
+
+        if (eventRowId !== null) {
+          await finalizeWebinarWebhookEvent(
+            eventRowId,
+            {
+              status: 'processed',
+              auditPayload: {
+                ...baseAuditPayload,
+                inFlight: false,
+                retryable: false,
+                isolated: isolatedPast > 0 || isolatedStale > 0,
+                outcome: 'processed',
+                reasonCode:
+                  isolatedPast > 0 || isolatedStale > 0
+                    ? 'PARTIALLY_ISOLATED_CANCELLATION'
+                    : null,
+                reconciliationRequired: isolatedPast > 0 || isolatedStale > 0,
+                reconciliationPath:
+                  isolatedPast > 0 || isolatedStale > 0
+                    ? 'Review isolatedPast/isolatedStale counts in webhook_events for this webinarId.'
+                    : null,
+                summary: cancelSummary,
+              },
+            },
+            queryFn
+          );
+        }
+
+        res.json({
+          ok: true,
+          event: eventType,
+          webinarId: cleanWebinarId,
+          ...cancelSummary,
+        });
+        return;
+      }
+
+      if (isRescheduled) {
+        if (!payloadWebinarStartUtc || !Number.isFinite(parsedStart)) {
+          if (eventRowId !== null) {
+            await finalizeWebinarWebhookEvent(
+              eventRowId,
+              {
+                status: 'ignored',
+                errorDetails: 'MISSING_OR_INVALID_START_TIME: Payload lacked a valid scheduled webinar start time.',
+                auditPayload: {
+                  ...baseAuditPayload,
+                  inFlight: false,
+                  retryable: false,
+                  isolated: false,
+                  outcome: 'ignored',
+                  reasonCode: 'MISSING_OR_INVALID_START_TIME',
+                  reconciliationRequired: false,
+                  reconciliationPath: null,
+                },
+              },
+              queryFn
+            );
+          }
+          res.json({ ok: true, event: eventType, webinarId: cleanWebinarId, ignored: true });
+          return;
+        }
+
+        // Never overwrite bookings, cancel reminders, or emit confirmations for a past/started webinar.
+        if (parsedStart <= nowMs) {
+          await isolateEvent(
+            'HISTORICAL_WEBINAR_START_PAST',
+            `Scheduled webinar start time (${payloadWebinarStartUtc}) is not in the future relative to receipt time (${receivedAtIso}).`,
+            'Historical reschedule/update quarantined; existing reminders and bookings untouched.'
+          );
+          return;
+        }
+
+        const regs = await queryFn<{
+          id: number;
+          lead_id: number | null;
+          webinar_title: string;
+          webinar_start_utc: string | Date | null;
+          webinar_url: string;
+          email: string;
+          phone: string;
+          full_name: string;
+          status?: string | null;
+          attended?: boolean | null;
+          created_at?: string | Date | null;
+          assigned_downline_id: number | null;
+          lead_booking_status?: string | null;
+          lead_attended_at?: string | Date | null;
+          lead_closed_at?: string | Date | null;
+          whatsapp_opt_in: boolean | null;
+          whatsapp_opt_out: boolean | null;
+          whatsapp_suppressed: boolean | null;
+        }>(
+          `SELECT wr.id, wr.lead_id, wr.webinar_title, wr.webinar_start_utc, wr.webinar_url,
+                  wr.email, wr.phone, wr.full_name, wr.status,
+                  COALESCE(wr.attended, FALSE) AS attended, wr.created_at,
+                  l.assigned_downline_id, l.booking_status AS lead_booking_status,
+                  l.attended_at AS lead_attended_at, l.closed_at AS lead_closed_at,
+                  l.whatsapp_opt_in, l.whatsapp_opt_out,
+                  COALESCE(l.whatsapp_suppressed, FALSE) AS whatsapp_suppressed
+           FROM webinar_registrations wr
+           LEFT JOIN leads l ON l.id = wr.lead_id
+           WHERE wr.webinar_id = $1 AND COALESCE(wr.status, 'confirmed') IN ('confirmed', 'pending_schedule') AND wr.cancelled_at IS NULL`,
+          [cleanWebinarId]
+        );
+
+        let reconciled = 0;
+        let unchanged = 0;
+        let protectedAttendedOrClosed = 0;
+        let isolatedStale = 0;
+        let isolatedAmbiguous = 0;
+
+        for (const reg of regs.rows) {
+          if (!reg.lead_id) continue;
+          if (
+            reg.attended === true ||
+            reg.lead_booking_status === 'attended' ||
+            reg.lead_booking_status === 'closed' ||
+            Boolean(reg.lead_attended_at) ||
+            Boolean(reg.lead_closed_at)
+          ) {
+            protectedAttendedOrClosed += 1;
+            continue;
+          }
+
+          const previousStartIso = reg.webinar_start_utc
+            ? new Date(reg.webinar_start_utc).toISOString()
+            : null;
+          if (previousStartIso && previousStartIso === payloadWebinarStartUtc) {
+            unchanged += 1;
+            continue;
+          }
+
+          if (eventChronology.eventAtMs !== null && reg.created_at) {
+            const regCreatedMs = new Date(reg.created_at).getTime();
+            if (Number.isFinite(regCreatedMs) && eventChronology.eventAtMs < regCreatedMs) {
+              isolatedStale += 1;
+              continue;
+            }
+          }
+
+          // Never let an undated `webinar.updated` overwrite an already-confirmed future booking schedule.
+          const existingStartMs = previousStartIso ? Date.parse(previousStartIso) : NaN;
+          if (
+            eventType === 'webinar.updated' &&
+            eventChronology.eventAtMs === null &&
+            Number.isFinite(existingStartMs) &&
+            existingStartMs > nowMs
+          ) {
+            isolatedAmbiguous += 1;
+            continue;
+          }
+
+          const outcome = await rescheduleWebinar({
+            registrationId: reg.id,
+            expectedWebinarId: cleanWebinarId,
+            eventOccurredAtIso: eventChronology.eventAtIso,
+            lead: {
+              id: reg.lead_id,
+              name: reg.full_name,
+              phone: reg.phone,
+              email: reg.email,
+              whatsapp_opt_in: reg.whatsapp_opt_in,
+              whatsapp_opt_out: Boolean(reg.whatsapp_opt_out),
+              whatsapp_suppressed: Boolean(reg.whatsapp_suppressed),
+            },
+            downlineId: reg.assigned_downline_id,
+            webinarId: cleanWebinarId,
+            webinarTitle: reg.webinar_title,
+            newStartUtc: payloadWebinarStartUtc,
+            newLeadJoinUrl: reg.webinar_url,
+            previousStartIso,
+            bookingRef: `WEB-${cleanWebinarId}-${reg.id}`,
+          });
+          if (outcome.skipped) {
+            if (
+              outcome.skipReason === 'STALE_EVENT_BEFORE_REGISTRATION' ||
+              outcome.skipReason === 'HISTORICAL_WEBINAR_START_PAST'
+            ) {
+              isolatedStale += 1;
+            } else if (
+              outcome.skipReason === 'LEAD_ALREADY_ATTENDED_OR_CLOSED' ||
+              outcome.skipReason === 'REGISTRATION_ALREADY_ATTENDED'
+            ) {
+              protectedAttendedOrClosed += 1;
+            } else {
+              unchanged += 1;
+            }
+          } else {
+            reconciled += 1;
+          }
+        }
+
+        const reschedSummary = {
+          reconciledRegistrations: reconciled,
+          unchangedRegistrations: unchanged,
+          protectedAttendedOrClosed,
+          isolatedStale,
+          isolatedAmbiguous,
+        };
+
+        if (
+          reconciled === 0 &&
+          unchanged === 0 &&
+          (isolatedAmbiguous > 0 || isolatedStale > 0 || protectedAttendedOrClosed > 0)
+        ) {
+          const reasonCode =
+            isolatedAmbiguous > 0
+              ? 'AMBIGUOUS_UPDATE_WITHOUT_CHRONOLOGY'
+              : isolatedStale > 0
+                ? 'STALE_EVENT_BEFORE_REGISTRATION'
+                : 'LEAD_OR_REG_ALREADY_ATTENDED_OR_CLOSED';
+          await isolateEvent(
+            reasonCode,
+            'Update/reschedule event was quarantined to prevent overwriting newer or attended/closed bookings.',
+            'Verify authoritative occurrence start time via GET /webinar/:id before manually updating.',
+            reschedSummary
+          );
+          return;
+        }
+
+        if (eventRowId !== null) {
+          await finalizeWebinarWebhookEvent(
+            eventRowId,
+            {
+              status: 'processed',
+              auditPayload: {
+                ...baseAuditPayload,
+                inFlight: false,
+                retryable: false,
+                isolated: isolatedAmbiguous > 0 || isolatedStale > 0,
+                outcome: 'processed',
+                reasonCode:
+                  isolatedAmbiguous > 0
+                    ? 'PARTIALLY_ISOLATED_AMBIGUOUS_UPDATE'
+                    : isolatedStale > 0
+                      ? 'PARTIALLY_ISOLATED_STALE_UPDATE'
+                      : null,
+                reconciliationRequired: isolatedAmbiguous > 0 || isolatedStale > 0,
+                reconciliationPath:
+                  isolatedAmbiguous > 0 || isolatedStale > 0
+                    ? 'Review isolatedAmbiguous/isolatedStale counts in webhook_events for this webinarId.'
+                    : null,
+                summary: reschedSummary,
+              },
+            },
+            queryFn
+          );
+        }
+
+        res.json({
+          ok: true,
+          event: eventType,
+          webinarId: cleanWebinarId,
+          ...reschedSummary,
+        });
+        return;
+      }
+
+      const token = getToken();
+      if (!token) {
+        await failRetryable(
+          503,
+          'WEBINAR_TOKEN_UNAVAILABLE',
+          'WEBINAR_GG_TOKEN is not configured on the server.',
+          'WEBINAR_GG_TOKEN is not configured on the server.'
+        );
+        return;
+      }
+
+      let attendeesPayload: unknown = null;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      try {
+        const attRes = await fetchImpl(
+          `${WEBINAR_API_BASE}/webinar/${encodeURIComponent(cleanWebinarId)}/attendees`,
+          {
+            headers: buildHeaders(token),
+            signal: controller.signal,
+          }
+        );
+        const rawText = await attRes.text();
+        try {
+          attendeesPayload = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          attendeesPayload = null;
+        }
+        if (!attRes.ok) {
+          throw new Error(`Webinar.gg attendees fetch failed (HTTP ${attRes.status}).`);
+        }
+      } catch (err) {
+        console.warn('[Webinar.gg Webhook] Attendees fetch failed:', (err as Error).message);
+        await failRetryable(
+          502,
+          'ATTENDEES_FETCH_FAILED',
+          (err as Error).message || 'Could not retrieve webinar attendees.',
+          'Could not retrieve webinar attendees from Webinar.gg.'
+        );
+        return;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const attendeesRaw = extractAttendeesList(attendeesPayload);
+      const now = new Date(nowMs).toISOString();
+
+      // Collect distinct normalized phones for matching webinar registrations BEFORE
+      // starting the transaction so we can acquire advisory locks in deterministic
+      // sorted ascending order (zero AB-BA deadlocks across concurrent lifecycle writers).
+      const attendeeEmails = Array.from(
+        new Set(
+          attendeesRaw
+            .map((attendee) => {
+              const rec = attendee as Record<string, unknown>;
+              const nested =
+                rec.attendee && typeof rec.attendee === 'object'
+                  ? (rec.attendee as Record<string, unknown>)
+                  : rec.user && typeof rec.user === 'object'
+                    ? (rec.user as Record<string, unknown>)
+                    : {};
+              return (
+                getStringField(rec, ['email']) || getStringField(nested, ['email'])
+              ).toLowerCase();
+            })
+            .filter(Boolean)
+        )
+      );
+
+      const phonesToLock: string[] = [];
+      if (attendeeEmails.length > 0) {
+        const phoneLookup = await queryFn<{ reg_phone: string | null; lead_phone: string | null }>(
+          `SELECT wr.phone AS reg_phone, l.phone AS lead_phone
+           FROM webinar_registrations wr
+           LEFT JOIN leads l ON l.id = wr.lead_id
+           WHERE wr.webinar_id = $1 AND lower(wr.email) = ANY($2::text[])`,
+          [cleanWebinarId, attendeeEmails]
+        );
+        for (const row of phoneLookup.rows) {
+          if (row.reg_phone) phonesToLock.push(row.reg_phone);
+          if (row.lead_phone) phonesToLock.push(row.lead_phone);
+        }
+      }
+
+      const updatedCount = await withTransactionFn(async (client) => {
+        if (phonesToLock.length > 0) {
+          await acquireOrderedPhoneLifecycleLocks(client, phonesToLock);
+        }
+        let count = 0;
+        for (const attendee of attendeesRaw) {
+          const rec = attendee as Record<string, unknown>;
+          const nestedAttendee =
+            rec.attendee && typeof rec.attendee === 'object'
+              ? (rec.attendee as Record<string, unknown>)
+              : rec.user && typeof rec.user === 'object'
+                ? (rec.user as Record<string, unknown>)
+                : {};
+          const email = (
+            getStringField(rec, ['email']) || getStringField(nestedAttendee, ['email'])
+          ).toLowerCase();
+          if (!email) continue;
+
+          const rawDuration =
+            rec.watchDurationSeconds ??
+            rec.watch_duration_seconds ??
+            rec.watchDuration ??
+            rec.durationSeconds ??
+            rec.duration ??
+            rec.watchTimeSeconds ??
+            0;
+          const watchSeconds = Math.max(0, Math.round(Number(rawDuration) || 0));
+
+          const updateRes = await client.query<{ lead_id: number | null }>(
+            `UPDATE webinar_registrations
+             SET attended = TRUE,
+                 watch_duration_seconds = GREATEST(COALESCE(watch_duration_seconds, 0), $1)
+             WHERE webinar_id = $2 AND lower(email) = $3
+             RETURNING lead_id`,
+            [watchSeconds, cleanWebinarId, email]
+          );
+
+          const rawAttendanceTime =
+            rec.attendedAt ??
+            rec.attended_at ??
+            rec.joinedAt ??
+            rec.joined_at ??
+            nestedAttendee.attendedAt ??
+            nestedAttendee.joinedAt;
+          const validatedAttendanceTime = validateAuthoritativeTimestamp(rawAttendanceTime);
+          const attendanceInteractionIso = validatedAttendanceTime.ok
+            ? validatedAttendanceTime.iso
+            : now;
+
+          for (const row of updateRes.rows) {
+            count += 1;
+            if (row.lead_id !== null) {
+              await client.query(
+                `UPDATE leads
+                 SET booking_status = CASE
+                       WHEN booking_status IN ('lead', 'booked') THEN 'attended'
+                       ELSE booking_status
+                     END,
+                     attended_at = COALESCE(attended_at, $1::text)
+                 WHERE id = $2`,
+                [now, row.lead_id]
+              );
+              await updateLeadLastMeaningfulInteraction(
+                {
+                  leadId: row.lead_id,
+                  eventAt: attendanceInteractionIso,
+                  source: 'webinar_attended',
+                },
+                client
+              );
+            }
+          }
+        }
+        return count;
+      });
+
+      if (eventRowId !== null) {
+        await finalizeWebinarWebhookEvent(
+          eventRowId,
+          {
+            status: 'processed',
+            auditPayload: {
+              ...baseAuditPayload,
+              inFlight: false,
+              retryable: false,
+              isolated: false,
+              outcome: 'processed',
+              summary: {
+                attendeesProcessed: attendeesRaw.length,
+                updatedRegistrations: updatedCount,
+              },
+            },
+          },
+          queryFn
+        );
+      }
+
+      res.json({
+        ok: true,
+        event: eventType,
+        webinarId: cleanWebinarId,
+        attendeesProcessed: attendeesRaw.length,
+        updatedRegistrations: updatedCount,
+      });
+    } catch (err) {
+      console.error('[Webinar.gg Webhook] Processing failed:', (err as Error).message);
+      await failRetryable(
+        500,
+        'WEBHOOK_PROCESSING_ERROR',
+        (err as Error).message || 'Unexpected webhook processing error.',
+        'Webhook processing failed; safe to retry.'
+      );
+    }
   };
 }
 

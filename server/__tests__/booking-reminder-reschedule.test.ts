@@ -167,7 +167,7 @@ function createBookingMockDb(initialNowIso: string) {
       }
 
       // Read webinar registration
-      if (/SELECT COALESCE\(status, 'confirmed'\) AS status, cancelled_at, webinar_start_utc\s+FROM webinar_registrations WHERE id = \$1/i.test(text)) {
+      if (/SELECT COALESCE\(status, 'confirmed'\) AS status,[\s\S]*FROM webinar_registrations WHERE id = \$1/i.test(text)) {
         const reg = regs.find((r) => r.id === Number(params[0]));
         return { rows: reg ? ([{ ...reg }] as unknown as T[]) : [], rowCount: reg ? 1 : 0 };
       }

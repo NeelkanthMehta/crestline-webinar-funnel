@@ -1025,10 +1025,10 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         }
         return { rows: [], rowCount: l ? 1 : 0 };
       }
-      if (/UPDATE leads\s+SET booking_status = CASE WHEN webinar_id = \$2 THEN 'lead'/i.test(text)) {
+      if (/UPDATE leads\s+SET booking_status = CASE\s+WHEN webinar_id = \$2[\s\S]*THEN 'lead'/i.test(text)) {
         const l = leads.find((item) => item.id === Number(params[0]));
         if (l) {
-          if (l.webinar_id === String(params[1])) {
+          if (l.webinar_id === String(params[1]) && l.booking_status === 'booked') {
             l.booking_status = 'lead';
             l.booking_cancelled_at = isoNow();
           }
@@ -1053,7 +1053,7 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
         return { rows: hit ? ([{ id: hit.id }] as unknown as T[]) : [], rowCount: hit ? 1 : 0 };
       }
       if (
-        /SELECT COALESCE\(status, 'confirmed'\) AS status, cancelled_at, webinar_start_utc\s+FROM webinar_registrations WHERE id = \$1/i.test(
+        /SELECT COALESCE\(status, 'confirmed'\) AS status,[\s\S]*FROM webinar_registrations WHERE id = \$1/i.test(
           text
         )
       ) {
@@ -1293,6 +1293,21 @@ function createPhase1MockDb(initialNowMs = Date.parse('2026-12-18T10:00:00.000Z'
             },
           ] as unknown as T[],
           rowCount: 1,
+        };
+      }
+      if (/SELECT booking_status, attended_at, closed_at\s+FROM leads WHERE id = \$1/i.test(text)) {
+        const lead = leads.find((l) => l.id === Number(params[0]));
+        return {
+          rows: lead
+            ? ([
+                {
+                  booking_status: lead.booking_status,
+                  attended_at: null,
+                  closed_at: null,
+                },
+              ] as unknown as T[])
+            : [],
+          rowCount: lead ? 1 : 0,
         };
       }
       if (/SELECT booking_status, booking_cancelled_at FROM leads WHERE id = \$1/i.test(text)) {

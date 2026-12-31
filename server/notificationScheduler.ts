@@ -25,6 +25,7 @@ import {
   dispatchPersistedOutboundJobById,
   isTelegramUnavailableReason,
   type NotificationWorkflowId,
+  parseJobPayload,
   type PreClaimJobDecision,
   recordBlockedOutboundJob,
   schedulePendingOutboundJob,
@@ -1154,10 +1155,20 @@ export async function validateTransactionalJobEligibility(
   options: {
     checkDownlineTelegramEligible?: BookingNotificationDeps['checkDownlineTelegramEligible'];
     whatsappEnabled?: boolean;
+    nowMs?: number;
   } = {}
 ): Promise<PreClaimJobDecision> {
   const checkDlTelegram = options.checkDownlineTelegramEligible ?? isDownlineTelegramEligible;
   const whatsappEnabled = options.whatsappEnabled ?? true;
+  const nowMs = options.nowMs ?? Date.now();
+  const payloadMeta = parseJobPayload(candidate.payload).metadata || {};
+  const isWebinarConfirmation =
+    payloadMeta.bookingType === 'webinar_gg' ||
+    Boolean(candidate.webinar_registration_id);
+  const metaEventStartMs =
+    typeof payloadMeta.eventStartUtc === 'string'
+      ? Date.parse(payloadMeta.eventStartUtc)
+      : NaN;
 
   if (candidate.workflow === 'downline_lead_alert') {
     if (!candidate.downline_id) {
@@ -1250,6 +1261,13 @@ export async function validateTransactionalJobEligibility(
         status: 'suppressed',
       };
     }
+    if (
+      isWebinarConfirmation &&
+      Number.isFinite(metaEventStartMs) &&
+      metaEventStartMs <= nowMs
+    ) {
+      return { action: 'cancel', reason: 'webinar_already_started', status: 'cancelled' };
+    }
     if (candidate.webinar_registration_id) {
       const regRes = await runner.query<{ status: string; cancelled_at: string | Date | null }>(
         `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at
@@ -1259,6 +1277,17 @@ export async function validateTransactionalJobEligibility(
       const reg = regRes.rows[0];
       if (!reg || reg.status === 'cancelled' || reg.cancelled_at) {
         return { action: 'cancel', reason: 'webinar_registration_cancelled', status: 'cancelled' };
+      }
+      if (!Number.isFinite(metaEventStartMs)) {
+        const startRes = await runner.query<{ webinar_start_utc: string | Date | null }>(
+          'SELECT webinar_start_utc FROM webinar_registrations WHERE id = $1 LIMIT 1',
+          [candidate.webinar_registration_id]
+        );
+        const startRaw = startRes.rows[0]?.webinar_start_utc;
+        const startMs = startRaw ? new Date(startRaw).getTime() : NaN;
+        if (Number.isFinite(startMs) && startMs <= nowMs) {
+          return { action: 'cancel', reason: 'webinar_already_started', status: 'cancelled' };
+        }
       }
     }
     const jobKeySuggestsLead = /:lead:\d+/.test(candidate.job_key);
@@ -1285,6 +1314,13 @@ export async function validateTransactionalJobEligibility(
     if (candidate.lead_id === null || candidate.lead_id === undefined) {
       return { action: 'cancel', reason: 'lead_missing_or_erased', status: 'cancelled' };
     }
+    if (
+      isWebinarConfirmation &&
+      Number.isFinite(metaEventStartMs) &&
+      metaEventStartMs <= nowMs
+    ) {
+      return { action: 'cancel', reason: 'webinar_already_started', status: 'cancelled' };
+    }
     if (candidate.webinar_registration_id) {
       const regRes = await runner.query<{ status: string; cancelled_at: string | Date | null }>(
         `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at
@@ -1294,6 +1330,17 @@ export async function validateTransactionalJobEligibility(
       const reg = regRes.rows[0];
       if (!reg || reg.status === 'cancelled' || reg.cancelled_at) {
         return { action: 'cancel', reason: 'webinar_registration_cancelled', status: 'cancelled' };
+      }
+      if (!Number.isFinite(metaEventStartMs)) {
+        const startRes = await runner.query<{ webinar_start_utc: string | Date | null }>(
+          'SELECT webinar_start_utc FROM webinar_registrations WHERE id = $1 LIMIT 1',
+          [candidate.webinar_registration_id]
+        );
+        const startRaw = startRes.rows[0]?.webinar_start_utc;
+        const startMs = startRaw ? new Date(startRaw).getTime() : NaN;
+        if (Number.isFinite(startMs) && startMs <= nowMs) {
+          return { action: 'cancel', reason: 'webinar_already_started', status: 'cancelled' };
+        }
       }
     }
     const leadRes = await runner.query<{
@@ -1490,6 +1537,11 @@ export async function prepareAndPersistPostBookingJobs(
   let dlConfirmJob: WhatsAppOutboundJobRow | null = null;
   let proprietorConfirmJob: WhatsAppOutboundJobRow | null = null;
 
+  const webinarConfirmationExpiresAt =
+    !isCalId && hasTimestamp ? new Date(input.eventStartUtc!) : null;
+  const webinarEventStartMeta =
+    !isCalId && hasTimestamp ? new Date(input.eventStartUtc!).toISOString() : undefined;
+
   // 2. Durably persist Lead booking confirmation (independent Lead consent & phone validation)
   if (!leadPhoneCheck.ok) {
     console.warn(
@@ -1507,6 +1559,7 @@ export async function prepareAndPersistPostBookingJobs(
       recipientName: input.lead.name,
       leadId: input.lead.id,
       webinarRegistrationId: input.webinarRegistrationId ?? null,
+      expiresAt: webinarConfirmationExpiresAt,
       variables: {
         leadName: input.lead.name,
         eventDate,
@@ -1517,6 +1570,7 @@ export async function prepareAndPersistPostBookingJobs(
       metadata: {
         bookingType: input.bookingType,
         bookingRef: input.bookingRef,
+        ...(webinarEventStartMeta ? { eventStartUtc: webinarEventStartMeta } : {}),
         ...(isCalId ? { meetingFormat: physicalConfig?.formatLabel || 'In-person' } : {}),
       },
     };
@@ -1594,10 +1648,12 @@ export async function prepareAndPersistPostBookingJobs(
       leadId: input.lead.id,
       webinarRegistrationId: input.webinarRegistrationId ?? null,
       downlineId: targetDl.id,
+      expiresAt: webinarConfirmationExpiresAt,
       variables: sharedVariables,
       metadata: {
         bookingType: input.bookingType,
         bookingRef: input.bookingRef,
+        ...(webinarEventStartMeta ? { eventStartUtc: webinarEventStartMeta } : {}),
         downlineId: targetDl.id,
         recipientKind,
       },
@@ -1769,6 +1825,7 @@ export async function dispatchPersistedPostBookingJobs(
         validateTransactionalJobEligibility(job, r, {
           checkDownlineTelegramEligible: checkDlTelegram,
           whatsappEnabled,
+          nowMs: deps.getNowMs ? deps.getNowMs() : Date.now(),
         });
 
   let leadConfirmed = false;
@@ -2320,10 +2377,25 @@ export async function cancelWebinarRegistrationAndReminders(
   input: {
     registrationId: number;
     reason?: string;
+    expectedWebinarId?: string | null;
+    expectedLeadId?: number | null;
   },
   runner: QueryRunner = getPool()
-): Promise<{ cancelledJobs: number }> {
+): Promise<{
+  cancelledJobs: number;
+  skipped?: boolean;
+  reasonCode?: string;
+}> {
   const reason = input.reason || 'webinar_registration_cancelled';
+  const expectedWebinarId =
+    typeof input.expectedWebinarId === 'string' && input.expectedWebinarId.trim()
+      ? input.expectedWebinarId.trim()
+      : null;
+  const expectedLeadId =
+    typeof input.expectedLeadId === 'number' && Number.isInteger(input.expectedLeadId)
+      ? input.expectedLeadId
+      : null;
+
   const execCancel = async (txRunner: QueryRunner) => {
     const regRes = await txRunner.query<{
       id: number;
@@ -2334,11 +2406,28 @@ export async function cancelWebinarRegistrationAndReminders(
        SET status = 'cancelled',
            cancelled_at = COALESCE(cancelled_at, NOW())
        WHERE id = $1
+         AND ($2::text IS NULL OR webinar_id = $2::text)
+         AND ($3::int IS NULL OR lead_id = $3::int)
+         AND COALESCE(attended, FALSE) = FALSE
+         AND COALESCE(status, 'confirmed') IN ('confirmed', 'pending_schedule')
+         AND cancelled_at IS NULL
+         AND (
+           lead_id IS NULL
+           OR NOT EXISTS (
+             SELECT 1 FROM leads l_prot
+             WHERE l_prot.id = webinar_registrations.lead_id
+               AND (
+                 l_prot.booking_status IN ('attended', 'closed')
+                 OR l_prot.attended_at IS NOT NULL
+                 OR l_prot.closed_at IS NOT NULL
+               )
+           )
+         )
        RETURNING id, lead_id, webinar_id`,
-      [input.registrationId]
+      [input.registrationId, expectedWebinarId, expectedLeadId]
     );
     const reg = regRes.rows[0];
-    if (!reg) return { cancelledJobs: 0 };
+    if (!reg) return { cancelledJobs: 0, skipped: true };
 
     let downlineId: number | null = null;
     if (reg.lead_id) {
@@ -2350,8 +2439,22 @@ export async function cancelWebinarRegistrationAndReminders(
 
       await txRunner.query(
         `UPDATE leads
-         SET booking_status = CASE WHEN webinar_id = $2 THEN 'lead' ELSE booking_status END,
-             booking_cancelled_at = CASE WHEN webinar_id = $2 THEN NOW() ELSE booking_cancelled_at END,
+         SET booking_status = CASE
+               WHEN webinar_id = $2
+                AND booking_status = 'booked'
+                AND attended_at IS NULL
+                AND closed_at IS NULL
+               THEN 'lead'
+               ELSE booking_status
+             END,
+             booking_cancelled_at = CASE
+               WHEN webinar_id = $2
+                AND booking_status = 'booked'
+                AND attended_at IS NULL
+                AND closed_at IS NULL
+               THEN NOW()
+               ELSE booking_cancelled_at
+             END,
              nudge_cancelled_at = COALESCE(nudge_cancelled_at, NOW())
          WHERE id = $1`,
         [reg.lead_id, reg.webinar_id]
@@ -2365,7 +2468,7 @@ export async function cancelWebinarRegistrationAndReminders(
       downlineId,
     });
 
-    return { cancelledJobs };
+    return { cancelledJobs, skipped: false };
   };
 
   if (isPgPoolLike(runner)) {
@@ -2526,6 +2629,8 @@ export async function applyWebinarRescheduleInTx(
     previousStartIso?: string | null;
     bookingRef?: string;
     skipIfUnchanged?: boolean;
+    expectedWebinarId?: string | null;
+    eventOccurredAtIso?: string | null;
   },
   txRunner: QueryRunner,
   options: {
@@ -2535,32 +2640,88 @@ export async function applyWebinarRescheduleInTx(
   } = {}
 ): Promise<{
   skipped: boolean;
+  skipReason?: string;
   cancelledJobs: number;
   persisted: PersistedPostBookingJobs | null;
 }> {
+  const nowMs = options.getNowMs ? options.getNowMs() : Date.now();
   const parsedNewStartMs = Date.parse(input.newStartUtc);
   if (!Number.isFinite(parsedNewStartMs)) {
-    return { skipped: true, cancelledJobs: 0, persisted: null };
+    return { skipped: true, skipReason: 'INVALID_START_TIME', cancelledJobs: 0, persisted: null };
+  }
+  // Never cancel valid reminders or emit fresh confirmations for an already-started/past webinar.
+  if (parsedNewStartMs <= nowMs) {
+    return {
+      skipped: true,
+      skipReason: 'HISTORICAL_WEBINAR_START_PAST',
+      cancelledJobs: 0,
+      persisted: null,
+    };
   }
   const normalizedNewStartUtc = new Date(parsedNewStartMs).toISOString();
   const newEpochSec = Math.floor(parsedNewStartMs / 1000);
+  const parsedEventAtMs = input.eventOccurredAtIso ? Date.parse(input.eventOccurredAtIso) : NaN;
+
+  // Always establish registration eligibility, ownership, and chronology BEFORE cancelling any reminders.
+  const lockedRegRes = await txRunner.query<{
+    status?: string;
+    cancelled_at?: string | Date | null;
+    attended?: boolean | null;
+    webinar_id?: string | null;
+    lead_id?: number | null;
+    webinar_start_utc?: string | Date | null;
+    created_at?: string | Date | null;
+  }>(
+    `SELECT COALESCE(status, 'confirmed') AS status,
+            cancelled_at,
+            COALESCE(attended, FALSE) AS attended,
+            webinar_id,
+            lead_id,
+            webinar_start_utc,
+            created_at
+     FROM webinar_registrations WHERE id = $1 LIMIT 1`,
+    [input.registrationId]
+  );
+  const lockedReg = lockedRegRes.rows[0];
+  if (lockedReg) {
+    if (
+      input.expectedWebinarId &&
+      lockedReg.webinar_id &&
+      lockedReg.webinar_id !== input.expectedWebinarId
+    ) {
+      return { skipped: true, skipReason: 'WEBINAR_OWNERSHIP_MISMATCH', cancelledJobs: 0, persisted: null };
+    }
+    if (
+      lockedReg.lead_id !== null &&
+      lockedReg.lead_id !== undefined &&
+      Number(lockedReg.lead_id) !== Number(input.lead.id)
+    ) {
+      return { skipped: true, skipReason: 'LEAD_OWNERSHIP_MISMATCH', cancelledJobs: 0, persisted: null };
+    }
+    if (lockedReg.status === 'cancelled' || lockedReg.cancelled_at) {
+      return { skipped: true, skipReason: 'REGISTRATION_CANCELLED', cancelledJobs: 0, persisted: null };
+    }
+    if (lockedReg.attended === true) {
+      return { skipped: true, skipReason: 'REGISTRATION_ALREADY_ATTENDED', cancelledJobs: 0, persisted: null };
+    }
+    if (Number.isFinite(parsedEventAtMs) && lockedReg.created_at) {
+      const regCreatedMs = new Date(lockedReg.created_at).getTime();
+      if (Number.isFinite(regCreatedMs) && parsedEventAtMs < regCreatedMs) {
+        return { skipped: true, skipReason: 'STALE_EVENT_BEFORE_REGISTRATION', cancelledJobs: 0, persisted: null };
+      }
+    }
+  }
 
   let previousStartIso: string | null = null;
-  if (input.previousStartIso !== undefined) {
+  if (lockedReg?.webinar_start_utc !== undefined) {
+    const parsedLockedMs = lockedReg.webinar_start_utc
+      ? new Date(lockedReg.webinar_start_utc).getTime()
+      : NaN;
+    previousStartIso = Number.isFinite(parsedLockedMs)
+      ? new Date(parsedLockedMs).toISOString()
+      : null;
+  } else if (input.previousStartIso !== undefined) {
     const parsedPrevMs = input.previousStartIso ? Date.parse(input.previousStartIso) : NaN;
-    previousStartIso = Number.isFinite(parsedPrevMs) ? new Date(parsedPrevMs).toISOString() : null;
-  } else {
-    const existingRegRes = await txRunner.query<{
-      status: string;
-      cancelled_at: string | Date | null;
-      webinar_start_utc: string | Date | null;
-    }>(
-      `SELECT COALESCE(status, 'confirmed') AS status, cancelled_at, webinar_start_utc
-       FROM webinar_registrations WHERE id = $1 LIMIT 1`,
-      [input.registrationId]
-    );
-    const existingStart = existingRegRes.rows[0]?.webinar_start_utc;
-    const parsedPrevMs = existingStart ? new Date(existingStart).getTime() : NaN;
     previousStartIso = Number.isFinite(parsedPrevMs) ? new Date(parsedPrevMs).toISOString() : null;
   }
 
@@ -2569,7 +2730,28 @@ export async function applyWebinarRescheduleInTx(
     previousStartIso &&
     previousStartIso === normalizedNewStartUtc
   ) {
-    return { skipped: true, cancelledJobs: 0, persisted: null };
+    return { skipped: true, skipReason: 'UNCHANGED_START_TIME', cancelledJobs: 0, persisted: null };
+  }
+
+  // Never overwrite or re-confirm a lead who has already attended or closed.
+  const leadGuardRes = await txRunner.query<{
+    booking_status?: string | null;
+    attended_at?: string | Date | null;
+    closed_at?: string | Date | null;
+  }>(
+    `SELECT booking_status, attended_at, closed_at
+     FROM leads WHERE id = $1 LIMIT 1`,
+    [input.lead.id]
+  );
+  const leadGuard = leadGuardRes.rows[0];
+  if (
+    leadGuard &&
+    (leadGuard.booking_status === 'attended' ||
+      leadGuard.booking_status === 'closed' ||
+      Boolean(leadGuard.attended_at) ||
+      Boolean(leadGuard.closed_at))
+  ) {
+    return { skipped: true, skipReason: 'LEAD_ALREADY_ATTENDED_OR_CLOSED', cancelledJobs: 0, persisted: null };
   }
 
   const dl = await loadActiveDownlineForNotification(input.downlineId, txRunner);
@@ -2671,10 +2853,13 @@ export async function rescheduleWebinarRegistrationAndReminders(
     previousStartIso?: string | null;
     bookingRef?: string;
     skipIfUnchanged?: boolean;
+    expectedWebinarId?: string | null;
+    eventOccurredAtIso?: string | null;
   },
   deps: BookingNotificationDeps = {}
 ): Promise<{
   skipped: boolean;
+  skipReason?: string;
   cancelledJobs: number;
   scheduledJobs: number;
   leadConfirmed: boolean;
@@ -2692,6 +2877,7 @@ export async function rescheduleWebinarRegistrationAndReminders(
   if (txOut.skipped || !txOut.persisted) {
     return {
       skipped: true,
+      skipReason: txOut.skipReason,
       cancelledJobs: 0,
       scheduledJobs: 0,
       leadConfirmed: false,

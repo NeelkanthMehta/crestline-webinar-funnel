@@ -413,6 +413,7 @@ describe('P0-D.4.1 booking endpoint DI seams & HTTP middleware wiring', () => {
       getWebhookSecret: () => '',
       isProduction: () => false,
       getToken: () => 'synth-token',
+      useDurableWebhookEvents: false,
       fetchImpl: (async () =>
         new Response(
           JSON.stringify({
